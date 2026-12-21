@@ -12,15 +12,16 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use crate::clock::Clock;
 use crate::command::{
-    Command, Garbage, MAX_RHYTHM, MAX_TRACKS, RhythmUpdate, TrackNotes, TrackUpdate, TuningTable,
+    Command, Garbage, MAX_RHYTHM, MAX_TRACKS, RhythmUpdate, TrackNotes, TrackUpdate, TrackVoice,
+    TuningTable,
 };
 use crate::master::PeakMeter;
 use crate::recorder::{self, Capture, Take};
 use crate::rhythm::{Rhythm, RhythmShared};
-use crate::sampler::Sampler;
+use crate::sampler::{Sampler, pitch_rate};
 use crate::samples::SampleData;
 use crate::sequencer::{Sequencer, StepActivity};
-use crate::synth::{Synth, Waveform};
+use crate::synth::Synth;
 
 const NO_STEP: usize = usize::MAX;
 const MUTE_RAMP_SECS: f32 = 0.005;
@@ -239,13 +240,13 @@ impl Engine {
         }))
     }
 
-    pub fn set_track_voice(&mut self, track: usize, waveform: Waveform) -> Result<(), EngineError> {
+    pub fn set_track_voice(&mut self, track: usize, voice: TrackVoice) -> Result<(), EngineError> {
         if track >= MAX_TRACKS {
             return Err(EngineError::TrackOutOfRange(track));
         }
         self.send(Command::SetTrackVoice {
             track: track as u8,
-            waveform,
+            voice,
         })
     }
 
@@ -302,6 +303,16 @@ impl Engine {
     pub fn stop_take(&mut self) -> Result<(), EngineError> {
         self.send(Command::StopTake)
     }
+
+    /// Auditions a sample over whatever is playing. It is heard but not
+    /// recorded, and a new audition replaces the last one.
+    pub fn preview(&mut self, sample: Arc<SampleData>) -> Result<(), EngineError> {
+        self.send(Command::Preview(sample))
+    }
+
+    pub fn stop_preview(&mut self) -> Result<(), EngineError> {
+        self.send(Command::StopPreview)
+    }
 }
 
 fn build_stream<T>(
@@ -333,7 +344,7 @@ struct AudioProcessor {
     clock: Clock,
     tuning: TuningTable,
     root: i32,
-    waveforms: [Waveform; MAX_TRACKS],
+    voices: [TrackVoice; MAX_TRACKS],
     channels: usize,
     positions: [Arc<AtomicUsize>; MAX_TRACKS],
     tick: Arc<AtomicU64>,
@@ -377,7 +388,7 @@ impl AudioProcessor {
                 reference_hz: Cents::C4.hz(),
             }),
             root: 0,
-            waveforms: [Waveform::Sine; MAX_TRACKS],
+            voices: [TrackVoice::default(); MAX_TRACKS],
             channels: channels.max(1),
             positions,
             tick,
@@ -418,9 +429,10 @@ impl AudioProcessor {
             Command::SetTrack(update) => self
                 .sequencer
                 .set_track(update.track as usize, update.notes),
-            Command::SetTrackVoice { track, waveform } => {
-                if let Some(slot) = self.waveforms.get_mut(track as usize) {
-                    *slot = waveform;
+            Command::SetTrackVoice { track, voice } => {
+                // Notes already sounding finish on the voice they started on.
+                if let Some(slot) = self.voices.get_mut(track as usize) {
+                    *slot = voice;
                 }
             }
             Command::SetRhythm(update) => {
@@ -472,15 +484,23 @@ impl AudioProcessor {
                     retire(&mut self.garbage, Garbage::Sample(take));
                 }
             }
+            Command::Preview(sample) => {
+                let garbage = &mut self.garbage;
+                self.sampler
+                    .preview(sample, &mut |old| retire(garbage, Garbage::Sample(old)));
+            }
+            Command::StopPreview => self.sampler.stop_preview(),
         }
     }
 
     /// Releases every roll note and starts the rolls again from step 0.
     fn restart_rolls(&mut self) {
         let synth = &mut self.synth;
+        let sampler = &mut self.sampler;
         self.sequencer.restart(&mut |activity| {
             if let StepActivity::Release { track, degree } = activity {
                 synth.note_off_degree(track as u8, degree);
+                sampler.note_off(track as u8, degree);
             }
         });
         for position in &self.positions {
@@ -502,6 +522,7 @@ impl AudioProcessor {
 
     fn stop_notes(&mut self) {
         self.synth.all_notes_off();
+        self.sampler.release_rolls();
         for position in &self.positions {
             position.store(NO_STEP, Ordering::Relaxed);
         }
@@ -511,7 +532,9 @@ impl AudioProcessor {
         let tuning = &self.tuning;
         let root = self.root;
         let synth = &mut self.synth;
-        let waveforms = &self.waveforms;
+        let sampler = &mut self.sampler;
+        let garbage = &mut self.garbage;
+        let voices = &self.voices;
         let positions = &self.positions;
         self.sequencer
             .process_tick(tick, &mut |activity| match activity {
@@ -523,16 +546,29 @@ impl AudioProcessor {
                     degree,
                     velocity,
                 } => {
-                    synth.note_on_degree(
-                        track as u8,
-                        degree,
-                        tuning.pitch(root + degree as i32),
-                        velocity as f32 / 127.0,
-                        waveforms[track],
-                    );
+                    let pitch = tuning.pitch(root + degree as i32);
+                    let velocity = velocity as f32 / 127.0;
+                    match voices[track] {
+                        TrackVoice::Synth(waveform) => {
+                            synth.note_on_degree(track as u8, degree, pitch, velocity, waveform);
+                        }
+                        TrackVoice::Sample { id: Some(id), root } => {
+                            sampler.note_on(
+                                track as u8,
+                                degree,
+                                id,
+                                pitch_rate(pitch, root),
+                                velocity,
+                                &mut |old| retire(garbage, Garbage::Sample(old)),
+                            );
+                        }
+                        TrackVoice::Sample { id: None, .. } => {}
+                    }
                 }
                 StepActivity::Release { track, degree } => {
+                    // Both, since the voice may have changed while it sounded.
                     synth.note_off_degree(track as u8, degree);
+                    sampler.note_off(track as u8, degree);
                 }
             });
     }
@@ -607,13 +643,16 @@ impl AudioProcessor {
 
             let synth = self.synth.render_sample();
             let garbage = &mut self.garbage;
-            let samples = self.sampler.render_with(&self.bus_gains, &mut |old| {
+            let samples = self.sampler.render_frame(&self.bus_gains, &mut |old| {
                 retire(garbage, Garbage::Sample(old))
             });
             let take = self.render_take();
-            let master = (synth + samples + take) * self.master.next();
+            let gain = self.master.next();
+            // Auditions are heard and metered but left out of recordings.
+            let master = (synth + samples.mix + take) * gain;
+            let heard = master + samples.preview * gain;
 
-            self.meter.push_frame(master, master);
+            self.meter.push_frame(heard, heard);
             let close = match &mut self.capture {
                 Some(capture) => capture.push_frame(master, master, sample_rate),
                 None => false,
@@ -624,7 +663,7 @@ impl AudioProcessor {
                 retire(&mut self.garbage, Garbage::Capture(capture));
             }
 
-            let value = T::from_sample(master.clamp(-1.0, 1.0));
+            let value = T::from_sample(heard.clamp(-1.0, 1.0));
             for slot in frame {
                 *slot = value;
             }
@@ -875,6 +914,16 @@ mod tests {
         )));
         harness.send(Command::PlayTake(sample(0.1)));
         harness.send(Command::StopTake);
+        harness.send(Command::SetTrackVoice {
+            track: 0,
+            voice: TrackVoice::Sample {
+                id: Some(1),
+                root: Cents::C4,
+            },
+        });
+        harness.send(Command::Preview(sample(0.1)));
+        harness.send(Command::Preview(sample(0.1)));
+        harness.send(Command::StopPreview);
         harness.send(Command::ResetClock);
 
         let mut buffer = vec![0.0f32; 512];
@@ -928,5 +977,93 @@ mod tests {
         // Into step 1 of the chord's 8.
         harness.peak(6000 + 1000);
         assert_eq!(harness.processor.synth.held_voices(), 3);
+    }
+
+    fn sampled_roll(harness: &mut Harness, notes: &[NoteEvent]) {
+        harness.send(Command::SetSample {
+            id: 0,
+            data: Some(sample(0.2)),
+        });
+        harness.send(Command::SetTrackVoice {
+            track: 0,
+            voice: TrackVoice::Sample {
+                id: Some(0),
+                root: Cents::C4,
+            },
+        });
+        harness.send(Command::SetTrack(TrackUpdate {
+            track: 0,
+            notes: TrackNotes::from_notes(16, notes),
+        }));
+    }
+
+    #[test]
+    fn a_sampled_roll_plays_chords_and_fades_at_the_note_end() {
+        let mut harness = Harness::new();
+        // A two-step chord, then nothing for the rest of the roll.
+        sampled_roll(
+            &mut harness,
+            &[NoteEvent::new(0, 2, 0, 127), NoteEvent::new(0, 2, 6, 127)],
+        );
+        harness.send(Command::SetPlaying(true));
+        // Both notes sound: two voices at 0.2, through the roll gain of 0.5.
+        let peak = harness.peak(6000);
+        assert!((peak - 0.2).abs() < 0.01, "chord peak {peak}");
+        assert!(
+            harness.processor.synth.held_voices() == 0,
+            "no synth voices"
+        );
+        // The notes end at step 2 (12 000 samples), then fade over 50 ms.
+        harness.peak(6000 + 2400 + 512);
+        assert_eq!(harness.peak(2048), 0.0, "silent after the release");
+    }
+
+    #[test]
+    fn a_sampled_roll_without_a_sample_is_silent() {
+        let mut harness = Harness::new();
+        harness.send(Command::SetTrackVoice {
+            track: 0,
+            voice: TrackVoice::Sample {
+                id: None,
+                root: Cents::C4,
+            },
+        });
+        harness.send(Command::SetTrack(TrackUpdate {
+            track: 0,
+            notes: TrackNotes::from_notes(16, &[NoteEvent::new(0, 4, 0, 127)]),
+        }));
+        harness.send(Command::SetPlaying(true));
+        assert_eq!(harness.peak(12_000), 0.0);
+    }
+
+    #[test]
+    fn stop_fades_sampled_roll_notes() {
+        let mut harness = Harness::new();
+        sampled_roll(&mut harness, &[NoteEvent::new(0, 16, 0, 127)]);
+        harness.send(Command::SetPlaying(true));
+        assert!(harness.peak(2048) > 0.05);
+        harness.send(Command::SetPlaying(false));
+        harness.peak(2400 + 512);
+        assert_eq!(harness.peak(1024), 0.0);
+    }
+
+    #[test]
+    fn an_audition_plays_over_the_music_without_stopping_it() {
+        let mut harness = Harness::new();
+        harness.send(Command::SetTrack(TrackUpdate {
+            track: 0,
+            notes: TrackNotes::from_notes(16, &[NoteEvent::new(0, 16, 0, 127)]),
+        }));
+        harness.send(Command::SetPlaying(true));
+        harness.peak(1024);
+        harness.send(Command::Preview(sample(0.25)));
+        harness.peak(1024);
+        assert!(harness.processor.clock.is_playing());
+        assert_eq!(harness.processor.synth.held_voices(), 1);
+        harness.send(Command::StopPreview);
+        harness.send(Command::SetPlaying(false));
+        // 5 ms audition fade and the synth's release, then silence.
+        harness.peak(48_000);
+        assert_eq!(harness.peak(1024), 0.0);
     }
 }

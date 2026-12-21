@@ -174,6 +174,25 @@ pub struct RhythmUpdate {
     pub ticks_per_step: u16,
 }
 
+/// What a roll plays its notes with.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TrackVoice {
+    Synth(Waveform),
+    /// A sample from the engine's table, recorded at `root`. Other pitches
+    /// play it faster or slower. `id` is `None` until a sample is chosen (or
+    /// while it's missing): the roll is silent then.
+    Sample {
+        id: Option<u16>,
+        root: Cents,
+    },
+}
+
+impl Default for TrackVoice {
+    fn default() -> Self {
+        Self::Synth(Waveform::Sine)
+    }
+}
+
 /// Scale degrees to pitches, as a fixed table, so looking up a note in the
 /// audio thread doesn't allocate.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -242,7 +261,7 @@ pub enum Command {
     SetTrack(TrackUpdate),
     SetTrackVoice {
         track: u8,
-        waveform: Waveform,
+        voice: TrackVoice,
     },
     SetTuning(TuningTable),
     SetRhythm(RhythmUpdate),
@@ -259,6 +278,9 @@ pub enum Command {
     SetMasterVolume(f32),
     PlayTake(Arc<SampleData>),
     StopTake,
+    /// Auditions a sample over whatever is playing (not recorded).
+    Preview(Arc<SampleData>),
+    StopPreview,
 }
 
 #[cfg(test)]

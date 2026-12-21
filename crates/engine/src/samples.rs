@@ -176,7 +176,8 @@ fn decode_mono(path: &Path) -> Result<(Vec<f32>, u32), SampleLoadError> {
     Ok((mono, sample_rate))
 }
 
-fn is_sample_file(path: &Path) -> bool {
+/// Whether a file has an extension Mononym tries to decode.
+pub fn is_sample_file(path: &Path) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
         .map(|extension| {

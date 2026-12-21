@@ -16,13 +16,13 @@ pub use clock::{
 };
 pub use command::{
     Command, Garbage, MAX_RHYTHM, MAX_SAMPLES, MAX_STEPS, MAX_TRACKS, MAX_VELOCITY, NoteEvent,
-    RhythmTrackParams, RhythmUpdate, TrackNotes, TrackUpdate, TuningTable,
+    RhythmTrackParams, RhythmUpdate, TrackNotes, TrackUpdate, TrackVoice, TuningTable,
 };
 pub use engine::{Engine, EngineError};
 pub use master::{PeakMeter, dbfs};
 pub use recorder::{Take, TakeShared, part_path};
 pub use rhythm::{Phase, Rhythm, RhythmShared, SlotView};
-pub use sampler::Sampler;
-pub use samples::{SampleData, SampleLoadError, load_bank, load_sample, load_take};
+pub use sampler::{Sampler, pitch_rate};
+pub use samples::{SampleData, SampleLoadError, is_sample_file, load_bank, load_sample, load_take};
 pub use sequencer::{Sequencer, StepActivity};
 pub use synth::{Synth, Waveform};
