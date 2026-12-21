@@ -1,0 +1,23 @@
+# Rust build output
+/target/
+**/*.rs.bk
+*.pdb
+
+# Mononym runtime files (inside projects or test fixtures)
+*.wav.part
+recovery.ron
+*.ron.tmp
+*.tmp
+
+# Local editor and assistant settings
+chatLanguageModels.json
+.vscode/
+.idea/
+*.swp
+*~
+
+# OS cruft
+.DS_Store
+._*
+Thumbs.db
+desktop.ini

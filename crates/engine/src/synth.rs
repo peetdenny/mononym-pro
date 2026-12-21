@@ -1,0 +1,378 @@
+//! A small polyphonic synth with selectable waveforms and an ADSR envelope.
+//! Saw and square are band-limited with polyBLEP; everything is computed per
+//! sample, so microtonal pitches need no special handling.
+
+use mononym_core::tuning::Cents;
+
+const MAX_VOICES: usize = 32;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Waveform {
+    #[default]
+    Sine,
+    Triangle,
+    Saw,
+    Square,
+    Organ,
+    Bell,
+}
+
+impl Waveform {
+    pub const ALL: [Self; 6] = [
+        Self::Sine,
+        Self::Triangle,
+        Self::Saw,
+        Self::Square,
+        Self::Organ,
+        Self::Bell,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Sine => "Sine",
+            Self::Triangle => "Triangle",
+            Self::Saw => "Saw",
+            Self::Square => "Square",
+            Self::Organ => "Organ",
+            Self::Bell => "Bell",
+        }
+    }
+}
+
+/// Band-limited step correction for discontinuities (polyBLEP).
+fn poly_blep(phase: f32, increment: f32) -> f32 {
+    let dt = increment.abs();
+    if dt == 0.0 {
+        return 0.0;
+    }
+    if phase < dt {
+        let t = phase / dt;
+        t + t - t * t - 1.0
+    } else if phase > 1.0 - dt {
+        let t = (phase - 1.0) / dt;
+        t * t + t + t + 1.0
+    } else {
+        0.0
+    }
+}
+
+fn oscillate(waveform: Waveform, phase: f32, increment: f32) -> f32 {
+    let tau = std::f32::consts::TAU;
+    match waveform {
+        Waveform::Sine => (tau * phase).sin(),
+        Waveform::Triangle => 1.0 - 4.0 * (phase - 0.5).abs(),
+        Waveform::Saw => 2.0 * phase - 1.0 - poly_blep(phase, increment),
+        Waveform::Square => {
+            let naive = if phase < 0.5 { 1.0 } else { -1.0 };
+            naive + poly_blep(phase, increment) - poly_blep((phase + 0.5).fract(), increment)
+        }
+        Waveform::Organ => {
+            let angle = tau * phase;
+            (angle.sin() + 0.5 * (2.0 * angle).sin() + 0.25 * (3.0 * angle).sin()) / 1.75
+        }
+        Waveform::Bell => {
+            let modulator = (tau * 2.0 * phase).sin();
+            (tau * phase + 2.5 * modulator).sin()
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage {
+    Idle,
+    Attack,
+    Decay,
+    Sustain,
+    Release,
+}
+
+#[derive(Clone, Copy)]
+struct Envelope {
+    stage: Stage,
+    level: f32,
+    attack_step: f32,
+    decay_step: f32,
+    sustain: f32,
+    release_step: f32,
+}
+
+impl Envelope {
+    fn new(sample_rate: f32) -> Self {
+        let sustain = 0.55;
+        Self {
+            stage: Stage::Idle,
+            level: 0.0,
+            attack_step: 1.0 / (0.004 * sample_rate),
+            decay_step: (1.0 - sustain) / (0.120 * sample_rate),
+            sustain,
+            release_step: 1.0 / (0.180 * sample_rate),
+        }
+    }
+
+    fn trigger(&mut self) {
+        self.stage = Stage::Attack;
+    }
+
+    fn release(&mut self) {
+        if self.stage != Stage::Idle {
+            self.stage = Stage::Release;
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        self.stage != Stage::Idle
+    }
+
+    fn level(&self) -> f32 {
+        self.level
+    }
+
+    fn next(&mut self) -> f32 {
+        match self.stage {
+            Stage::Idle => 0.0,
+            Stage::Attack => {
+                self.level += self.attack_step;
+                if self.level >= 1.0 {
+                    self.level = 1.0;
+                    self.stage = Stage::Decay;
+                }
+                self.level
+            }
+            Stage::Decay => {
+                self.level -= self.decay_step;
+                if self.level <= self.sustain {
+                    self.level = self.sustain;
+                    self.stage = Stage::Sustain;
+                }
+                self.level
+            }
+            Stage::Sustain => self.sustain,
+            Stage::Release => {
+                self.level -= self.release_step;
+                if self.level <= 0.0 {
+                    self.level = 0.0;
+                    self.stage = Stage::Idle;
+                }
+                self.level
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Voice {
+    pitch: Cents,
+    phase: f32,
+    phase_inc: f32,
+    velocity: f32,
+    gate: bool,
+    /// Which track (or input) triggered the voice, so releases don't cut
+    /// another track playing the same pitch.
+    source: u8,
+    waveform: Waveform,
+    env: Envelope,
+}
+
+impl Voice {
+    fn new(sample_rate: f32) -> Self {
+        Self {
+            pitch: Cents(0.0),
+            phase: 0.0,
+            phase_inc: 0.0,
+            velocity: 0.0,
+            gate: false,
+            source: 0,
+            waveform: Waveform::Sine,
+            env: Envelope::new(sample_rate),
+        }
+    }
+
+    fn trigger(
+        &mut self,
+        source: u8,
+        pitch: Cents,
+        velocity: f32,
+        waveform: Waveform,
+        sample_rate: f32,
+    ) {
+        self.source = source;
+        self.pitch = pitch;
+        self.velocity = velocity.clamp(0.0, 1.0);
+        self.waveform = waveform;
+        self.gate = true;
+        self.phase_inc = pitch.hz() as f32 / sample_rate;
+        // Keep the phase: retriggering shouldn't click.
+        self.env.trigger();
+    }
+
+    fn release(&mut self) {
+        self.gate = false;
+        self.env.release();
+    }
+
+    fn is_active(&self) -> bool {
+        self.env.is_active()
+    }
+
+    fn next_sample(&mut self) -> f32 {
+        let level = self.env.next();
+        if !self.env.is_active() {
+            return 0.0;
+        }
+        let sample = oscillate(self.waveform, self.phase, self.phase_inc) * level * self.velocity;
+        self.phase = (self.phase + self.phase_inc).fract();
+        sample
+    }
+}
+
+pub struct Synth {
+    voices: [Voice; MAX_VOICES],
+    sample_rate: f32,
+    gain: f32,
+}
+
+impl Synth {
+    pub fn new(sample_rate: f32) -> Self {
+        Self {
+            voices: std::array::from_fn(|_| Voice::new(sample_rate)),
+            sample_rate,
+            // Headroom for many simultaneous voices.
+            gain: 0.25,
+        }
+    }
+
+    pub fn note_on(&mut self, pitch: Cents, velocity: f32) {
+        self.note_on_with(0, pitch, velocity, Waveform::Sine);
+    }
+
+    /// Starts a note tagged with a source (a track index, or any id), so a
+    /// release from one source never cuts a note from another.
+    pub fn note_on_from(&mut self, source: u8, pitch: Cents, velocity: f32) {
+        self.note_on_with(source, pitch, velocity, Waveform::Sine);
+    }
+
+    pub fn note_on_with(
+        &mut self,
+        source: u8,
+        pitch: Cents,
+        velocity: f32,
+        waveform: Waveform,
+    ) {
+        if let Some(voice) = self
+            .voices
+            .iter_mut()
+            .find(|voice| voice.is_active() && voice.pitch == pitch && voice.source == source)
+        {
+            voice.trigger(source, pitch, velocity, waveform, self.sample_rate);
+            return;
+        }
+        let slot = self
+            .voices
+            .iter()
+            .position(|voice| !voice.is_active())
+            .or_else(|| {
+                self.voices
+                    .iter()
+                    .enumerate()
+                    .min_by(|(_, a), (_, b)| a.env.level().total_cmp(&b.env.level()))
+                    .map(|(index, _)| index)
+            });
+        if let Some(index) = slot {
+            self.voices[index].trigger(source, pitch, velocity, waveform, self.sample_rate);
+        }
+    }
+
+    pub fn note_off(&mut self, pitch: Cents) {
+        for voice in &mut self.voices {
+            if voice.is_active() && voice.gate && voice.pitch == pitch {
+                voice.release();
+            }
+        }
+    }
+
+    pub fn note_off_from(&mut self, source: u8, pitch: Cents) {
+        for voice in &mut self.voices {
+            if voice.is_active() && voice.gate && voice.pitch == pitch && voice.source == source {
+                voice.release();
+            }
+        }
+    }
+
+    pub fn all_notes_off(&mut self) {
+        for voice in &mut self.voices {
+            voice.release();
+        }
+    }
+
+    pub fn render_sample(&mut self) -> f32 {
+        let sum: f32 = self.voices.iter_mut().map(Voice::next_sample).sum();
+        (sum * self.gain).clamp(-1.0, 1.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn note_produces_audio_then_silence_after_release() {
+        let mut synth = Synth::new(48_000.0);
+        synth.note_on(Cents::A4, 1.0);
+        let energy: f32 = (0..4800).map(|_| synth.render_sample().abs()).sum();
+        assert!(energy > 1.0);
+        synth.note_off(Cents::A4);
+        let _ = (0..48_000).map(|_| synth.render_sample()).count();
+        assert_eq!(synth.render_sample(), 0.0);
+    }
+
+    #[test]
+    fn stolen_voice_when_all_busy() {
+        let mut synth = Synth::new(48_000.0);
+        for i in 0..(MAX_VOICES as i32 + 5) {
+            synth.note_on(Cents(Cents::A4.0 + i as f64), 1.0);
+        }
+        // Still renders without panicking after voice stealing.
+        assert!(synth.render_sample().is_finite());
+    }
+
+    #[test]
+    fn every_waveform_renders_finite_audio() {
+        for waveform in Waveform::ALL {
+            let mut synth = Synth::new(48_000.0);
+            synth.note_on_with(0, Cents::A4, 0.8, waveform);
+            let energy: f32 = (0..4800)
+                .map(|_| {
+                    let sample = synth.render_sample();
+                    assert!(sample.is_finite(), "{waveform:?} produced {sample}");
+                    sample.abs()
+                })
+                .sum();
+            assert!(energy > 1.0, "{waveform:?} was silent");
+        }
+    }
+
+    #[test]
+    fn band_limited_saw_stays_bounded() {
+        let mut synth = Synth::new(48_000.0);
+        synth.note_on_with(0, Cents(Cents::A4.0 + 2400.0), 1.0, Waveform::Saw);
+        for _ in 0..48_000 {
+            let sample = synth.render_sample();
+            assert!(sample.abs() <= 1.0);
+        }
+    }
+
+    #[test]
+    fn release_is_scoped_to_its_source() {
+        let mut synth = Synth::new(48_000.0);
+        synth.note_on_with(0, Cents::A4, 1.0, Waveform::Sine);
+        synth.note_on_with(1, Cents::A4, 1.0, Waveform::Sine);
+        synth.note_off_from(0, Cents::A4);
+        // Source 1 still holds a gated voice at the same pitch.
+        assert!(
+            synth
+                .voices
+                .iter()
+                .any(|voice| voice.is_active() && voice.gate && voice.source == 1)
+        );
+    }
+}

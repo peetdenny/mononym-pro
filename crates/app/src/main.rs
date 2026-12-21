@@ -1,0 +1,3266 @@
+//! Mononym desktop shell: Rhythm view (rings, track rows, lanes), piano rolls
+//! and sample banks.
+
+mod project;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+use eframe::egui;
+use egui::{Color32, RichText, Stroke};
+use egui_extras::{Column, Size, StripBuilder, TableBuilder};
+
+use mononym_core::euclid::{self, EuclidTrack, MAX_EUCLID_TRACKS};
+use mononym_core::tuning::{Cents, Ratio, TuningSystem};
+use mononym_engine::{
+    Engine, MAX_RHYTHM, MAX_STEPS, MAX_TRACKS, NoteEvent, RHYTHM_STEP_LENGTHS, RhythmUpdate,
+    Take, TrackNotes, Waveform, dbfs,
+};
+use project::{
+    PROJECT_VERSION, Project, ProjectSample, ProjectTuning, ProjectView, RhythmSettings, Roll,
+    RollNote, SampleToStore,
+};
+
+// ------------------------------------------------------------------ palette
+
+const BG: Color32 = Color32::from_rgb(0x13, 0x18, 0x23);
+const TOP_BAR: Color32 = Color32::from_rgb(0x0F, 0x13, 0x1C);
+const PANEL: Color32 = Color32::from_rgb(0x19, 0x20, 0x30);
+const RAISED: Color32 = Color32::from_rgb(0x21, 0x2A, 0x3C);
+const INPUT: Color32 = Color32::from_rgb(0x2A, 0x34, 0x48);
+const BORDER: Color32 = Color32::from_rgb(0x2A, 0x34, 0x47);
+const TEXT: Color32 = Color32::from_rgb(0xEC, 0xE9, 0xE2);
+const SECONDARY: Color32 = Color32::from_rgb(0x97, 0xA0, 0xB2);
+const HINT: Color32 = Color32::from_rgb(0x5C, 0x66, 0x7A);
+const PLAYHEAD: Color32 = Color32::from_rgb(0xF2, 0xB8, 0x4B);
+const ERROR: Color32 = Color32::from_rgb(0xFF, 0x76, 0x76);
+const TRACK_COLORS: [Color32; 8] = [
+    Color32::from_rgb(0x5A, 0xA9, 0xE6),
+    Color32::from_rgb(0x5C, 0xC9, 0x9A),
+    Color32::from_rgb(0xF2, 0xB8, 0x4B),
+    Color32::from_rgb(0xE8, 0x79, 0xA6),
+    Color32::from_rgb(0xA7, 0x8B, 0xFA),
+    Color32::from_rgb(0x4F, 0xD1, 0xC5),
+    Color32::from_rgb(0xF2, 0x83, 0x6B),
+    Color32::from_rgb(0xB5, 0xD8, 0x6A),
+];
+
+const KEY_WIDTH: f32 = 76.0;
+const ROW_HEIGHT: f32 = 13.0;
+const ALIGNMENT_CAP: u64 = 4096;
+
+fn waveform_id(waveform: Waveform) -> String {
+    waveform.label().to_lowercase()
+}
+
+fn waveform_from_id(id: &str) -> Waveform {
+    Waveform::ALL
+        .into_iter()
+        .find(|waveform| waveform_id(*waveform) == id)
+        .unwrap_or(Waveform::Sine)
+}
+
+fn track_color(index: usize) -> Color32 {
+    TRACK_COLORS[index % TRACK_COLORS.len()]
+}
+
+fn bold_family() -> egui::FontFamily {
+    egui::FontFamily::Name("bold".into())
+}
+
+fn bold(text: impl Into<String>, size: f32) -> RichText {
+    RichText::new(text).font(egui::FontId::new(size, bold_family()))
+}
+
+// ------------------------------------------------------------------ theme
+
+fn apply_theme(ctx: &egui::Context) {
+    let mut visuals = egui::Visuals::dark();
+    visuals.panel_fill = BG;
+    visuals.window_fill = BG;
+    visuals.extreme_bg_color = INPUT;
+    visuals.faint_bg_color = PANEL;
+    visuals.override_text_color = Some(TEXT);
+    visuals.widgets.noninteractive.bg_fill = PANEL;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER);
+    visuals.widgets.inactive.bg_fill = INPUT;
+    visuals.widgets.inactive.weak_bg_fill = INPUT;
+    visuals.widgets.hovered.bg_fill = RAISED;
+    visuals.widgets.hovered.weak_bg_fill = RAISED;
+    visuals.widgets.active.bg_fill = BORDER;
+    visuals.widgets.active.weak_bg_fill = BORDER;
+    visuals.selection.bg_fill = TRACK_COLORS[0].gamma_multiply(0.4);
+    ctx.set_visuals(visuals);
+
+    let mut style = (*ctx.style()).clone();
+    style.spacing.item_spacing = egui::vec2(6.0, 5.0);
+    style.spacing.button_padding = egui::vec2(7.0, 3.0);
+    ctx.set_style(style);
+}
+
+fn install_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        "fira".to_owned(),
+        Arc::new(egui::FontData::from_static(include_bytes!(
+            "../assets/fonts/FiraSans-Regular.ttf"
+        ))),
+    );
+    fonts.font_data.insert(
+        "fira-medium".to_owned(),
+        Arc::new(egui::FontData::from_static(include_bytes!(
+            "../assets/fonts/FiraSans-Medium.ttf"
+        ))),
+    );
+    fonts.font_data.insert(
+        "fira-bold".to_owned(),
+        Arc::new(egui::FontData::from_static(include_bytes!(
+            "../assets/fonts/FiraSans-Bold.ttf"
+        ))),
+    );
+    if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+        family.insert(0, "fira".to_owned());
+    }
+    fonts.families.insert(
+        egui::FontFamily::Name("medium".into()),
+        vec!["fira-medium".to_owned()],
+    );
+    fonts.families.insert(
+        bold_family(),
+        vec!["fira-bold".to_owned()],
+    );
+    ctx.set_fonts(fonts);
+}
+
+// ------------------------------------------------------------------ tuning
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TuningKind {
+    Edo12,
+    Edo19,
+    Edo24,
+    Edo31,
+    JustMajor,
+}
+
+impl TuningKind {
+    const ALL: [Self; 5] = [
+        Self::Edo12,
+        Self::Edo19,
+        Self::Edo24,
+        Self::Edo31,
+        Self::JustMajor,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Edo12 => "12-EDO",
+            Self::Edo19 => "19-EDO",
+            Self::Edo24 => "24-EDO",
+            Self::Edo31 => "31-EDO",
+            Self::JustMajor => "Just major",
+        }
+    }
+
+    fn tuning(self) -> TuningSystem {
+        let reference_hz = Cents::C4.hz();
+        match self {
+            Self::JustMajor => TuningSystem::JustIntonation {
+                ratios: vec![
+                    Ratio::new(1, 1),
+                    Ratio::new(9, 8),
+                    Ratio::new(5, 4),
+                    Ratio::new(4, 3),
+                    Ratio::new(3, 2),
+                    Ratio::new(5, 3),
+                    Ratio::new(15, 8),
+                ],
+                reference_hz,
+            },
+            other => {
+                let divisions = match other {
+                    Self::Edo12 => 12,
+                    Self::Edo19 => 19,
+                    Self::Edo24 => 24,
+                    Self::Edo31 => 31,
+                    Self::JustMajor => unreachable!(),
+                };
+                TuningSystem::EqualTemperament {
+                    divisions,
+                    reference_hz,
+                }
+            }
+        }
+    }
+
+    fn id(self) -> &'static str {
+        match self {
+            Self::Edo12 => "edo12",
+            Self::Edo19 => "edo19",
+            Self::Edo24 => "edo24",
+            Self::Edo31 => "edo31",
+            Self::JustMajor => "just-major",
+        }
+    }
+
+    fn to_project(self) -> ProjectTuning {
+        match self.tuning() {
+            TuningSystem::EqualTemperament {
+                divisions,
+                reference_hz,
+            } => ProjectTuning {
+                id: self.id().to_string(),
+                divisions: Some(divisions),
+                ratios: None,
+                reference_hz,
+            },
+            TuningSystem::JustIntonation {
+                ratios,
+                reference_hz,
+            } => ProjectTuning {
+                id: self.id().to_string(),
+                divisions: None,
+                ratios: Some(ratios.iter().map(|ratio| (ratio.num, ratio.den)).collect()),
+                reference_hz,
+            },
+        }
+    }
+
+    fn from_project(project: &ProjectTuning) -> Self {
+        match project.id.as_str() {
+            "edo12" => Self::Edo12,
+            "edo19" => Self::Edo19,
+            "edo24" => Self::Edo24,
+            "edo31" => Self::Edo31,
+            "just-major" => Self::JustMajor,
+            _ => {
+                // A tuning this build doesn't know: fall back on its definition.
+                if project.ratios.is_some() {
+                    Self::JustMajor
+                } else {
+                    match project.divisions.unwrap_or(19) {
+                        12 => Self::Edo12,
+                        24 => Self::Edo24,
+                        31 => Self::Edo31,
+                        _ => Self::Edo19,
+                    }
+                }
+            }
+        }
+    }
+
+    fn info(self) -> String {
+        match self.tuning() {
+            TuningSystem::EqualTemperament { divisions, .. } => {
+                format!(
+                    "{divisions} equal steps per octave · {:.2}¢ per step",
+                    1200.0 / divisions as f64
+                )
+            }
+            TuningSystem::JustIntonation { ratios, .. } => {
+                let span = ratios.last().map(|ratio| ratio.cents()).unwrap_or(0.0);
+                format!(
+                    "{} just ratios within an octave · {span:.1}¢ span",
+                    ratios.len()
+                )
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ rolls
+
+struct RollTrackState {
+    name: String,
+    colour: usize,
+    notes: Vec<NoteEvent>,
+    waveform: Waveform,
+    steps: u32,
+    note_length: u8,
+}
+
+#[derive(Clone, Copy)]
+struct Drag {
+    track: usize,
+    mode: DragMode,
+}
+
+#[derive(Clone, Copy)]
+enum DragMode {
+    Paint,
+    Erase,
+    Resize { index: usize },
+}
+
+// ------------------------------------------------------------------ rhythm state
+
+#[derive(Clone)]
+struct EuclidTrackState {
+    name: String,
+    colour: usize,
+    steps: u32,
+    pulses: u32,
+    rotation: u32,
+    offset: u32,
+    sample: Option<String>,
+    velocity: f32,
+    pitch: f32,
+    muted: bool,
+    soloed: bool,
+    pending: Option<EuclidTrack>,
+    pending_since: u64,
+}
+
+impl EuclidTrackState {
+    fn new(index: usize) -> Self {
+        Self {
+            name: format!("Euclid {}", index + 1),
+            colour: index,
+            steps: 8,
+            pulses: 3,
+            rotation: 0,
+            offset: 0,
+            sample: None,
+            velocity: 0.8,
+            pitch: 0.0,
+            muted: false,
+            soloed: false,
+            pending: None,
+            pending_since: 0,
+        }
+    }
+
+    fn to_core(&self) -> EuclidTrack {
+        EuclidTrack {
+            name: self.name.clone(),
+            steps: self.steps,
+            pulses: self.pulses,
+            rotation: self.rotation,
+            offset: self.offset,
+            sample: self.sample.clone(),
+            velocity: self.velocity,
+            pitch: self.pitch,
+            muted: self.muted,
+            soloed: self.soloed,
+        }
+        .clamped()
+    }
+
+    fn pattern(&self) -> Vec<bool> {
+        self.to_core().pattern()
+    }
+
+    fn normalize(&mut self) {
+        self.steps = self.steps.clamp(1, 32);
+        self.pulses = self.pulses.min(self.steps);
+        self.rotation = self.rotation.min(self.steps - 1);
+        self.offset = self.offset.min(31);
+    }
+
+    fn queue_pending(&mut self, since: u64) {
+        self.pending = Some(self.to_core());
+        self.pending_since = since;
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum View {
+    Rhythm,
+    Rolls,
+}
+
+/// Something that must wait for the unsaved-changes question.
+#[derive(Clone)]
+enum PendingAction {
+    New,
+    Open(PathBuf),
+    Quit,
+}
+
+#[derive(Clone, PartialEq)]
+struct TakeEntry {
+    path: PathBuf,
+    name: String,
+    seconds: f32,
+    recorded: String,
+    may_have_gaps: bool,
+}
+
+#[derive(Clone)]
+struct RecoveryPrompt {
+    path: PathBuf,
+    project: Project,
+    project_dir: Option<PathBuf>,
+}
+
+// ------------------------------------------------------------------ app
+
+struct MononymApp {
+    engine: Option<Engine>,
+    status: Option<String>,
+    playing: bool,
+    bpm: f64,
+    tuning: TuningKind,
+    rolls: Vec<RollTrackState>,
+    current_step: [Option<usize>; MAX_TRACKS],
+    drag: Option<Drag>,
+
+    samples_dir: Option<PathBuf>,
+    banks: Vec<PathBuf>,
+    bank_index: Option<usize>,
+    sample_names: Vec<String>,
+    short_names: Vec<String>,
+
+    rhythm: Vec<EuclidTrackState>,
+    rhythm_ticks_per_step: u16,
+    global_tick: u64,
+    view: View,
+    selected_track: Option<usize>,
+    renaming: Option<usize>,
+    delete_armed: Option<usize>,
+
+    // Project state
+    config_dir: PathBuf,
+    project_path: Option<PathBuf>,
+    saved_project: Project,
+    sample_table: Vec<ProjectSample>,
+    loaded_samples: Vec<Arc<mononym_engine::SampleData>>,
+    missing_samples: Vec<String>,
+    recent: Vec<PathBuf>,
+    last_autosave: Instant,
+    pending_action: Option<PendingAction>,
+    recovery_prompt: Option<RecoveryPrompt>,
+    closing: bool,
+    lanes_height: f32,
+    lanes_height_override: Option<f32>,
+
+    // Recording and master output
+    master_db: f32,
+    armed: bool,
+    capture: Option<Take>,
+    recording_started: Option<Instant>,
+    takes_open: bool,
+    takes: Vec<TakeEntry>,
+    playing_take: Option<PathBuf>,
+    playing_take_data: Option<Arc<mononym_engine::SampleData>>,
+    meter: Option<Arc<mononym_engine::PeakMeter>>,
+    meter_hold: [f32; 2],
+    meter_hold_at: [Instant; 2],
+    take_names: Vec<(String, String)>,
+    renaming_take: Option<usize>,
+    delete_take_armed: Option<usize>,
+    delete_prompt: Option<PendingAction>,
+}
+
+impl MononymApp {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        install_fonts(&cc.egui_ctx);
+        apply_theme(&cc.egui_ctx);
+
+        let mut app = Self {
+            engine: None,
+            status: None,
+            playing: false,
+            bpm: 120.0,
+            tuning: TuningKind::Edo19,
+            rolls: vec![
+                RollTrackState {
+                    name: "Roll 1".to_string(),
+                    colour: 0,
+                    notes: Vec::new(),
+                    waveform: Waveform::Sine,
+                    steps: 16,
+                    note_length: 2,
+                },
+                RollTrackState {
+                    name: "Roll 2".to_string(),
+                    colour: 1,
+                    notes: Vec::new(),
+                    waveform: Waveform::Triangle,
+                    steps: 16,
+                    note_length: 1,
+                },
+            ],
+            current_step: [None; MAX_TRACKS],
+            drag: None,
+            samples_dir: None,
+            banks: Vec::new(),
+            bank_index: None,
+            sample_names: Vec::new(),
+            short_names: Vec::new(),
+            rhythm: vec![
+                EuclidTrackState::new(0),
+                EuclidTrackState::new(1),
+                EuclidTrackState::new(2),
+            ],
+            rhythm_ticks_per_step: mononym_engine::DEFAULT_RHYTHM_TICKS_PER_STEP,
+            global_tick: 0,
+            view: View::Rhythm,
+            selected_track: Some(0),
+            renaming: None,
+            delete_armed: None,
+            config_dir: config_dir(),
+            project_path: None,
+            saved_project: Project::default(),
+            sample_table: Vec::new(),
+            loaded_samples: Vec::new(),
+            missing_samples: Vec::new(),
+            recent: Vec::new(),
+            last_autosave: Instant::now(),
+            pending_action: None,
+            recovery_prompt: None,
+            closing: false,
+            lanes_height: 200.0,
+            lanes_height_override: None,
+            master_db: 0.0,
+            armed: false,
+            capture: None,
+            recording_started: None,
+            takes_open: false,
+            takes: Vec::new(),
+            playing_take: None,
+            playing_take_data: None,
+            meter: None,
+            meter_hold: [0.0; 2],
+            meter_hold_at: [Instant::now(); 2],
+            take_names: Vec::new(),
+            renaming_take: None,
+            delete_take_armed: None,
+            delete_prompt: None,
+        };
+        app.recent = load_recent(&app.config_dir);
+        app.saved_project = app.to_project();
+        let recovery = app.config_dir.join(project::RECOVERY_FILE);
+        if let Some(project) = project::read_recovery(&recovery) {
+            app.recovery_prompt = Some(RecoveryPrompt {
+                path: recovery,
+                project,
+                project_dir: None,
+            });
+        }
+
+        match Engine::start() {
+            Ok(mut engine) => {
+                if let Err(err) = engine
+                    .set_tempo(app.bpm)
+                    .and_then(|()| engine.set_tuning(app.tuning.tuning()))
+                {
+                    app.status = Some(err.to_string());
+                }
+                app.meter = Some(engine.meter());
+                app.engine = Some(engine);
+                app.push_all_rolls();
+                app.push_rhythm();
+            }
+            Err(err) => app.status = Some(err.to_string()),
+        }
+        app
+    }
+
+    // ---------------------------------------------------------- transport
+
+    fn toggle_playing(&mut self) {
+        self.playing = !self.playing;
+        if self.playing {
+            self.stop_take();
+        } else {
+            // Stopping playback closes the take after its tail.
+            self.stop_recording();
+        }
+        let playing = self.playing;
+        if let Some(engine) = &mut self.engine {
+            let result = if playing {
+                engine.play()
+            } else {
+                engine.stop()
+            };
+            if let Err(err) = result {
+                self.status = Some(err.to_string());
+            }
+        }
+        // Playing while armed starts the take.
+        if self.playing && self.armed {
+            self.start_recording();
+        }
+    }
+
+    fn top_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_centered(|ui| {
+            self.file_menu(ui);
+            ui.add_space(4.0);
+            ui.label(bold("Mononym", 19.0));
+            let mut title = self.project_title();
+            if title.chars().count() > 22 {
+                title = title.chars().take(21).collect::<String>() + "…";
+            }
+            let dirty = if self.is_dirty() { " ●" } else { "" };
+            ui.label(
+                RichText::new(format!("· {title}{dirty}"))
+                    .color(SECONDARY)
+                    .size(13.0),
+            );
+            ui.add_space(10.0);
+
+            let pill = egui::Button::new(
+                RichText::new(if self.playing { "Stop" } else { "Play" })
+                    .size(13.0)
+                    .color(BG),
+            )
+            .fill(Color32::from_rgb(0xE8, 0xE4, 0xD8))
+            .corner_radius(14.0)
+            .min_size(egui::vec2(52.0, 24.0));
+            if ui.add(pill).on_hover_text("Space").clicked() {
+                self.toggle_playing();
+            }
+            ui.add_space(4.0);
+            self.record_controls(ui);
+            self.meter_controls(ui);
+
+            ui.add_space(10.0);
+            ui.label(RichText::new("Tempo").color(SECONDARY).size(13.0));
+            if ui
+                .add(
+                    egui::DragValue::new(&mut self.bpm)
+                        .range(20.0..=300.0)
+                        .speed(1.0)
+                        .suffix(" BPM"),
+                )
+                .changed()
+                && let Some(engine) = &mut self.engine
+                && let Err(err) = engine.set_tempo(self.bpm)
+            {
+                self.status = Some(err.to_string());
+            }
+
+            ui.add_space(10.0);
+            ui.label(RichText::new("Tuning").color(SECONDARY).size(13.0));
+            let mut tuning_changed = false;
+            egui::ComboBox::from_id_salt("tuning")
+                .selected_text(self.tuning.label())
+                .width(96.0)
+                .show_ui(ui, |ui| {
+                    for kind in TuningKind::ALL {
+                        tuning_changed |= ui
+                            .selectable_value(&mut self.tuning, kind, kind.label())
+                            .changed();
+                    }
+                });
+            if tuning_changed {
+                self.send_tuning();
+            }
+
+            // Centre the Rhythm | Rolls switch in the bar.
+            let switch_width = 132.0;
+            let target = ui.max_rect().center().x - switch_width / 2.0;
+            let current = ui.cursor().left();
+            ui.add_space((target - current).max(8.0));
+            ui.selectable_value(&mut self.view, View::Rhythm, "Rhythm");
+            ui.selectable_value(&mut self.view, View::Rolls, "Rolls");
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Choose folder…").clicked() {
+                    self.choose_samples_folder();
+                }
+                let bank_name = self.bank_name();
+                let mut selected = self.bank_index;
+                let response = egui::ComboBox::from_id_salt("top_bank")
+                    .selected_text(bank_name.clone().unwrap_or_else(|| "Samples".to_string()))
+                    .width(140.0)
+                    .truncate()
+                    .show_ui(ui, |ui| {
+                        for (index, path) in self.banks.iter().enumerate() {
+                            let name = path
+                                .file_name()
+                                .map(|name| name.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| path.display().to_string());
+                            ui.selectable_value(&mut selected, Some(index), name);
+                        }
+                    });
+                if let Some(dir) = &self.samples_dir {
+                    response.response.on_hover_text(dir.display().to_string());
+                }
+                if selected != self.bank_index
+                    && let Some(index) = selected
+                {
+                    self.load_bank(index);
+                }
+            });
+        });
+    }
+
+    // ---------------------------------------------------------- rolls
+
+    fn push_roll(&mut self, track: usize) {
+        let Some(state) = self.rolls.get(track) else {
+            return;
+        };
+        let update = TrackNotes::from_notes(state.steps as usize, &state.notes);
+        if let Some(engine) = &mut self.engine
+            && let Err(err) = engine.set_track(track, update)
+        {
+            self.status = Some(err.to_string());
+        }
+    }
+
+    fn push_all_rolls(&mut self) {
+        for track in 0..self.rolls.len() {
+            self.push_roll(track);
+            self.push_voice(track);
+        }
+    }
+
+    fn push_voice(&mut self, track: usize) {
+        let waveform = self.rolls[track].waveform;
+        if let Some(engine) = &mut self.engine
+            && let Err(err) = engine.set_track_voice(track, waveform)
+        {
+            self.status = Some(err.to_string());
+        }
+    }
+
+    fn send_tuning(&mut self) {
+        let tuning = self.tuning.tuning();
+        if let Some(engine) = &mut self.engine
+            && let Err(err) = engine.set_tuning(tuning)
+        {
+            self.status = Some(err.to_string());
+        }
+    }
+
+    fn roll_controls(&mut self, ui: &mut egui::Ui, track: usize) {
+        let color = track_color(self.rolls[track].colour);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!("Roll {}", track + 1))
+                    .color(color)
+                    .strong(),
+            );
+            ui.label("Voice");
+            let mut changed = false;
+            egui::ComboBox::from_id_salt(("voice", track))
+                .selected_text(self.rolls[track].waveform.label())
+                .truncate()
+                .show_ui(ui, |ui| {
+                    for waveform in Waveform::ALL {
+                        changed |= ui
+                            .selectable_value(
+                                &mut self.rolls[track].waveform,
+                                waveform,
+                                waveform.label(),
+                            )
+                            .changed();
+                    }
+                });
+            if changed {
+                self.push_voice(track);
+            }
+            ui.separator();
+            ui.label("Steps");
+            if ui
+                .add(
+                    egui::DragValue::new(&mut self.rolls[track].steps)
+                        .range(1..=MAX_STEPS as u32),
+                )
+                .changed()
+            {
+                let steps = self.rolls[track].steps;
+                self.rolls[track].notes.retain(|note| (note.start as u32) < steps);
+                for note in &mut self.rolls[track].notes {
+                    let room = (steps - note.start as u32).max(1) as u8;
+                    note.length = note.length.min(room);
+                }
+                self.push_roll(track);
+            }
+            ui.label("New note length");
+            ui.add(egui::DragValue::new(&mut self.rolls[track].note_length).range(1..=16));
+        });
+    }
+
+    fn roll_range(&self) -> (i32, i32) {
+        let len = self.tuning.tuning().len().max(1) as i32;
+        let mut min_degree = 0;
+        let mut max_degree = len - 1;
+        for track in &self.rolls {
+            for note in &track.notes {
+                min_degree = min_degree.min(note.degree as i32);
+                max_degree = max_degree.max(note.degree as i32);
+            }
+        }
+        (
+            min_degree.div_euclid(len) * len,
+            (max_degree.div_euclid(len) + 1) * len,
+        )
+    }
+
+    fn roll_band(
+        &mut self,
+        ui: &mut egui::Ui,
+        track: usize,
+        low: i32,
+        high: i32,
+        cell_width: f32,
+    ) {
+        let tuning = self.tuning.tuning();
+        let len = tuning.len().max(1) as i32;
+        let rows = (high - low) as usize;
+        let steps = self.rolls[track].steps as usize;
+        let color = track_color(self.rolls[track].colour);
+        let height = rows as f32 * ROW_HEIGHT;
+        let width = KEY_WIDTH + steps as f32 * cell_width;
+        let (rect, response) =
+            ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click_and_drag());
+        let painter = ui.painter_at(rect);
+
+        painter.rect_filled(rect, 6.0, BG);
+        for row in 0..rows {
+            let degree = high - 1 - row as i32;
+            let row_rect = egui::Rect::from_min_size(
+                egui::pos2(rect.left(), rect.top() + row as f32 * ROW_HEIGHT),
+                egui::vec2(width, ROW_HEIGHT),
+            );
+            let fill = if degree.rem_euclid(len) == 0 {
+                BORDER
+            } else if row % 2 == 0 {
+                BG
+            } else {
+                PANEL
+            };
+            painter.rect_filled(row_rect, 0.0, fill);
+            if degree.rem_euclid(len) == 0 {
+                let pitch = TuningSystem::only(tuning.pitch(degree)).pitch(0);
+                painter.text(
+                    egui::pos2(rect.left() + 6.0, row_rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    format!("{:.0} Hz", pitch.hz()),
+                    egui::FontId::monospace(8.0),
+                    SECONDARY,
+                );
+                painter.text(
+                    egui::pos2(rect.left() + KEY_WIDTH - 6.0, row_rect.center().y),
+                    egui::Align2::RIGHT_CENTER,
+                    format!("{degree:+}"),
+                    egui::FontId::monospace(9.0),
+                    SECONDARY,
+                );
+            }
+        }
+
+        for step in (0..steps).step_by(4) {
+            let x = rect.left() + KEY_WIDTH + step as f32 * cell_width;
+            painter.line_segment(
+                [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
+                Stroke::new(1.0_f32, BORDER),
+            );
+        }
+
+        if let Some(step) = self.current_step[track] {
+            let x = rect.left() + KEY_WIDTH + step as f32 * cell_width;
+            painter.rect_filled(
+                egui::Rect::from_min_size(
+                    egui::pos2(x, rect.top()),
+                    egui::vec2(cell_width, height),
+                ),
+                0.0,
+                PLAYHEAD.gamma_multiply(0.16),
+            );
+        }
+
+        for note in &self.rolls[track].notes {
+            let row = (high - 1 - note.degree as i32) as usize;
+            if row >= rows {
+                continue;
+            }
+            let end = note.end().min(steps) as f32;
+            let note_rect = egui::Rect::from_min_size(
+                egui::pos2(
+                    rect.left() + KEY_WIDTH + note.start as f32 * cell_width + 1.0,
+                    rect.top() + row as f32 * ROW_HEIGHT + 1.0,
+                ),
+                egui::vec2(
+                    (end - note.start as f32) * cell_width - 2.0,
+                    ROW_HEIGHT - 2.0,
+                ),
+            );
+            painter.rect_filled(note_rect, 2.0, color.gamma_multiply(0.45 + 0.55 * note.gain()));
+            painter.rect_filled(
+                egui::Rect::from_min_size(
+                    egui::pos2(note_rect.right() - 3.0, note_rect.top()),
+                    egui::vec2(3.0, note_rect.height()),
+                ),
+                1.0,
+                Color32::from_white_alpha(60),
+            );
+        }
+
+        let cell = |pos: egui::Pos2| -> Option<(usize, i16)> {
+            if pos.x < rect.left() + KEY_WIDTH {
+                return None;
+            }
+            let step = ((pos.x - rect.left() - KEY_WIDTH) / cell_width).floor() as usize;
+            let row = ((pos.y - rect.top()) / ROW_HEIGHT).floor() as usize;
+            if step < steps && row < rows {
+                Some((step, (high - 1 - row as i32) as i16))
+            } else {
+                None
+            }
+        };
+
+        if response.drag_started()
+            && let Some(pos) = response.interact_pointer_pos()
+            && let Some((step, degree)) = cell(pos)
+        {
+            let erase = ui.input(|input| input.modifiers.shift);
+            let existing = self.rolls[track]
+                .notes
+                .iter()
+                .position(|note| note.degree == degree && note.contains(step));
+            let mode = match existing {
+                Some(index) if !erase => DragMode::Resize { index },
+                Some(_) => DragMode::Erase,
+                None if erase => DragMode::Erase,
+                None => DragMode::Paint,
+            };
+            self.drag = Some(Drag { track, mode });
+        }
+        if response.drag_stopped() {
+            self.drag = None;
+        }
+        if response.dragged()
+            && let Some(drag) = self.drag
+            && drag.track == track
+            && let Some(pos) = response.interact_pointer_pos()
+            && let Some((step, degree)) = cell(pos)
+        {
+            let new_length = self.rolls[track].note_length as usize;
+            let notes = &mut self.rolls[track].notes;
+            let changed = match drag.mode {
+                DragMode::Paint => {
+                    if notes
+                        .iter()
+                        .any(|note| note.start as usize == step && note.degree == degree)
+                    {
+                        false
+                    } else {
+                        notes.push(NoteEvent::new(step, new_length, degree, 100));
+                        true
+                    }
+                }
+                DragMode::Erase => {
+                    let before = notes.len();
+                    notes.retain(|note| !(note.degree == degree && note.contains(step)));
+                    notes.len() != before
+                }
+                DragMode::Resize { index } => match notes.get_mut(index) {
+                    Some(note) => {
+                        let length = (step as i32 - note.start as i32 + 1).max(1) as u8;
+                        if note.length != length {
+                            note.length = length;
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    None => false,
+                },
+            };
+            if changed {
+                self.push_roll(track);
+            }
+        }
+        if response.clicked()
+            && let Some(pos) = response.interact_pointer_pos()
+            && let Some((step, degree)) = cell(pos)
+        {
+            let length = self.rolls[track].note_length as usize;
+            let notes = &mut self.rolls[track].notes;
+            if let Some(index) = notes
+                .iter()
+                .position(|note| note.degree == degree && note.contains(step))
+            {
+                notes.remove(index);
+            } else {
+                notes.push(NoteEvent::new(step, length, degree, 100));
+            }
+            self.push_roll(track);
+        }
+    }
+
+    fn rolls_view(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(8.0);
+        egui::ScrollArea::both()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let (low, high) = self.roll_range();
+                let max_steps = self.rolls.iter().map(|roll| roll.steps).max().unwrap_or(16);
+                let cell_width =
+                    ((ui.available_width() - KEY_WIDTH) / max_steps as f32).clamp(8.0, 36.0);
+                for track in 0..self.rolls.len() {
+                    self.roll_controls(ui, track);
+                    self.roll_band(ui, track, low, high, cell_width);
+                    ui.add_space(10.0);
+                }
+            });
+
+        ui.add_space(8.0);
+        ui.label(RichText::new(self.tuning.info()).color(SECONDARY).size(12.0));
+    }
+
+    // ---------------------------------------------------------- samples
+
+    fn choose_samples_folder(&mut self) {
+        let Some(dir) = rfd::FileDialog::new().pick_folder() else {
+            return;
+        };
+        self.banks = bank_folders(&dir);
+        self.samples_dir = Some(dir);
+        self.bank_index = None;
+        if !self.banks.is_empty() {
+            self.load_bank(0);
+        }
+    }
+
+    fn load_bank(&mut self, index: usize) {
+        let Some(path) = self.banks.get(index).cloned() else {
+            return;
+        };
+        match mononym_engine::load_bank(&path) {
+            Ok(bank) => {
+                self.bank_index = Some(index);
+                self.set_bank(bank);
+            }
+            Err(err) => self.status = Some(err.to_string()),
+        }
+    }
+
+    fn set_bank(&mut self, bank: Vec<Arc<mononym_engine::SampleData>>) {
+        self.sample_names = bank.iter().map(|sample| sample.name.clone()).collect();
+        self.short_names = short_sample_names(&self.sample_names);
+        self.loaded_samples = bank.clone();
+        if let Some(engine) = &mut self.engine
+            && let Err(err) = engine.load_bank(bank)
+        {
+            self.status = Some(err.to_string());
+        }
+    }
+
+    fn handle_dropped(&mut self, paths: Vec<PathBuf>) {
+        let Some(first) = paths.first().cloned() else {
+            return;
+        };
+        if first.is_dir() {
+            self.banks = bank_folders(&first);
+            self.samples_dir = Some(first);
+            self.bank_index = None;
+            if !self.banks.is_empty() {
+                self.load_bank(0);
+            }
+            return;
+        }
+        let mut bank = Vec::new();
+        for path in paths {
+            match mononym_engine::load_sample(&path) {
+                Ok(sample) => bank.push(Arc::new(sample)),
+                Err(err) => self.status = Some(err.to_string()),
+            }
+        }
+        if !bank.is_empty() {
+            self.bank_index = None;
+            self.set_bank(bank);
+        }
+    }
+
+    /// The bank shown in the UI: the browsed bank, or the project's own samples.
+    fn bank_name(&self) -> Option<String> {
+        self.source_bank_name().or_else(|| {
+            self.project_path
+                .as_ref()
+                .map(|_| "Project".to_string())
+        })
+    }
+
+    fn source_bank_name(&self) -> Option<String> {
+        self.bank_index
+            .and_then(|index| self.banks.get(index))
+            .and_then(|path| path.file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+    }
+
+    // ---------------------------------------------------------- rhythm
+
+    fn push_rhythm(&mut self) {
+        let mut slots: [Option<EuclidTrack>; MAX_RHYTHM] = std::array::from_fn(|_| None);
+        for (slot, track) in slots.iter_mut().zip(self.rhythm.iter()) {
+            *slot = Some(track.to_core());
+        }
+        let update = RhythmUpdate {
+            tracks: slots,
+            ticks_per_step: self.rhythm_ticks_per_step,
+        };
+        if let Some(engine) = &mut self.engine
+            && let Err(err) = engine.set_rhythm(update)
+        {
+            self.status = Some(err.to_string());
+        }
+    }
+
+    fn rhythm_tracks(&self) -> Vec<EuclidTrack> {
+        self.rhythm.iter().map(EuclidTrackState::to_core).collect()
+    }
+
+    fn global_step(&self) -> u64 {
+        self.global_tick / self.rhythm_ticks_per_step.max(1) as u64
+    }
+
+    fn hits_now(&self) -> Vec<String> {
+        let step = self.global_step();
+        let any_solo = self.rhythm.iter().any(|track| track.soloed);
+        self.rhythm
+            .iter()
+            .filter(|track| !track.muted && (!any_solo || track.soloed))
+            .filter(|track| track.to_core().is_hit(step))
+            .map(|track| track.name.clone())
+            .collect()
+    }
+
+    /// Clears the UI-side pending ghosts once their edits have had a step 0
+    /// to land on (the engine applies them there).
+    fn reconcile_pending(&mut self) {
+        if !self.playing {
+            for track in &mut self.rhythm {
+                track.pending = None;
+            }
+            return;
+        }
+        let step = self.global_step();
+        let now = self.global_tick;
+        for track in &mut self.rhythm {
+            if track.pending.is_some()
+                && now > track.pending_since
+                && track.to_core().step_at(step) == Some(0)
+            {
+                track.pending = None;
+            }
+        }
+    }
+
+    fn rings_panel(&mut self, ui: &mut egui::Ui) {
+        let controls_height = 30.0;
+        let size = egui::vec2(ui.available_width(), (ui.available_height() - controls_height).max(120.0));
+        let (response, painter) = ui.allocate_painter(size, egui::Sense::click());
+        let rect = response.rect;
+        let center = rect.center();
+
+        let count = self.rhythm.len().max(1) as f32;
+        let max_radius = (rect.width().min(rect.height()) / 2.0 - 28.0).max(60.0);
+        // Leave room in the middle for the cycle readout.
+        let gap = ((max_radius - 74.0) / count).clamp(12.0, 44.0);
+
+        let playing_step = self.global_step();
+        let playing = self.playing;
+
+        for (index, track) in self.rhythm.iter().enumerate() {
+            let color = track_color(track.colour);
+            let radius = max_radius - index as f32 * gap;
+            if radius < 20.0 {
+                break;
+            }
+            let steps = track.steps.max(1);
+            let pattern = track.pattern();
+            let angle_of = |step: u32| {
+                -std::f32::consts::FRAC_PI_2
+                    + std::f32::consts::TAU * step as f32 / steps as f32
+            };
+            let position = |step: u32, radius: f32| {
+                center + egui::vec2(angle_of(step).cos(), angle_of(step).sin()) * radius
+            };
+
+            painter.circle_stroke(center, radius, Stroke::new(1.0_f32, BORDER));
+            let playhead = if playing {
+                track.to_core().step_at(playing_step)
+            } else {
+                None
+            };
+
+            // Sweep arc from step 0 to the current step.
+            if let Some(current) = playhead {
+                let points: Vec<egui::Pos2> = (0..=segments(current as usize))
+                    .map(|i| {
+                        let fraction = i as f32 / segments(current as usize) as f32;
+                        let step = current as f32 * fraction;
+                        center
+                            + egui::vec2(
+                                (-std::f32::consts::FRAC_PI_2
+                                    + std::f32::consts::TAU * step / steps as f32)
+                                    .cos(),
+                                (-std::f32::consts::FRAC_PI_2
+                                    + std::f32::consts::TAU * step / steps as f32)
+                                    .sin(),
+                            ) * radius
+                    })
+                    .collect();
+                painter.add(egui::Shape::line(
+                    points,
+                    Stroke::new(2.5_f32, color.gamma_multiply(0.75)),
+                ));
+            }
+
+            for step in 0..steps {
+                let hit = pattern.get(step as usize).copied().unwrap_or(false);
+                let dot = position(step, radius);
+                if hit {
+                    painter.circle_filled(dot, 4.5, color);
+                } else {
+                    painter.circle_stroke(dot, 2.5, Stroke::new(1.0_f32, SECONDARY));
+                }
+                if playhead == Some(step as u64) {
+                    if hit {
+                        painter.circle_filled(dot, 10.0, color.gamma_multiply(0.25));
+                        painter.circle_filled(dot, 6.0, color);
+                    } else {
+                        painter.circle_stroke(dot, 5.5, Stroke::new(1.5_f32, Color32::WHITE));
+                    }
+                }
+            }
+
+            // Queued pattern as faint dots on an outer ring.
+            if let Some(pending) = &track.pending {
+                let pending_pattern = pending.pattern();
+                for step in 0..steps {
+                    if pending_pattern.get(step as usize).copied().unwrap_or(false) {
+                        painter.circle_filled(
+                            position(step, radius + 7.0),
+                            2.0,
+                            color.gamma_multiply(0.35),
+                        );
+                    }
+                }
+            }
+        }
+
+        // 12 o'clock marker.
+        painter.line_segment(
+            [
+                center - egui::vec2(0.0, max_radius + 2.0),
+                center - egui::vec2(0.0, max_radius + 8.0),
+            ],
+            Stroke::new(1.5_f32, SECONDARY),
+        );
+
+        // Centre readout.
+        let tracks = self.rhythm_tracks();
+        let cycle = euclid::cycle_length(&tracks, ALIGNMENT_CAP);
+        let alignment = euclid::next_alignment(&tracks, self.global_step(), ALIGNMENT_CAP);
+        let cycle_text = cycle
+            .map(|cycle| cycle.to_string())
+            .unwrap_or_else(|| format!(">{ALIGNMENT_CAP}"));
+        painter.text(
+            center,
+            egui::Align2::CENTER_CENTER,
+            cycle_text,
+            egui::FontId::new(40.0, bold_family()),
+            TEXT,
+        );
+        painter.text(
+            center + egui::vec2(0.0, 26.0),
+            egui::Align2::CENTER_CENTER,
+            "step cycle",
+            egui::FontId::proportional(13.0),
+            SECONDARY,
+        );
+        let align_text = match alignment {
+            Some(tick) => format!("all align in {}", tick.saturating_sub(self.global_step())),
+            None => format!("all align > {ALIGNMENT_CAP}"),
+        };
+        painter.text(
+            center + egui::vec2(0.0, 44.0),
+            egui::Align2::CENTER_CENTER,
+            align_text,
+            egui::FontId::proportional(12.0),
+            HINT,
+        );
+
+        // "Now" readout, top left.
+        painter.text(
+            rect.left_top() + egui::vec2(10.0, 8.0),
+            egui::Align2::LEFT_TOP,
+            "Now",
+            egui::FontId::proportional(11.0),
+            HINT,
+        );
+        let hits = self.hits_now();
+        if !hits.is_empty() {
+            let mut label = hits.iter().take(3).cloned().collect::<Vec<_>>().join(" + ");
+            if hits.len() > 3 {
+                label.push_str(" +…");
+            } else if hits.len() > 1 {
+                label.push_str(" together");
+            }
+            painter.text(
+                rect.left_top() + egui::vec2(10.0, 22.0),
+                egui::Align2::LEFT_TOP,
+                label,
+                egui::FontId::proportional(12.0),
+                SECONDARY,
+            );
+        }
+
+        // Scroll rotates the ring under the pointer; click selects its row.
+        if let Some(pos) = response.hover_pos() {
+            let distance = (pos - center).length();
+            let ring = ((max_radius - distance) / gap).round();
+            if ring >= 0.0 && (ring as usize) < self.rhythm.len() {
+                let ring = ring as usize;
+                let scroll = ui.input(|input| input.raw_scroll_delta.y);
+                if scroll != 0.0 {
+                    let track = &mut self.rhythm[ring];
+                    let direction = if scroll > 0.0 { 1 } else { -1 };
+                    track.rotation =
+                        (track.rotation as i32 + direction).rem_euclid(track.steps as i32) as u32;
+                    self.push_rhythm();
+                }
+                if response.clicked() {
+                    self.selected_track = Some(ring);
+                }
+            }
+        }
+
+        ui.horizontal(|ui| {
+            let current = RHYTHM_STEP_LENGTHS
+                .iter()
+                .find(|(_, ticks)| *ticks == self.rhythm_ticks_per_step)
+                .map(|(label, _)| *label)
+                .unwrap_or("16th");
+            egui::ComboBox::from_id_salt("step_length")
+                .selected_text(current)
+                .width(104.0)
+                .show_ui(ui, |ui| {
+                    let mut changed = false;
+                    for (label, ticks) in RHYTHM_STEP_LENGTHS {
+                        changed |= ui
+                            .selectable_value(&mut self.rhythm_ticks_per_step, ticks, label)
+                            .changed();
+                    }
+                    if changed {
+                        self.push_rhythm();
+                    }
+                });
+            if ui.button("Reset").clicked()
+                && let Some(engine) = &mut self.engine
+                && let Err(err) = engine.reset_clock()
+            {
+                self.status = Some(err.to_string());
+            }
+            ui.label(
+                RichText::new("scroll a ring to rotate it")
+                    .color(HINT)
+                    .size(12.0),
+            );
+        });
+    }
+
+    fn track_rows(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label(bold("Tracks", 15.0));
+            ui.label(
+                RichText::new(format!(
+                    "{} of {}",
+                    self.rhythm.len(),
+                    MAX_EUCLID_TRACKS
+                ))
+                .color(SECONDARY)
+                .size(12.0),
+            );
+        });
+        ui.add_space(4.0);
+
+        let mut changed = false;
+        let mut delete_requested = None;
+        let selected = self.selected_track;
+        let sample_names = self.sample_names.clone();
+        let short_names = self.short_names.clone();
+        let missing_samples = self.missing_samples.clone();
+        let global_tick = self.global_tick;
+
+        TableBuilder::new(ui)
+            .id_salt("rhythm_rows")
+            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+            .column(Column::exact(3.0))
+            .column(Column::exact(26.0))
+            .column(Column::exact(86.0))
+            .column(Column::exact(52.0))
+            .column(Column::exact(52.0))
+            .column(Column::exact(52.0))
+            .column(Column::exact(52.0))
+            .column(Column::exact(150.0))
+            .column(Column::exact(56.0))
+            .column(Column::exact(48.0))
+            .column(Column::exact(22.0))
+            .column(Column::exact(22.0))
+            .column(Column::exact(20.0))
+            .header(18.0, |mut header| {
+                for title in [
+                    "", "", "", "Steps", "Hits", "Rotate", "Offset", "Sample", "Level", "Pitch",
+                    "M", "S", "",
+                ] {
+                    header.col(|ui| {
+                        if !title.is_empty() {
+                            ui.label(RichText::new(title).color(SECONDARY).size(11.0));
+                        }
+                    });
+                }
+            })
+            .body(|mut body| {
+                for index in 0..self.rhythm.len() {
+                    body.row(52.0, |mut row| {
+                        row.set_selected(selected == Some(index));
+                        let color = track_color(self.rhythm[index].colour);
+
+                        row.col(|ui| {
+                            let (rect, _) = ui.allocate_exact_size(
+                                egui::vec2(3.0, 34.0),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().rect_filled(rect, 1.5, color);
+                        });
+                        row.col(|ui| {
+                            let (rect, _) = ui.allocate_exact_size(
+                                egui::vec2(24.0, 24.0),
+                                egui::Sense::hover(),
+                            );
+                            let painter = ui.painter_at(rect);
+                            let pattern = self.rhythm[index].pattern();
+                            let steps = self.rhythm[index].steps.max(1);
+                            for step in 0..steps {
+                                let angle = -std::f32::consts::FRAC_PI_2
+                                    + std::f32::consts::TAU * step as f32 / steps as f32;
+                                let pos = rect.center()
+                                    + egui::vec2(angle.cos(), angle.sin()) * 9.0;
+                                if pattern.get(step as usize).copied().unwrap_or(false) {
+                                    painter.circle_filled(pos, 1.6, color);
+                                } else {
+                                    painter.circle_filled(pos, 0.9, HINT);
+                                }
+                            }
+                        });
+                        row.col(|ui| {
+                            if self.renaming == Some(index) {
+                                let response = ui.add(
+                                    egui::TextEdit::singleline(&mut self.rhythm[index].name)
+                                        .desired_width(80.0)
+                                        .font(egui::TextStyle::Small),
+                                );
+                                if response.lost_focus()
+                                    || ui.input(|input| input.key_pressed(egui::Key::Enter))
+                                {
+                                    self.renaming = None;
+                                    changed = true;
+                                }
+                            } else {
+                                ui.vertical(|ui| {
+                                    let label = ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&self.rhythm[index].name)
+                                                .color(TEXT)
+                                                .size(13.0),
+                                        )
+                                        .truncate()
+                                        .sense(egui::Sense::click()),
+                                    );
+                                    if label.double_clicked() {
+                                        self.renaming = Some(index);
+                                    }
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{}/{}",
+                                            self.rhythm[index].pulses,
+                                            self.rhythm[index].steps
+                                        ))
+                                        .color(SECONDARY)
+                                        .size(11.0),
+                                    );
+                                });
+                            }
+                        });
+
+                        // Steps, Hits, Rotate, Offset: timing edits go pending.
+                        let timing_before = self.rhythm[index].to_core();
+                        let mut timing_changed = false;
+                        for field in 0..4 {
+                            row.col(|ui| {
+                                let track = &mut self.rhythm[index];
+                                let value = match field {
+                                    0 => &mut track.steps,
+                                    1 => &mut track.pulses,
+                                    2 => &mut track.rotation,
+                                    _ => &mut track.offset,
+                                };
+                                let range = match field {
+                                    0 => 1..=32,
+                                    1 => 0..=32,
+                                    2 => 0..=31,
+                                    _ => 0..=31,
+                                };
+                                if ui.add(egui::DragValue::new(value).range(range).speed(0.2)).changed()
+                                {
+                                    timing_changed = true;
+                                }
+                            });
+                        }
+                        self.rhythm[index].normalize();
+                        if timing_changed {
+                            self.rhythm[index].queue_pending(global_tick);
+                            changed = true;
+                        }
+                        let _ = timing_before;
+
+                        row.col(|ui| {
+                            let track = &mut self.rhythm[index];
+                            let missing = track
+                                .sample
+                                .as_ref()
+                                .is_some_and(|name| missing_samples.contains(name));
+                            let selected_text = match &track.sample {
+                                None => RichText::new("None").size(12.0),
+                                Some(name) => {
+                                    let short = sample_names
+                                        .iter()
+                                        .position(|sample| sample == name)
+                                        .and_then(|position| short_names.get(position))
+                                        .cloned()
+                                        .unwrap_or_else(|| name.clone());
+                                    if missing {
+                                        RichText::new(format!("{short} (missing)"))
+                                            .size(12.0)
+                                            .color(PLAYHEAD)
+                                    } else {
+                                        RichText::new(short).size(12.0)
+                                    }
+                                }
+                            };
+                            egui::ComboBox::from_id_salt(("row_sample", index))
+                                .selected_text(selected_text)
+                                .width(140.0)
+                                .truncate()
+                                .show_ui(ui, |ui| {
+                                    changed |= ui
+                                        .selectable_value(&mut track.sample, None, "None")
+                                        .changed();
+                                    for (name, short) in sample_names.iter().zip(short_names.iter())
+                                    {
+                                        changed |= ui
+                                            .selectable_value(
+                                                &mut track.sample,
+                                                Some(name.clone()),
+                                                short,
+                                            )
+                                            .changed();
+                                    }
+                                });
+                        });
+                        row.col(|ui| {
+                            let track = &mut self.rhythm[index];
+                            changed |= velocity_bar(ui, &mut track.velocity, color);
+                        });
+                        row.col(|ui| {
+                            let track = &mut self.rhythm[index];
+                            changed |= ui
+                                .add(
+                                    egui::DragValue::new(&mut track.pitch)
+                                        .speed(0.1)
+                                        .range(-24.0..=24.0)
+                                        .suffix("st"),
+                                )
+                                .changed();
+                        });
+                        row.col(|ui| {
+                            let track = &mut self.rhythm[index];
+                            let fill = if track.muted { PLAYHEAD } else { INPUT };
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("M")
+                                            .size(11.0)
+                                            .color(if track.muted { BG } else { TEXT }),
+                                    )
+                                    .fill(fill)
+                                    .min_size(egui::vec2(20.0, 20.0)),
+                                )
+                                .clicked()
+                            {
+                                track.muted = !track.muted;
+                                changed = true;
+                            }
+                        });
+                        row.col(|ui| {
+                            let track = &mut self.rhythm[index];
+                            let fill = if track.soloed { PLAYHEAD } else { INPUT };
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("S")
+                                            .size(11.0)
+                                            .color(if track.soloed { BG } else { TEXT }),
+                                    )
+                                    .fill(fill)
+                                    .min_size(egui::vec2(20.0, 20.0)),
+                                )
+                                .clicked()
+                            {
+                                track.soloed = !track.soloed;
+                                changed = true;
+                            }
+                        });
+                        row.col(|ui| {
+                            let armed = self.delete_armed == Some(index);
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(if armed { "!" } else { "×" })
+                                            .size(13.0)
+                                            .color(if armed { ERROR } else { SECONDARY }),
+                                    )
+                                    .frame(false),
+                                )
+                                .on_hover_text("Delete track")
+                                .clicked()
+                            {
+                                if armed || self.rhythm.len() > 1 {
+                                    delete_requested = Some(index);
+                                } else {
+                                    self.delete_armed = Some(index);
+                                }
+                            }
+                        });
+                    });
+                }
+            });
+
+        if changed {
+            self.push_rhythm();
+        }
+        if let Some(index) = delete_requested {
+            if index < self.rhythm.len() {
+                self.rhythm.remove(index);
+            }
+            self.delete_armed = None;
+            self.selected_track = None;
+            self.push_rhythm();
+        }
+
+        if self.rhythm.len() < MAX_EUCLID_TRACKS {
+            ui.add_space(4.0);
+            let (rect, response) = ui.allocate_exact_size(
+                egui::vec2(ui.available_width().min(700.0), 34.0),
+                egui::Sense::click(),
+            );
+            dashed_rect(ui.painter(), rect, BORDER);
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                format!("+ Add track   ({} of {})", self.rhythm.len(), MAX_EUCLID_TRACKS),
+                egui::FontId::proportional(13.0),
+                if response.hovered() { TEXT } else { SECONDARY },
+            );
+            if response.clicked() {
+                let index = self.rhythm.len();
+                self.rhythm.push(EuclidTrackState::new(index));
+                self.selected_track = Some(index);
+                self.push_rhythm();
+            }
+        }
+    }
+
+    fn lanes_panel(&mut self, ui: &mut egui::Ui) {
+        let count = self.rhythm.len().max(1);
+        let lane_height = 32.0;
+        let header = 16.0;
+        let height = header + lane_height * count as f32;
+        let step_width = 22.0;
+        let history = 6i64;
+        let future = 50i64;
+        let (rect, _) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), height),
+            egui::Sense::hover(),
+        );
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 6.0, PANEL);
+
+        let now = self.global_step() as i64;
+        let lanes_top = rect.top() + header;
+        let now_x = rect.left() + history as f32 * step_width;
+
+        let hit_at = |index: usize, global: i64| -> bool {
+            if global < 0 {
+                return false;
+            }
+            let track = &self.rhythm[index];
+            let global = global as u64;
+            if global < track.offset as u64 {
+                return false;
+            }
+            let step = (global - track.offset as u64) % track.steps.max(1) as u64;
+            track
+                .pattern()
+                .get(step as usize)
+                .copied()
+                .unwrap_or(false)
+        };
+
+        // Coincidence highlights and bar lines behind the lanes.
+        for column in -history..=future {
+            let global = now + column;
+            if global < 0 {
+                continue;
+            }
+            let x = now_x + column as f32 * step_width;
+            let hits = (0..self.rhythm.len())
+                .filter(|&index| hit_at(index, global))
+                .count();
+            if hits >= 2 {
+                let alpha = if hits == 2 { 0.06 } else { 0.13 };
+                painter.rect_filled(
+                    egui::Rect::from_min_size(
+                        egui::pos2(x, lanes_top),
+                        egui::vec2(step_width, lane_height * count as f32),
+                    ),
+                    0.0,
+                    Color32::WHITE.gamma_multiply(alpha),
+                );
+            }
+            if global % 16 == 0 {
+                painter.line_segment(
+                    [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
+                    Stroke::new(1.0_f32, BORDER),
+                );
+                painter.text(
+                    egui::pos2(x + 2.0, rect.top() + 1.0),
+                    egui::Align2::LEFT_TOP,
+                    format!("bar {}", global / 16 + 1),
+                    egui::FontId::proportional(9.0),
+                    HINT,
+                );
+            }
+        }
+
+        // Lane dots.
+        for (index, track) in self.rhythm.iter().enumerate() {
+            let y = lanes_top + index as f32 * lane_height + lane_height / 2.0;
+            let color = track_color(track.colour);
+            let dim = if track.muted { 0.3 } else { 1.0 };
+            for column in -history..=future {
+                let x = now_x + column as f32 * step_width + step_width / 2.0;
+                let history_alpha = if column < 0 { 0.4 } else { 1.0 };
+                if hit_at(index, now + column) {
+                    painter.circle_filled(
+                        egui::pos2(x, y),
+                        3.0,
+                        color.gamma_multiply(dim * history_alpha),
+                    );
+                } else {
+                    painter.circle_filled(
+                        egui::pos2(x, y),
+                        1.2,
+                        HINT.gamma_multiply(dim * history_alpha),
+                    );
+                }
+            }
+        }
+
+        // Playhead through the current column.
+        let playhead_x = now_x + step_width / 2.0;
+        painter.line_segment(
+            [
+                egui::pos2(playhead_x, rect.top()),
+                egui::pos2(playhead_x, rect.bottom()),
+            ],
+            Stroke::new(1.5_f32, Color32::WHITE),
+        );
+        painter.text(
+            egui::pos2(playhead_x + 3.0, rect.top() + 1.0),
+            egui::Align2::LEFT_TOP,
+            "now",
+            egui::FontId::proportional(9.0),
+            TEXT,
+        );
+    }
+
+    fn rhythm_view(&mut self, ui: &mut egui::Ui) {
+        StripBuilder::new(ui)
+            .size(Size::relative(0.4))
+            .size(Size::remainder())
+            .horizontal(|mut strip| {
+                strip.cell(|ui| {
+                    self.rings_panel(ui);
+                });
+                strip.cell(|ui| {
+                    egui::Frame::new()
+                        .fill(PANEL)
+                        .inner_margin(egui::Margin::symmetric(10, 8))
+                        .corner_radius(8.0)
+                        .show(ui, |ui| {
+                            self.track_rows(ui);
+                        });
+                });
+            });
+    }
+}
+
+impl MononymApp {
+    fn project_title(&self) -> String {
+        self.project_path
+            .as_ref()
+            .and_then(|path| path.file_stem())
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Untitled".to_string())
+    }
+
+    fn to_project(&self) -> Project {
+        Project {
+            version: PROJECT_VERSION,
+            tempo: self.bpm,
+            master_db: self.master_db,
+            take_names: self.take_names.clone(),
+            tuning: self.tuning.to_project(),
+            rhythm: RhythmSettings {
+                ticks_per_step: self.rhythm_ticks_per_step,
+            },
+            rhythm_tracks: self
+                .rhythm
+                .iter()
+                .map(|track| project::RhythmTrack {
+                    name: track.name.clone(),
+                    colour: track.colour,
+                    steps: track.steps,
+                    hits: track.pulses,
+                    rotation: track.rotation,
+                    offset: track.offset,
+                    sample: track.sample.clone(),
+                    level: track.velocity,
+                    pitch: track.pitch,
+                    muted: track.muted,
+                    soloed: track.soloed,
+                })
+                .collect(),
+            rolls: self
+                .rolls
+                .iter()
+                .map(|roll| Roll {
+                    name: roll.name.clone(),
+                    colour: roll.colour,
+                    voice: waveform_id(roll.waveform),
+                    steps: roll.steps,
+                    note_length: roll.note_length,
+                    notes: roll
+                        .notes
+                        .iter()
+                        .map(|note| RollNote {
+                            start: note.start,
+                            length: note.length,
+                            degree: note.degree,
+                            velocity: note.velocity,
+                        })
+                        .collect(),
+                })
+                .collect(),
+            samples: self.sample_table.clone(),
+            view: ProjectView {
+                view: match self.view {
+                    View::Rhythm => "rhythm",
+                    View::Rolls => "rolls",
+                }
+                .to_string(),
+                selected_track: self.selected_track,
+                lanes_height: self.lanes_height,
+            },
+        }
+    }
+
+    fn apply_project(&mut self, project: Project, project_dir: Option<PathBuf>) {
+        if self.playing {
+            self.toggle_playing();
+        }
+        self.bpm = project.tempo;
+        self.master_db = project.master_db;
+        self.take_names = project.take_names.clone();
+        self.tuning = TuningKind::from_project(&project.tuning);
+        self.rhythm_ticks_per_step = project.rhythm.ticks_per_step;
+        self.rhythm = project
+            .rhythm_tracks
+            .iter()
+            .map(|track| EuclidTrackState {
+                name: track.name.clone(),
+                colour: track.colour,
+                steps: track.steps,
+                pulses: track.hits,
+                rotation: track.rotation,
+                offset: track.offset,
+                sample: track.sample.clone(),
+                velocity: track.level,
+                pitch: track.pitch,
+                muted: track.muted,
+                soloed: track.soloed,
+                pending: None,
+                pending_since: 0,
+            })
+            .collect();
+        if self.rhythm.is_empty() {
+            self.rhythm.push(EuclidTrackState::new(0));
+        }
+        self.rolls = project
+            .rolls
+            .iter()
+            .map(|roll| RollTrackState {
+                name: roll.name.clone(),
+                colour: roll.colour,
+                notes: roll
+                    .notes
+                    .iter()
+                    .map(|note| {
+                        NoteEvent::new(
+                            note.start as usize,
+                            note.length as usize,
+                            note.degree,
+                            note.velocity,
+                        )
+                    })
+                    .collect(),
+                waveform: waveform_from_id(&roll.voice),
+                steps: roll.steps,
+                note_length: roll.note_length,
+            })
+            .collect();
+        self.view = match project.view.view.as_str() {
+            "rolls" => View::Rolls,
+            _ => View::Rhythm,
+        };
+        self.selected_track = project.view.selected_track;
+        self.lanes_height_override = Some(project.view.lanes_height);
+        self.sample_table = project.samples.clone();
+        self.missing_samples.clear();
+
+        match &project_dir {
+            Some(dir) => {
+                let mut bank = Vec::new();
+                for entry in &project.samples {
+                    let path = dir.join(&entry.file);
+                    match mononym_engine::load_sample(&path) {
+                        Ok(mut sample) => {
+                            // Tracks refer to the project's sample name, which can
+                            // differ from the stored file's stem after a clash.
+                            sample.name = entry.name.clone();
+                            bank.push(Arc::new(sample));
+                        }
+                        Err(_) => self.missing_samples.push(entry.name.clone()),
+                    }
+                }
+                self.set_project_bank(bank);
+            }
+            None => {
+                self.loaded_samples.clear();
+                self.sample_names.clear();
+                self.short_names.clear();
+                self.missing_samples =
+                    project.samples.iter().map(|sample| sample.name.clone()).collect();
+                if let Some(engine) = &mut self.engine {
+                    let _ = engine.load_bank(Vec::new());
+                }
+            }
+        }
+
+        if let Some(engine) = &mut self.engine {
+            let _ = engine.set_tempo(self.bpm);
+            let _ = engine.set_tuning(self.tuning.tuning());
+            let _ = engine.set_master_volume(self.master_db);
+        }
+        self.push_all_rolls();
+        self.push_rhythm();
+        self.project_path = project_dir;
+        self.last_autosave = Instant::now();
+        self.saved_project = self.to_project();
+    }
+
+    fn set_project_bank(&mut self, bank: Vec<Arc<mononym_engine::SampleData>>) {
+        self.sample_names = bank.iter().map(|sample| sample.name.clone()).collect();
+        self.short_names = short_sample_names(&self.sample_names);
+        self.loaded_samples = bank.clone();
+        if let Some(engine) = &mut self.engine
+            && let Err(err) = engine.load_bank(bank)
+        {
+            self.status = Some(err.to_string());
+        }
+    }
+
+    fn is_dirty(&self) -> bool {
+        !self.saved_project.content_eq(&self.to_project())
+    }
+
+    fn request_action(&mut self, action: PendingAction) {
+        self.stop_recording();
+        if self.is_dirty() {
+            self.pending_action = Some(action);
+        } else {
+            self.perform_action(action);
+        }
+    }
+
+    fn perform_action(&mut self, action: PendingAction) {
+        match action {
+            PendingAction::New => {
+                self.apply_project(default_project(), None);
+                self.project_path = None;
+                self.takes.clear();
+                self.saved_project = self.to_project();
+            }
+            PendingAction::Open(path) => self.open_project(path),
+            PendingAction::Quit => self.closing = true,
+        }
+    }
+
+    fn open_dialog(&mut self) {
+        let Some(dir) = rfd::FileDialog::new()
+            .set_title("Open Mononym project")
+            .pick_folder()
+        else {
+            return;
+        };
+        if dir.join(project::PROJECT_FILE).exists() {
+            self.request_action(PendingAction::Open(dir));
+        } else {
+            self.status = Some(format!(
+                "Couldn’t open {}: it doesn’t contain a project.ron.",
+                dir.display()
+            ));
+        }
+    }
+
+    fn open_project(&mut self, dir: PathBuf) {
+        let title = dir
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_else(|| dir.display().to_string());
+        match project::load_project(&dir) {
+            Ok(project) => {
+                self.apply_project(project, Some(dir.clone()));
+                for message in recover_parts(&dir.join("recordings")) {
+                    self.status = Some(message);
+                }
+                self.takes = list_takes(&self.recordings_dir(), &self.take_names);
+                self.add_recent(dir.clone());
+                let recovery = dir.join(project::RECOVERY_FILE);
+                if let Some(project) = project::read_recovery(&recovery) {
+                    self.recovery_prompt = Some(RecoveryPrompt {
+                        path: recovery,
+                        project,
+                        project_dir: Some(dir),
+                    });
+                }
+            }
+            Err(err) => {
+                self.status = Some(format!("Couldn’t open {title}: {err}"));
+            }
+        }
+    }
+
+    fn save_project(&mut self, save_as: bool) -> bool {
+        let path = if save_as || self.project_path.is_none() {
+            let title = self.project_title();
+            let Some(chosen) = rfd::FileDialog::new()
+                .set_title("Save Mononym project")
+                .set_file_name(format!("{title}.mononym"))
+                .add_filter("Mononym project", &["mononym"])
+                .save_file()
+            else {
+                return false;
+            };
+            Some(project::project_dir_from_choice(&chosen))
+        } else {
+            self.project_path.clone()
+        };
+        let Some(path) = path else {
+            return false;
+        };
+        match self.write_project(&path) {
+            Ok(()) => {
+                self.project_path = Some(path.clone());
+                self.adopt_untitled_takes(&path);
+                self.takes = list_takes(&self.recordings_dir(), &self.take_names);
+                self.add_recent(path);
+                true
+            }
+            Err(message) => {
+                self.status = Some(message);
+                false
+            }
+        }
+    }
+
+    fn write_project(&mut self, dir: &Path) -> Result<(), String> {
+        let mut project = self.to_project();
+        let mut used: Vec<String> = self
+            .rhythm
+            .iter()
+            .filter_map(|track| track.sample.clone())
+            .collect();
+        used.sort();
+        used.dedup();
+        let browsing_bank = self.source_bank_name();
+        let mut to_store = Vec::new();
+        let mut preserved = Vec::new();
+        for name in &used {
+            let Some(sample) = self
+                .loaded_samples
+                .iter()
+                .find(|sample| &sample.name == name)
+            else {
+                continue;
+            };
+            let Some(source) = &sample.source else {
+                if let Some(entry) = self.sample_table.iter().find(|entry| &entry.name == name) {
+                    preserved.push(entry.clone());
+                }
+                continue;
+            };
+            let bank = self
+                .sample_table
+                .iter()
+                .find(|entry| &entry.name == name)
+                .and_then(|entry| entry.bank.clone())
+                .or_else(|| browsing_bank.clone());
+            to_store.push(SampleToStore {
+                name: name.clone(),
+                source: source.clone(),
+                original_name: source
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| format!("{name}.wav")),
+                bank,
+            });
+        }
+        project::save_project(&mut project, dir, &to_store, &preserved)
+            .map_err(|err| format!("Couldn’t save {}: {err}", self.project_title()))?;
+        self.sample_table = project.samples.clone();
+        self.saved_project = self.to_project();
+        self.last_autosave = Instant::now();
+        self.clear_recovery();
+        Ok(())
+    }
+
+    /// Moves takes recorded before the first save into the new project folder.
+    fn adopt_untitled_takes(&mut self, project_dir: &Path) {
+        let old_dir = self.config_dir.join("recordings").join("untitled");
+        let new_dir = project_dir.join("recordings");
+        if !old_dir.is_dir() {
+            return;
+        }
+        let _ = std::fs::create_dir_all(&new_dir);
+        let title = self
+            .project_path
+            .as_ref()
+            .and_then(|path| path.file_stem())
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Untitled".to_string());
+        let mut files: Vec<PathBuf> = std::fs::read_dir(&old_dir)
+            .map(|entries| entries.filter_map(Result::ok).map(|entry| entry.path()).collect())
+            .unwrap_or_default();
+        files.sort();
+        for file in files {
+            if file.extension().and_then(|extension| extension.to_str()) != Some("wav") {
+                continue;
+            }
+            let number = file
+                .file_name()
+                .and_then(|name| name.to_string_lossy().rsplit(" - take ").next().map(str::to_string))
+                .and_then(|rest| rest.split(['.', ' ']).next().and_then(|n| n.parse::<u32>().ok()))
+                .unwrap_or(1);
+            let mut target = new_dir.join(format!("{title} - take {number}.wav"));
+            let mut next = number;
+            while target.exists() {
+                next += 1;
+                target = new_dir.join(format!("{title} - take {next}.wav"));
+            }
+            let _ = std::fs::rename(&file, &target);
+        }
+        let _ = std::fs::remove_dir(&old_dir);
+    }
+
+    fn add_recent(&mut self, path: PathBuf) {
+        self.recent.retain(|entry| entry != &path);
+        self.recent.insert(0, path);
+        self.recent.truncate(8);
+        save_recent(&self.config_dir, &self.recent);
+    }
+
+    fn recovery_path(&self) -> PathBuf {
+        match &self.project_path {
+            Some(dir) => dir.join(project::RECOVERY_FILE),
+            None => self.config_dir.join(project::RECOVERY_FILE),
+        }
+    }
+
+    fn autosave_if_due(&mut self) {
+        if self.is_dirty() && self.last_autosave.elapsed().as_secs() >= 60 {
+            let project = self.to_project();
+            let _ = project::write_recovery(&self.recovery_path(), &project);
+            self.last_autosave = Instant::now();
+        }
+    }
+
+    fn clear_recovery(&mut self) {
+        let _ = std::fs::remove_file(self.config_dir.join(project::RECOVERY_FILE));
+        if let Some(dir) = &self.project_path {
+            let _ = std::fs::remove_file(dir.join(project::RECOVERY_FILE));
+        }
+    }
+
+    fn file_menu(&mut self, ui: &mut egui::Ui) {
+        ui.menu_button("File", |ui| {
+            if ui.button("New        ⌘N").clicked() {
+                ui.close();
+                self.request_action(PendingAction::New);
+            }
+            if ui.button("Open…        ⌘O").clicked() {
+                ui.close();
+                self.open_dialog();
+            }
+            let recent = self.recent.clone();
+            ui.menu_button("Open Recent", |ui| {
+                if recent.is_empty() {
+                    ui.label(RichText::new("No recent projects").color(HINT));
+                }
+                for path in recent {
+                    let name = path
+                        .file_stem()
+                        .map(|stem| stem.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.display().to_string());
+                    if ui.button(name).clicked() {
+                        ui.close();
+                        self.request_action(PendingAction::Open(path));
+                    }
+                }
+            });
+            ui.separator();
+            if ui.button("Save        ⌘S").clicked() {
+                ui.close();
+                self.save_project(false);
+            }
+            if ui.button("Save As…        ⇧⌘S").clicked() {
+                ui.close();
+                self.save_project(true);
+            }
+        });
+    }
+
+    fn shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.wants_keyboard_input() {
+            return;
+        }
+        let (new, open, save, save_as, record) = ctx.input_mut(|input| {
+            use egui::{Key, KeyboardShortcut, Modifiers};
+            (
+                input.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::N)),
+                input.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::O)),
+                input.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::S)),
+                input.consume_shortcut(&KeyboardShortcut::new(
+                    Modifiers::COMMAND | Modifiers::SHIFT,
+                    Key::S,
+                )),
+                input.consume_key(Modifiers::NONE, Key::R),
+            )
+        });
+        if record {
+            self.toggle_record();
+        }
+        if new {
+            self.request_action(PendingAction::New);
+        }
+        if open {
+            self.open_dialog();
+        }
+        if save_as {
+            self.save_project(true);
+        } else if save {
+            self.save_project(false);
+        }
+    }
+
+    fn prompts(&mut self, ctx: &egui::Context) {
+        if let Some(action) = self.pending_action.clone() {
+            let title = self.project_title();
+            egui::Window::new("Unsaved changes")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.label(format!("Save changes to {title}?"));
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Save").clicked() && self.save_project(false) {
+                            self.pending_action = None;
+                            self.perform_action(action.clone());
+                        }
+                        if ui.button("Don’t save").clicked() {
+                            if self.project_path.is_none() && !self.takes.is_empty() {
+                                self.delete_prompt = Some(action.clone());
+                            } else {
+                                self.pending_action = None;
+                                self.clear_recovery();
+                                self.perform_action(action.clone());
+                            }
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.pending_action = None;
+                        }
+                    });
+                });
+        }
+
+        if let Some(action) = self.delete_prompt.clone() {
+            egui::Window::new("Recordings")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.label(format!("Also delete {} recordings?", self.takes.len()));
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Delete").clicked() {
+                            let dir = self.config_dir.join("recordings").join("untitled");
+                            let _ = std::fs::remove_dir_all(dir);
+                            self.takes.clear();
+                            self.delete_prompt = None;
+                            self.pending_action = None;
+                            self.clear_recovery();
+                            self.perform_action(action.clone());
+                        }
+                        if ui.button("Keep").clicked() {
+                            self.delete_prompt = None;
+                            self.pending_action = None;
+                            self.clear_recovery();
+                            self.perform_action(action.clone());
+                        }
+                    });
+                });
+        }
+
+        if let Some(prompt) = self.recovery_prompt.clone() {
+            let title = prompt
+                .project_dir
+                .as_ref()
+                .and_then(|dir| dir.file_stem())
+                .map(|stem| stem.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "Untitled".to_string());
+            egui::Window::new("Recovered project")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.label(format!(
+                        "Mononym closed before {title} was saved. Restore the unsaved changes?"
+                    ));
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Restore").clicked() {
+                            self.apply_project(prompt.project.clone(), prompt.project_dir.clone());
+                            let _ = std::fs::remove_file(&prompt.path);
+                            self.recovery_prompt = None;
+                        }
+                        if ui.button("Discard").clicked() {
+                            let _ = std::fs::remove_file(&prompt.path);
+                            self.recovery_prompt = None;
+                        }
+                    });
+                });
+        }
+    }
+
+    fn missing_banner(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!(
+                    "{} {} missing",
+                    self.missing_samples.len(),
+                    if self.missing_samples.len() == 1 {
+                        "sample is"
+                    } else {
+                        "samples are"
+                    }
+                ))
+                .color(PLAYHEAD)
+                .size(12.0),
+            );
+            if ui.button("Find samples…").clicked() {
+                self.find_samples();
+            }
+        });
+    }
+
+    fn find_samples(&mut self) {
+        let Some(dir) = rfd::FileDialog::new()
+            .set_title("Find missing samples")
+            .pick_folder()
+        else {
+            return;
+        };
+        let Some(project_dir) = self.project_path.clone() else {
+            return;
+        };
+        let mut files = Vec::new();
+        collect_files(&dir, &mut files);
+
+        let samples_dir = project_dir.join(project::SAMPLES_DIR);
+        let _ = std::fs::create_dir_all(&samples_dir);
+        for entry in self.sample_table.clone() {
+            let target = project_dir.join(&entry.file);
+            if target.exists() {
+                continue;
+            }
+            for candidate in &files {
+                let name_matches = candidate
+                    .file_name()
+                    .map(|name| {
+                        name.to_string_lossy() == entry.original_name
+                            || candidate
+                                .file_stem()
+                                .map(|stem| stem.to_string_lossy() == entry.name)
+                                .unwrap_or(false)
+                    })
+                    .unwrap_or(false);
+                if !name_matches {
+                    continue;
+                }
+                let hash = project::sha256_file(candidate);
+                if let (Some(found), Some(wanted)) = (&hash, &entry.hash)
+                    && found != wanted
+                {
+                    continue;
+                }
+                if std::fs::copy(candidate, &target).is_ok() {
+                    break;
+                }
+            }
+        }
+        // Re-read whichever samples are now present, without touching the
+        // project's unsaved track edits.
+        let mut bank = Vec::new();
+        let mut missing = Vec::new();
+        for entry in &self.sample_table {
+            let path = project_dir.join(&entry.file);
+            match mononym_engine::load_sample(&path) {
+                Ok(mut sample) => {
+                    sample.name = entry.name.clone();
+                    bank.push(Arc::new(sample));
+                }
+                Err(_) => missing.push(entry.name.clone()),
+            }
+        }
+        self.missing_samples = missing;
+        self.set_project_bank(bank);
+    }
+}
+
+/// The layout a brand-new project starts with.
+fn default_project() -> Project {
+    let mut project = Project::default();
+    project.rhythm_tracks = (0..3)
+        .map(|index| project::RhythmTrack {
+            name: format!("Euclid {}", index + 1),
+            colour: index,
+            ..project::RhythmTrack::default()
+        })
+        .collect();
+    project.rolls = vec![
+        Roll {
+            name: "Roll 1".to_string(),
+            colour: 0,
+            voice: "sine".to_string(),
+            steps: 16,
+            note_length: 2,
+            notes: Vec::new(),
+        },
+        Roll {
+            name: "Roll 2".to_string(),
+            colour: 1,
+            voice: "triangle".to_string(),
+            steps: 16,
+            note_length: 1,
+            notes: Vec::new(),
+        },
+    ];
+    project
+}
+
+impl MononymApp {
+    fn recordings_dir(&self) -> PathBuf {
+        match &self.project_path {
+            Some(dir) => dir.join("recordings"),
+            None => self.config_dir.join("recordings").join("untitled"),
+        }
+    }
+
+    fn next_take_path(&self) -> PathBuf {
+        let dir = self.recordings_dir();
+        let title = self.project_title();
+        let prefix = format!("{title} - take ");
+        let mut highest = 0u32;
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.filter_map(Result::ok) {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if let Some(rest) = name.strip_prefix(&prefix)
+                    && let Some(number) = rest
+                        .split(['.', ' '])
+                        .next()
+                        .and_then(|number| number.parse::<u32>().ok())
+                {
+                    highest = highest.max(number);
+                }
+            }
+        }
+        dir.join(format!("{title} - take {}.wav", highest + 1))
+    }
+
+    fn start_recording(&mut self) {
+        if self.capture.is_some() || self.engine.is_none() {
+            return;
+        }
+        let path = self.next_take_path();
+        let Some(engine) = &mut self.engine else {
+            return;
+        };
+        match engine.start_capture(path) {
+            Ok(take) => {
+                self.capture = Some(take);
+                self.armed = false;
+                self.recording_started = Some(Instant::now());
+            }
+            Err(err) => {
+                self.status = Some(format!(
+                    "Couldn’t start recording: {err}. Playback carries on."
+                ))
+            }
+        }
+    }
+
+    fn stop_recording(&mut self) {
+        if let Some(engine) = &mut self.engine {
+            let _ = engine.stop_capture();
+        }
+    }
+
+    fn toggle_record(&mut self) {
+        if self.capture.is_some() {
+            self.stop_recording();
+        } else if self.playing {
+            self.start_recording();
+        } else {
+            self.armed = !self.armed;
+        }
+    }
+
+    fn poll_capture(&mut self) {
+        let finished = self
+            .capture
+            .as_ref()
+            .is_some_and(|take| take.shared.finished());
+        if !finished {
+            return;
+        }
+        let Some(take) = self.capture.take() else {
+            return;
+        };
+        if let Some(error) = take.shared.error() {
+            self.status = Some(format!(
+                "Recording stopped: {error}. The take so far is saved."
+            ));
+        }
+        self.recording_started = None;
+        let path = take.path.clone();
+        let gaps = take.shared.dropped_blocks() > 0;
+        self.takes = list_takes(&self.recordings_dir(), &self.take_names);
+        if gaps
+            && let Some(entry) = self.takes.iter_mut().find(|entry| entry.path == path)
+        {
+            entry.may_have_gaps = true;
+        }
+    }
+
+    fn record_controls(&mut self, ui: &mut egui::Ui) {
+        let recording = self.capture.is_some();
+        let red = Color32::from_rgb(0xE0, 0x5A, 0x5A);
+        let (rect, response) =
+            ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::click());
+        let painter = ui.painter_at(rect);
+        if recording {
+            let pulse = 0.5 + 0.5 * (ui.input(|input| input.time) as f32 * 2.0).sin();
+            painter.circle_stroke(
+                rect.center(),
+                9.0 + pulse * 2.0,
+                Stroke::new(1.0_f32, red.gamma_multiply(0.4)),
+            );
+        }
+        if recording || self.armed {
+            painter.circle_filled(rect.center(), 6.5, red);
+        } else {
+            painter.circle_stroke(rect.center(), 6.5, Stroke::new(1.5_f32, red));
+        }
+        if response.on_hover_text("Record (R)").clicked() {
+            self.toggle_record();
+        }
+
+        if let Some(started) = self.recording_started {
+            let secs = started.elapsed().as_secs();
+            ui.label(
+                RichText::new(format!("{}:{:02}", secs / 60, secs % 60))
+                    .color(red)
+                    .monospace(),
+            );
+        } else if self.armed {
+            ui.label(RichText::new("Armed").color(red).size(12.0));
+        }
+
+        let takes = self.takes.len();
+        if ui
+            .selectable_label(self.takes_open, format!("Takes {takes}"))
+            .clicked()
+        {
+            self.takes_open = !self.takes_open;
+        }
+    }
+
+    fn meter_controls(&mut self, ui: &mut egui::Ui) {
+        if let Some(meter) = &self.meter {
+            let (left, right) = meter.take();
+            update_hold(&mut self.meter_hold[0], &mut self.meter_hold_at[0], left);
+            update_hold(&mut self.meter_hold[1], &mut self.meter_hold_at[1], right);
+        }
+        let (rect, _) =
+            ui.allocate_exact_size(egui::vec2(54.0, 13.0), egui::Sense::hover());
+        let painter = ui.painter_at(rect);
+        for (channel, hold) in self.meter_hold.iter().enumerate() {
+            let bar = egui::Rect::from_min_size(
+                egui::pos2(rect.left(), rect.top() + channel as f32 * 7.0),
+                egui::vec2(rect.width(), 5.0),
+            );
+            painter.rect_filled(bar, 2.0, INPUT);
+            let db = dbfs(*hold);
+            let fraction = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
+            let color = if db > 0.0 {
+                Color32::from_rgb(0xE8, 0x4A, 0x4A)
+            } else if db > -6.0 {
+                PLAYHEAD
+            } else {
+                SECONDARY
+            };
+            painter.rect_filled(
+                egui::Rect::from_min_size(bar.min, egui::vec2(bar.width() * fraction, bar.height())),
+                2.0,
+                color,
+            );
+        }
+        let clipped = self.meter.as_ref().is_some_and(|meter| meter.clipped());
+        let (dot, dot_response) =
+            ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::click());
+        ui.painter().circle_filled(
+            dot.center(),
+            3.5,
+            if clipped {
+                Color32::from_rgb(0xE8, 0x4A, 0x4A)
+            } else {
+                HINT
+            },
+        );
+        if clipped && dot_response.clicked() && let Some(meter) = &self.meter {
+            meter.clear_clip();
+        }
+
+        ui.label(RichText::new("Master").color(SECONDARY).size(12.0));
+        if ui
+            .add(
+                egui::DragValue::new(&mut self.master_db)
+                    .range(-24.0..=6.0)
+                    .speed(0.5)
+                    .suffix(" dB"),
+            )
+            .changed()
+        {
+            if let Some(engine) = &mut self.engine {
+                let _ = engine.set_master_volume(self.master_db);
+            }
+        }
+    }
+
+    fn takes_window(&mut self, ctx: &egui::Context) {
+        if !self.takes_open {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("Takes")
+            .open(&mut open)
+            .resizable(true)
+            .default_width(460.0)
+            .anchor(egui::Align2::RIGHT_TOP, [-12.0, 64.0])
+            .show(ctx, |ui| {
+                self.takes_list(ui);
+            });
+        self.takes_open = open;
+    }
+
+    fn takes_list(&mut self, ui: &mut egui::Ui) {
+        if self.takes.is_empty() {
+            ui.label(RichText::new("No takes yet.").color(SECONDARY));
+            return;
+        }
+        let mut play = None;
+        let mut reveal = None;
+        let mut delete = None;
+        let mut commit_rename = None;
+
+        egui::Grid::new("takes_grid")
+            .num_columns(4)
+            .striped(true)
+            .show(ui, |ui| {
+                ui.label(RichText::new("Name").color(SECONDARY).size(11.0));
+                ui.label(RichText::new("Length").color(SECONDARY).size(11.0));
+                ui.label(RichText::new("Recorded").color(SECONDARY).size(11.0));
+                ui.label(RichText::new("").color(SECONDARY).size(11.0));
+                ui.end_row();
+
+                for index in 0..self.takes.len() {
+                    let take = self.takes[index].clone();
+                    if self.renaming_take == Some(index) {
+                        let response = ui.add(
+                            egui::TextEdit::singleline(&mut self.takes[index].name)
+                                .desired_width(150.0),
+                        );
+                        if response.lost_focus()
+                            || ui.input(|input| input.key_pressed(egui::Key::Enter))
+                        {
+                            commit_rename = Some(index);
+                        }
+                    } else {
+                        let label = ui.add(
+                            egui::Label::new(RichText::new(&take.name).color(TEXT))
+                                .truncate()
+                                .sense(egui::Sense::click()),
+                        );
+                        if label.double_clicked() {
+                            self.renaming_take = Some(index);
+                        }
+                        if take.may_have_gaps {
+                            ui.label(RichText::new("may have gaps").color(PLAYHEAD).size(10.0));
+                        }
+                    }
+                    ui.label(
+                        RichText::new(format!(
+                            "{}:{:02}",
+                            take.seconds as u64 / 60,
+                            take.seconds as u64 % 60
+                        ))
+                        .color(SECONDARY)
+                        .monospace(),
+                    );
+                    ui.label(RichText::new(&take.recorded).color(HINT).size(11.0));
+                    ui.horizontal(|ui| {
+                        let playing = self.playing_take.as_ref() == Some(&take.path);
+                        if ui.small_button(if playing { "■" } else { "▶" }).clicked() {
+                            play = Some((take.path.clone(), playing));
+                        }
+                        if ui.small_button("Find").clicked() {
+                            reveal = Some(take.path.clone());
+                        }
+                        let armed = self.delete_take_armed == Some(index);
+                        if ui
+                            .small_button(if armed { "sure?" } else { "Delete" })
+                            .clicked()
+                        {
+                            if armed {
+                                delete = Some((index, take.path.clone()));
+                            } else {
+                                self.delete_take_armed = Some(index);
+                            }
+                        }
+                    });
+                    ui.end_row();
+                }
+            });
+
+        if let Some((path, playing)) = play {
+            if playing {
+                self.stop_take();
+            } else {
+                self.start_take(&path);
+            }
+        }
+        if let Some(path) = reveal {
+            let _ = std::process::Command::new("open").arg("-R").arg(path).spawn();
+        }
+        if let Some((index, path)) = delete {
+            match trash::delete(&path) {
+                Ok(()) => {
+                    self.takes.remove(index);
+                    self.delete_take_armed = None;
+                }
+                Err(err) => self.status = Some(format!("Couldn’t delete the take: {err}")),
+            }
+        }
+        if let Some(index) = commit_rename {
+            self.renaming_take = None;
+            self.rename_take(index);
+        }
+    }
+
+    fn start_take(&mut self, path: &Path) {
+        // A take and Mononym's own playback are mutually exclusive.
+        if self.playing {
+            self.toggle_playing();
+        }
+        match mononym_engine::load_sample(path) {
+            Ok(sample) => {
+                let data = Arc::new(sample);
+                if let Some(engine) = &mut self.engine {
+                    let _ = engine.play_take(Arc::clone(&data));
+                }
+                self.playing_take = Some(path.to_path_buf());
+                self.playing_take_data = Some(data);
+            }
+            Err(err) => self.status = Some(format!("Couldn’t play the take: {err}")),
+        }
+    }
+
+    fn stop_take(&mut self) {
+        if let Some(engine) = &mut self.engine {
+            let _ = engine.stop_take();
+        }
+        self.playing_take = None;
+        self.playing_take_data = None;
+    }
+
+    fn rename_take(&mut self, index: usize) {
+        let display = self.takes[index].name.clone();
+        if display.trim().is_empty() {
+            return;
+        }
+        let old = self.takes[index].path.clone();
+        let file_name = old
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let new_path = old.with_file_name(format!("{}.wav", sanitize_file_name(&display)));
+        if new_path != old && std::fs::rename(&old, &new_path).is_ok() {
+            self.takes[index].path = new_path.clone();
+            self.take_names.retain(|(file, _)| file != &file_name);
+            self.take_names.push((
+                new_path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                display,
+            ));
+        }
+    }
+}
+
+/// Tracks a peak with a 1.5 s hold.
+fn update_hold(hold: &mut f32, at: &mut Instant, peak: f32) {
+    if peak > *hold {
+        *hold = peak;
+        *at = Instant::now();
+    } else if at.elapsed().as_secs_f32() > 1.5 {
+        *hold = peak;
+    }
+}
+
+/// Keeps a rename from breaking paths.
+fn sanitize_file_name(name: &str) -> String {
+    name.chars()
+        .map(|c| if matches!(c, '/' | ':') { '-' } else { c })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// Lists the takes in a folder, newest first.
+fn list_takes(dir: &Path, names: &[(String, String)]) -> Vec<TakeEntry> {
+    let mut takes: Vec<(std::time::SystemTime, TakeEntry)> = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        if path.extension().and_then(|extension| extension.to_str()) != Some("wav") {
+            continue;
+        }
+        let file_name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let seconds = hound::WavReader::open(&path)
+            .ok()
+            .map(|reader| {
+                let spec = reader.spec();
+                reader.len() as f32 / spec.channels as f32 / spec.sample_rate as f32
+            })
+            .unwrap_or(0.0);
+        let modified = entry
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        let recorded = chrono::DateTime::<chrono::Local>::from(modified)
+            .format("%b %d, %H:%M")
+            .to_string();
+        let name = names
+            .iter()
+            .find(|(file, _)| file == &file_name)
+            .map(|(_, display)| display.clone())
+            .unwrap_or_else(|| take_display_name(&file_name));
+        takes.push((
+            modified,
+            TakeEntry {
+                path,
+                name,
+                seconds,
+                recorded,
+                may_have_gaps: false,
+            },
+        ));
+    }
+    takes.sort_by_key(|(time, _)| std::cmp::Reverse(*time));
+    takes.into_iter().map(|(_, take)| take).collect()
+}
+
+fn take_display_name(file_name: &str) -> String {
+    let stem = file_name.strip_suffix(".wav").unwrap_or(file_name);
+    match stem.rsplit(" - take ").next() {
+        Some(number) if number.parse::<u32>().is_ok() => format!("Take {number}"),
+        _ => stem.to_string(),
+    }
+}
+
+/// Repairs `.wav.part` files left by a crash: patches the header from the file
+/// length and renames them "(recovered)".
+fn recover_parts(dir: &Path) -> Vec<String> {
+    let mut messages = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return messages;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        let name = path.file_name().map(|name| name.to_string_lossy().into_owned());
+        let Some(name) = name else { continue };
+        let Some(stem) = name.strip_suffix(".wav.part") else {
+            continue;
+        };
+        let Ok(mut bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let repaired = bytes.len() > 44
+            && bytes.starts_with(b"RIFF")
+            && bytes.get(8..12) == Some(b"WAVE")
+            && {
+                let length = bytes.len() as u32;
+                bytes[4..8].copy_from_slice(&(length - 8).to_le_bytes());
+                if let Some(position) = bytes
+                    .windows(4)
+                    .position(|window| window == b"data")
+                {
+                    let data_size = length - (position as u32 + 8);
+                    bytes[position + 4..position + 8].copy_from_slice(&data_size.to_le_bytes());
+                    true
+                } else {
+                    false
+                }
+            };
+        if repaired {
+            let target = path.with_file_name(format!("{stem} (recovered).wav"));
+            if std::fs::write(&target, &bytes).is_ok() {
+                let _ = std::fs::remove_file(&path);
+                messages.push(format!("Recovered a take as {}", target.display()));
+            }
+        } else {
+            messages.push(format!("Couldn’t repair {}", path.display()));
+        }
+    }
+    messages
+}
+
+fn config_dir() -> PathBuf {
+    directories::BaseDirs::new()
+        .map(|dirs| dirs.config_dir().join("Mononym"))
+        .unwrap_or_else(|| PathBuf::from(".mononym-config"))
+}
+
+fn recent_path(config: &Path) -> PathBuf {
+    config.join("recent.ron")
+}
+
+fn load_recent(config: &Path) -> Vec<PathBuf> {
+    let mut recent: Vec<PathBuf> = std::fs::read_to_string(recent_path(config))
+        .ok()
+        .and_then(|text| ron::from_str(&text).ok())
+        .unwrap_or_default();
+    recent.retain(|path| path.exists());
+    recent
+}
+
+fn save_recent(config: &Path, recent: &[PathBuf]) {
+    let text =
+        ron::ser::to_string_pretty(recent, ron::ser::PrettyConfig::default()).unwrap_or_default();
+    let _ = project::write_atomic(&recent_path(config), &text);
+}
+
+fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_files(&path, out);
+        } else if path.is_file() {
+            out.push(path);
+        }
+    }
+}
+
+fn segments(current: usize) -> usize {
+    (current * 3).max(2)
+}
+
+fn dashed_rect(painter: &egui::Painter, rect: egui::Rect, color: Color32) {
+    let dash = 6.0;
+    let gap = 4.0;
+    let stroke = Stroke::new(1.0_f32, color);
+    for (from, to) in [
+        (rect.left_top(), rect.right_top()),
+        (rect.right_top(), rect.right_bottom()),
+        (rect.right_bottom(), rect.left_bottom()),
+        (rect.left_bottom(), rect.left_top()),
+    ] {
+        let length = (to - from).length();
+        let direction = (to - from) / length;
+        let mut travelled = 0.0;
+        while travelled < length {
+            let end = (travelled + dash).min(length);
+            painter.line_segment(
+                [from + direction * travelled, from + direction * end],
+                stroke,
+            );
+            travelled += dash + gap;
+        }
+    }
+}
+
+fn velocity_bar(ui: &mut egui::Ui, velocity: &mut f32, color: Color32) -> bool {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(52.0, 10.0), egui::Sense::click_and_drag());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 3.0, INPUT);
+    painter.rect_filled(
+        egui::Rect::from_min_size(
+            rect.min,
+            egui::vec2(rect.width() * *velocity, rect.height()),
+        ),
+        3.0,
+        color,
+    );
+    let mut changed = false;
+    if (response.dragged() || response.clicked())
+        && let Some(pos) = response.interact_pointer_pos()
+    {
+        let value = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+        if (*velocity - value).abs() > f32::EPSILON {
+            *velocity = value;
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Strips the prefix shared by every sample in a bank, e.g.
+/// "30 Strings To Tape TOM 1501 F#0" -> "F#0".
+fn short_sample_names(names: &[String]) -> Vec<String> {
+    let Some(first) = names.first() else {
+        return Vec::new();
+    };
+    let mut prefix = first.clone();
+    for name in &names[1..] {
+        while !name.starts_with(&prefix) {
+            prefix.pop();
+            if prefix.is_empty() {
+                break;
+            }
+        }
+    }
+    names
+        .iter()
+        .map(|name| {
+            let rest = name
+                .strip_prefix(&prefix)
+                .unwrap_or(name)
+                .trim_start_matches([' ', '-', '_', '.']);
+            if rest.is_empty() {
+                name.clone()
+            } else {
+                rest.to_string()
+            }
+        })
+        .collect()
+}
+
+/// The folders that act as sample banks: immediate subfolders, or the folder
+/// itself when it has no subfolders.
+fn bank_folders(dir: &Path) -> Vec<PathBuf> {
+    let mut folders: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .filter(|path| path.is_dir())
+                .collect()
+        })
+        .unwrap_or_default();
+    folders.sort();
+    if folders.is_empty() {
+        vec![dir.to_path_buf()]
+    } else {
+        folders
+    }
+}
+
+impl eframe::App for MononymApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let mut steps = [None; MAX_TRACKS];
+        if let Some(engine) = &self.engine {
+            self.global_tick = engine.current_tick();
+            for (track, slot) in steps.iter_mut().enumerate() {
+                *slot = engine.current_step(track);
+            }
+        }
+        self.current_step = steps;
+        self.reconcile_pending();
+        self.shortcuts(ctx);
+        self.autosave_if_due();
+        self.poll_capture();
+
+        let dropped: Vec<PathBuf> = ctx.input(|input| {
+            input
+                .raw
+                .dropped_files
+                .iter()
+                .filter_map(|file| file.path.clone())
+                .collect()
+        });
+        if !dropped.is_empty() {
+            self.handle_dropped(dropped);
+        }
+
+        // Space toggles transport from either view, unless a text field has focus.
+        if !ctx.wants_keyboard_input()
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Space))
+        {
+            self.toggle_playing();
+        }
+
+        if self.playing || self.capture.is_some() || self.playing_take.is_some() {
+            ctx.request_repaint();
+        }
+
+        if self.closing {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else if ctx.input(|input| input.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if self.is_dirty() {
+                self.pending_action = Some(PendingAction::Quit);
+            } else {
+                self.closing = true;
+            }
+        }
+
+        egui::TopBottomPanel::top("bar")
+            .exact_height(56.0)
+            .frame(egui::Frame::new().fill(TOP_BAR).inner_margin(egui::Margin::symmetric(14, 0)))
+            .show(ctx, |ui| {
+                self.top_bar(ui);
+            });
+
+        if self.view == View::Rhythm {
+            let default_height = 16.0 + 32.0 * self.rhythm.len().max(1) as f32 + 16.0;
+            let mut panel = egui::TopBottomPanel::bottom("lanes")
+                .frame(
+                    egui::Frame::new()
+                        .fill(PANEL)
+                        .inner_margin(egui::Margin::symmetric(8, 6)),
+                );
+            panel = match self.lanes_height_override.take() {
+                Some(height) => panel.exact_height(height),
+                None => panel.resizable(true).min_height(70.0).default_height(default_height),
+            };
+            let response = panel.show(ctx, |ui| {
+                self.lanes_panel(ui);
+            });
+            self.lanes_height = response.response.rect.height();
+        }
+
+        if !self.missing_samples.is_empty() {
+            egui::TopBottomPanel::top("missing")
+                .frame(
+                    egui::Frame::new()
+                        .fill(PANEL)
+                        .inner_margin(egui::Margin::symmetric(12, 4)),
+                )
+                .show(ctx, |ui| {
+                    self.missing_banner(ui);
+                });
+        }
+
+        match self.view {
+            View::Rhythm => {
+                egui::CentralPanel::default()
+                    .frame(
+                        egui::Frame::new()
+                            .fill(BG)
+                            .inner_margin(egui::Margin::symmetric(8, 8)),
+                    )
+                    .show(ctx, |ui| {
+                        self.rhythm_view(ui);
+                    });
+            }
+            View::Rolls => {
+                egui::CentralPanel::default()
+                    .frame(
+                        egui::Frame::new()
+                            .fill(BG)
+                            .inner_margin(egui::Margin::symmetric(12, 8)),
+                    )
+                    .show(ctx, |ui| {
+                        self.rolls_view(ui);
+                    });
+            }
+        }
+
+        self.prompts(ctx);
+        self.takes_window(ctx);
+
+        if let Some(status) = &self.status {
+            egui::TopBottomPanel::bottom("status")
+                .frame(egui::Frame::new().fill(TOP_BAR))
+                .show(ctx, |ui| {
+                    ui.label(RichText::new(status).color(ERROR).size(12.0));
+                });
+        }
+    }
+}
+
+fn main() -> eframe::Result {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1280.0, 760.0])
+            .with_min_inner_size([1280.0, 760.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Mononym",
+        options,
+        Box::new(|cc| Ok(Box::new(MononymApp::new(cc)))),
+    )
+}
