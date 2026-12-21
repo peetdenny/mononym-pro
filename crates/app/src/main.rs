@@ -20,9 +20,9 @@ use egui_extras::{Column, Size, StripBuilder, TableBuilder};
 use mononym_core::euclid::{self, EuclidTrack, MAX_EUCLID_TRACKS};
 use mononym_core::tuning::{Cents, TuningSystem};
 use mononym_engine::{
-    Clip, Engine, LaneParams, MAX_CLIPS, MAX_RHYTHM, MAX_STEPS, MAX_TRACKS, NoteEvent, PPQ, Phase,
-    Queued, RHYTHM_STEP_LENGTHS, RhythmShared, RhythmUpdate, RollMix, RollShared, SampleData, Take,
-    TrackNotes, TrackVoice, Waveform, dbfs,
+    Clip, Engine, LaneParams, MAX_CLIPS, MAX_NOTES, MAX_RHYTHM, MAX_STEPS, MAX_TRACKS, NoteEvent,
+    PPQ, Phase, Queued, RHYTHM_STEP_LENGTHS, RhythmShared, RhythmUpdate, RollMix, RollShared,
+    SampleData, Take, TrackNotes, TrackVoice, Waveform, dbfs,
 };
 use project::{
     PROJECT_VERSION, Project, ProjectView, RhythmSettings, Roll, RollClip, RollNote, SampleToStore,
@@ -2217,6 +2217,11 @@ impl MononymApp {
                 .position(|note| note.degree == degree && note.contains(step))
             {
                 notes.remove(index);
+            } else if notes.len() >= MAX_NOTES {
+                self.status = Some(format!(
+                    "This clip is full ({MAX_NOTES} notes). Remove some notes to add more."
+                ));
+                return;
             } else {
                 notes.push(NoteEvent::new(step, length, degree, 100));
             }

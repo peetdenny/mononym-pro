@@ -251,7 +251,7 @@ impl Engine {
         self.send(Command::SetRollClip {
             track: track as u8,
             slot: slot as u8,
-            notes,
+            notes: notes.map(Box::new),
         })
     }
 
@@ -514,7 +514,11 @@ impl AudioProcessor {
             }
             Command::SetRollClip { track, slot, notes } => {
                 self.sequencer
-                    .set_clip(track as usize, slot as usize, notes)
+                    .set_clip(track as usize, slot as usize, notes.as_deref());
+                if let Some(notes) = notes {
+                    // Copied in; the box is freed on the UI thread.
+                    retire(&mut self.garbage, Garbage::Notes(notes));
+                }
             }
             Command::LaunchRollClip { track, slot } => {
                 self.sequencer.launch(track as usize, slot as usize)
@@ -942,7 +946,7 @@ mod tests {
             Command::SetRollClip {
                 track,
                 slot: 0,
-                notes: Some(notes),
+                notes: Some(Box::new(notes)),
             },
             Command::LaunchRollClip { track, slot: 0 },
         ]
@@ -1068,7 +1072,10 @@ mod tests {
         harness.send(Command::SetRollClip {
             track: 0,
             slot: 1,
-            notes: Some(TrackNotes::from_notes(8, &[NoteEvent::new(0, 1, 2, 100)])),
+            notes: Some(Box::new(TrackNotes::from_notes(
+                8,
+                &[NoteEvent::new(0, 1, 2, 100)],
+            ))),
         });
         harness.send(Command::StopAllClips);
         harness.send(Command::SetSample {
@@ -1291,7 +1298,7 @@ mod tests {
         harness.send(Command::SetRollClip {
             track: 0,
             slot: 2,
-            notes: Some(TrackNotes::from_notes(16, &[])),
+            notes: Some(Box::new(TrackNotes::from_notes(16, &[]))),
         });
         harness.send(Command::SetPlaying(true));
         harness.peak(6000 * 5);
