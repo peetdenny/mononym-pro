@@ -350,6 +350,26 @@ fn clip_label(name: Option<&str>, cycle: Cycle) -> String {
     label
 }
 
+/// A clip's address in the Perform grid: track 2, slot 3 is "2.3".
+fn clip_address(track: usize, slot: usize) -> String {
+    format!("{}.{}", track + 1, slot + 1)
+}
+
+/// What a scene plays, by clip address ("1.1 2.3 3.2"); tracks it stops
+/// are left out. "Empty" when it plays nothing.
+fn scene_summary(picks: &[Option<usize>]) -> String {
+    let parts: Vec<String> = picks
+        .iter()
+        .enumerate()
+        .filter_map(|(track, pick)| pick.map(|slot| clip_address(track, slot)))
+        .collect();
+    if parts.is_empty() {
+        "Empty".to_string()
+    } else {
+        parts.join(" ")
+    }
+}
+
 /// The name a copied clip gets: "Fast kick" becomes "Fast kick 2", or the
 /// next number not already taken on that track. Unnamed stays unnamed.
 fn copy_name(name: Option<&str>, taken: &[&str]) -> Option<String> {
@@ -387,9 +407,20 @@ enum SceneMenu {
 
 /// One line of text, cut short with "…" if it doesn't fit `width`.
 fn one_line(ui: &egui::Ui, text: &str, size: f32, color: Color32, width: f32) -> Arc<egui::Galley> {
+    one_line_font(ui, text, egui::FontId::proportional(size), color, width)
+}
+
+/// `one_line` in any font, such as monospace for clip addresses.
+fn one_line_font(
+    ui: &egui::Ui,
+    text: &str,
+    font: egui::FontId,
+    color: Color32,
+    width: f32,
+) -> Arc<egui::Galley> {
     let mut job = egui::text::LayoutJob::single_section(
         text.to_string(),
-        egui::TextFormat::simple(egui::FontId::proportional(size), color),
+        egui::TextFormat::simple(font, color),
     );
     job.wrap = egui::text::TextWrapping {
         max_width: width.max(1.0),
@@ -404,7 +435,7 @@ fn one_line(ui: &egui::Ui, text: &str, size: f32, color: Color32, width: f32) ->
 struct EuclidTrackState {
     name: String,
     colour: usize,
-    /// The lane's clips. Slot n is scene n in the Perform grid.
+    /// The lane's clips: row n of this track's column in the Perform grid.
     clips: [Option<Cycle>; MAX_CLIPS],
     /// Each slot's clip name, if it has one.
     clip_names: [Option<String>; MAX_CLIPS],
@@ -3365,7 +3396,7 @@ impl MononymApp {
     /// scene list beside it. Here a click launches.
     fn perform_view(&mut self, ui: &mut egui::Ui) {
         let lanes = self.rhythm.len();
-        let label_width = 18.0;
+        let label_width = 0.0;
         let scene_width = 150.0;
         let scene_gap = 18.0;
         let header = 46.0;
@@ -3463,13 +3494,6 @@ impl MononymApp {
         // The grid: each column is a track's clips 1 to 8.
         for slot in 0..MAX_CLIPS {
             let y = top + header + slot as f32 * (row + gap);
-            ui.painter().text(
-                egui::pos2(left - 8.0, y + row / 2.0),
-                egui::Align2::RIGHT_CENTER,
-                format!("{}", slot + 1),
-                egui::FontId::monospace(11.0),
-                HINT,
-            );
             for (index, &(playing, queued)) in states.iter().enumerate() {
                 let x = left + index as f32 * (column + gap);
                 let rect = egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(column, row));
@@ -3484,12 +3508,20 @@ impl MononymApp {
                     .as_ref()
                     .is_some_and(|picks| picks.get(index).copied().flatten() == Some(slot));
                 let painter = ui.painter();
+                let address = clip_address(index, slot);
                 let Some(clip) = track.clips[slot] else {
                     painter.rect_stroke(
                         rect,
                         4.0,
                         Stroke::new(1.0_f32, BORDER),
                         egui::StrokeKind::Inside,
+                    );
+                    painter.text(
+                        egui::pos2(rect.right() - 6.0, rect.center().y),
+                        egui::Align2::RIGHT_CENTER,
+                        &address,
+                        egui::FontId::monospace(10.0),
+                        BORDER,
                     );
                     if response.hovered() {
                         painter.text(
@@ -3561,12 +3593,28 @@ impl MononymApp {
                     }
                 }
                 let text_left = centre.x + radius + 8.0;
+                let address_galley = one_line_font(
+                    ui,
+                    &address,
+                    egui::FontId::monospace(10.0),
+                    if lit { BG } else { HINT },
+                    f32::INFINITY,
+                );
+                let address_width = address_galley.size().x;
+                ui.painter().galley(
+                    egui::pos2(
+                        rect.right() - 6.0 - address_width,
+                        rect.center().y - address_galley.size().y / 2.0,
+                    ),
+                    address_galley,
+                    ink,
+                );
                 let galley = one_line(
                     ui,
                     &clip_label(track.clip_name(slot), clip),
                     12.0,
                     ink,
-                    rect.right() - text_left - 6.0,
+                    rect.right() - text_left - 12.0 - address_width,
                 );
                 let text_pos = egui::pos2(text_left, rect.center().y - galley.size().y / 2.0);
                 ui.painter().galley(text_pos, galley, ink);
@@ -3642,9 +3690,22 @@ impl MononymApp {
             let name = self.scene_names[scene]
                 .clone()
                 .unwrap_or_else(|| format!("Scene {}", scene + 1));
+            let picks: Vec<Option<usize>> = lanes_now.iter().map(|(_, pick)| *pick).collect();
             let galley = one_line(ui, &name, 13.0, ink, rect.width() - 52.0);
-            let text_pos = egui::pos2(rect.left() + 28.0, rect.center().y - galley.size().y / 2.0);
-            ui.painter().galley(text_pos, galley, ink);
+            let summary = one_line_font(
+                ui,
+                &scene_summary(&picks),
+                egui::FontId::monospace(10.0),
+                if lit { BG } else { HINT },
+                rect.width() - 52.0,
+            );
+            let block = galley.size().y + 2.0 + summary.size().y;
+            let text_top = rect.center().y - block / 2.0;
+            let summary_top = text_top + galley.size().y + 2.0;
+            ui.painter()
+                .galley(egui::pos2(rect.left() + 28.0, text_top), galley, ink);
+            ui.painter()
+                .galley(egui::pos2(rect.left() + 28.0, summary_top), summary, ink);
             ui.painter().text(
                 egui::pos2(rect.right() - 10.0, rect.center().y),
                 egui::Align2::RIGHT_CENTER,
@@ -5727,6 +5788,14 @@ fn main() -> eframe::Result {
 #[cfg(test)]
 mod perform_tests {
     use super::*;
+
+    #[test]
+    fn scene_summary_lists_clip_addresses() {
+        assert_eq!(clip_address(1, 2), "2.3");
+        assert_eq!(scene_summary(&[Some(0), Some(2), Some(1)]), "1.1 2.3 3.2");
+        assert_eq!(scene_summary(&[None, Some(4), None]), "2.5");
+        assert_eq!(scene_summary(&[None, None]), "Empty");
+    }
 
     #[test]
     fn copies_count_up_from_two() {

@@ -8,9 +8,9 @@ Today scene n is "clip slot n on every track", so a scene can only combine 1.1 +
 
 ## The change
 
-- **The grid is each track's clips.** Column = track, and the 8 cells down it are that track's clips 1 to 8. The rows are no longer scenes, so they're labelled 1–8 down the left edge as clip numbers.
+- **The grid is each track's clips.** Column = track, and the 8 cells down it are that track's clips 1 to 8. The rows are no longer scenes, so there are no row numbers; instead each cell shows its address (track.clip, e.g. "2.3") at its right edge, faintly in empty cells. (Peet first read row 4 as scene 4, so the row numbers went.)
 - **A scene is a list of choices, one per track:** play clip *n*, or stop. Scene 1 could be 1.1 + 2.3 + 3.2 + stop. There's only one copy of each clip, so editing clip 2.3 changes it in every scene that uses it.
-- **The scene list** stays on the right, with a gap and a "Scenes" heading (with the hint "right-click to save a mix" under it), so it doesn't read as belonging to the rows next to it. It has the same 8 buttons, names, keys 1–8 and Stop all clips.
+- **The scene list** stays on the right, with a gap and a "Scenes" heading (with the hint "right-click to save a mix" under it), so it doesn't read as belonging to the rows next to it. It has the same 8 buttons, names, keys 1–8 and Stop all clips. Under each scene's name is what it plays, by address ("1.1 2.3 3.2"; tracks it stops are left out, cut short with "…" if long), or "Empty".
 
 ## Making and seeing scenes
 
@@ -32,7 +32,7 @@ The same as now: every track switches on the next bar in one engine command, and
 ## Two small fixes from earlier today
 
 - **Empty cells:** hovering shows a faint +, and double-clicking makes a clip there, copying the track's playing clip like + does. A single click still does nothing, so stray taps stay safe.
-- **Clip strip in the Rhythm view:** each square shows its number (1–8) when hovered or selected, and the tooltip reads "Clip 2: Fast kick. Double-click to play it from the next bar", the same number as the grid's left edge.
+- **Clip strip in the Rhythm view:** each square shows its number (1–8) when hovered or selected, and the tooltip reads "Clip 2: Fast kick. Double-click to play it from the next bar", the same number as the second half of the grid's address.
 
 ## Engine
 
