@@ -11,6 +11,7 @@ The users are Peet and his son (8). It's an instrument for playing around, not a
  
 - `docs/`: feature specs for Euclidean rhythm tracks, save and open, and recording. They were written before or while the features were built by another agent, so **the code may differ from them**. When they disagree, check with Peet before changing behaviour. Then update the spec so it describes what was actually built.
 - `docs/backlog.md`: future ideas, roughly in priority order.
+- Launches go through one app-level `PerformAction` so mouse, keyboard and (later) a Launchpad behave alike. Don't launch from inside a widget handler.
  
 ## Rules that must not break
  
@@ -24,14 +25,15 @@ The users are Peet and his son (8). It's an instrument for playing around, not a
 - Piano rolls step in 16ths (24 ticks).
 - Rhythm tracks share one step length: 8th = 48 ticks, 16th = 24, 32nd = 12, 16th triplet = 16. This applies to Rhythm tracks only.
 - Rhythm tracks are in **polymeter**: each moves forward one step per Rhythm step, and patterns realign every LCM of their step counts.
-- From Play (or Reset) with no edits, `step = (globalStep - offset) mod n`, and the track is silent while `globalStep < offset`. Rotation is applied as `pattern[i] = base[(i + r) mod n]`.
+- Each Rhythm track (lane) holds up to 8 **clips** (patterns) and plays at most one. A **bar** is 4 beats (384 ticks) counted from Play or Reset; every step length divides it.
+- From Play (or Reset) with no edits, `step = (globalStep - offset) mod n`, and the track is silent while `globalStep < offset`. A clip launched while playing starts at its step 0 on the next bar, so then `step = (globalStep - launchStep - offset) mod n`. Rotation is applied as `pattern[i] = base[(i + r) mod n]`.
 - Each track keeps its own position, so a live edit doesn't snap it back to that formula:
   - **Steps** lands on the track's next step and carries on from the same place: on step 4 of 8, changing to 12 plays step 5 of 12 next. If the next step doesn't exist in the new length (step 6 of 8 changed to 4), the track starts a new cycle at step 0.
   - **Hits, rotation and offset** take effect at **that track's next step 0**. An offset change then delays that step 0 by (new − old) mod n steps.
   - Sample, level, pitch, mute and solo take effect immediately, even while another edit is waiting.
-  - A track added while playing joins in step with the master clock, as if it had been there from the start.
-- **Step length** changes on the next step boundary, and every track keeps its place.
-- **Reset** happens on the next Rhythm step boundary while playing: the clock, every Rhythm track (with all edits applied) and the piano rolls restart together. While stopped, every edit applies at once.
+  - **Launching a clip** or **stopping a track** lands on the next bar, while playing. Editing a clip that isn't playing changes nothing that's heard. A track added while playing starts its first clip on the next bar.
+- **Step length** changes on the next bar, and every track keeps its place, so bars always fall on Rhythm steps.
+- **Reset** happens on the next Rhythm step boundary while playing: the clock, every Rhythm track (with all edits and queued launches applied) and the piano rolls restart together. While stopped, every edit applies at once.
 - The engine publishes what each track is actually playing (`RhythmShared`); the UI draws rings, lanes and the alignment readout from that, never from its own edited values.
  
 ### Euclidean patterns

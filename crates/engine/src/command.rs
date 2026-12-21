@@ -103,8 +103,84 @@ impl TrackNotes {
 /// Maximum samples the engine holds at once (every sample any track uses).
 pub const MAX_SAMPLES: usize = 512;
 
-/// One Rhythm track as the engine sees it. Plain data, so it crosses the
+/// Clip slots per Rhythm lane. Slot n is scene n in the Perform grid.
+pub const MAX_CLIPS: usize = 8;
+
+/// A Rhythm clip: one Euclidean pattern. Plain data, so it crosses the
 /// queue without touching the heap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Clip {
+    pub steps: u8,
+    pub pulses: u8,
+    pub rotation: u8,
+    pub offset: u8,
+}
+
+impl Default for Clip {
+    fn default() -> Self {
+        Self {
+            steps: 8,
+            pulses: 3,
+            rotation: 0,
+            offset: 0,
+        }
+    }
+}
+
+impl Clip {
+    /// Clamps every field into range (validation clamps, it doesn't reject).
+    pub fn clamped(mut self) -> Self {
+        self.steps = self.steps.clamp(1, 32);
+        self.pulses = self.pulses.min(self.steps);
+        self.rotation = self.rotation.min(self.steps - 1);
+        self.offset = self.offset.min(31);
+        self
+    }
+}
+
+/// What a Rhythm lane owns whatever clip it plays: its sound and its mix.
+/// These apply at once.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LaneParams {
+    /// Index into the engine's sample table.
+    pub sample: Option<u16>,
+    /// Gain, 0 to 1, ramped on the lane's bus.
+    pub level: f32,
+    /// Playback rate: 2^(pitch / 12).
+    pub rate: f32,
+    pub muted: bool,
+    pub soloed: bool,
+}
+
+impl Default for LaneParams {
+    fn default() -> Self {
+        Self {
+            sample: None,
+            level: 0.8,
+            rate: 1.0,
+            muted: false,
+            soloed: false,
+        }
+    }
+}
+
+impl LaneParams {
+    pub fn clamped(mut self) -> Self {
+        self.level = if self.level.is_finite() {
+            self.level.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.rate = if self.rate.is_finite() {
+            self.rate.clamp(0.25, 4.0)
+        } else {
+            1.0
+        };
+        self
+    }
+}
+
+/// One Rhythm track as the engine plays it: a lane and its playing clip.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RhythmTrackParams {
     pub steps: u8,
@@ -123,38 +199,49 @@ pub struct RhythmTrackParams {
 
 impl Default for RhythmTrackParams {
     fn default() -> Self {
-        Self {
-            steps: 8,
-            pulses: 3,
-            rotation: 0,
-            offset: 0,
-            sample: None,
-            level: 0.8,
-            rate: 1.0,
-            muted: false,
-            soloed: false,
-        }
+        Self::new(LaneParams::default(), Clip::default())
     }
 }
 
 impl RhythmTrackParams {
+    pub fn new(lane: LaneParams, clip: Clip) -> Self {
+        let lane = lane.clamped();
+        let clip = clip.clamped();
+        Self {
+            steps: clip.steps,
+            pulses: clip.pulses,
+            rotation: clip.rotation,
+            offset: clip.offset,
+            sample: lane.sample,
+            level: lane.level,
+            rate: lane.rate,
+            muted: lane.muted,
+            soloed: lane.soloed,
+        }
+    }
+
+    pub fn lane(&self) -> LaneParams {
+        LaneParams {
+            sample: self.sample,
+            level: self.level,
+            rate: self.rate,
+            muted: self.muted,
+            soloed: self.soloed,
+        }
+    }
+
+    pub fn clip(&self) -> Clip {
+        Clip {
+            steps: self.steps,
+            pulses: self.pulses,
+            rotation: self.rotation,
+            offset: self.offset,
+        }
+    }
+
     /// Clamps every field into range (validation clamps, it doesn't reject).
-    pub fn clamped(mut self) -> Self {
-        self.steps = self.steps.clamp(1, 32);
-        self.pulses = self.pulses.min(self.steps);
-        self.rotation = self.rotation.min(self.steps - 1);
-        self.offset = self.offset.min(31);
-        self.level = if self.level.is_finite() {
-            self.level.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        self.rate = if self.rate.is_finite() {
-            self.rate.clamp(0.25, 4.0)
-        } else {
-            1.0
-        };
-        self
+    pub fn clamped(self) -> Self {
+        Self::new(self.lane(), self.clip())
     }
 
     /// Whether the fields that only change at the track's next step 0 differ.
@@ -165,12 +252,14 @@ impl RhythmTrackParams {
     }
 }
 
-/// A Rhythm panel edit. Tracks are addressed by slot, and a slot keeps its
-/// track for the track's whole life, so deleting one track never moves
-/// another. `None` slots are empty.
+/// The Rhythm lanes' sound and mix, and the shared step length. Lanes are
+/// addressed by slot, and a slot keeps its lane for the lane's whole life,
+/// so deleting one lane never moves another. `None` slots are empty, and
+/// emptying a slot deletes its clips too. Patterns travel separately, as
+/// clips (see [`Command::SetClip`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RhythmUpdate {
-    pub tracks: [Option<RhythmTrackParams>; MAX_RHYTHM],
+    pub lanes: [Option<LaneParams>; MAX_RHYTHM],
     pub ticks_per_step: u16,
 }
 
@@ -265,6 +354,27 @@ pub enum Command {
     },
     SetTuning(TuningTable),
     SetRhythm(RhythmUpdate),
+    /// Stores a clip in a lane's slot, or empties the slot. Editing the
+    /// playing clip follows the live-edit rules; any other clip is silent
+    /// until it's launched. Emptying the playing slot stops the lane on the
+    /// next bar.
+    SetClip {
+        lane: u8,
+        slot: u8,
+        clip: Option<Clip>,
+    },
+    /// Starts a lane's clip from its step 0 on the next bar (at once when
+    /// stopped). An empty slot is ignored.
+    LaunchClip {
+        lane: u8,
+        slot: u8,
+    },
+    /// Silences a lane from the next bar.
+    StopLane {
+        lane: u8,
+    },
+    /// Silences every lane from the next bar; the clock keeps running.
+    StopAllClips,
     /// Restarts every Rhythm track and roll from step 0: on the next Rhythm
     /// step when playing, at once when stopped.
     ResetClock,

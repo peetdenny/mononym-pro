@@ -254,6 +254,34 @@ impl Engine {
         self.send(Command::SetRhythm(update))
     }
 
+    pub fn set_clip(
+        &mut self,
+        lane: usize,
+        slot: usize,
+        clip: Option<crate::command::Clip>,
+    ) -> Result<(), EngineError> {
+        self.send(Command::SetClip {
+            lane: lane as u8,
+            slot: slot as u8,
+            clip,
+        })
+    }
+
+    pub fn launch_clip(&mut self, lane: usize, slot: usize) -> Result<(), EngineError> {
+        self.send(Command::LaunchClip {
+            lane: lane as u8,
+            slot: slot as u8,
+        })
+    }
+
+    pub fn stop_lane(&mut self, lane: usize) -> Result<(), EngineError> {
+        self.send(Command::StopLane { lane: lane as u8 })
+    }
+
+    pub fn stop_all_clips(&mut self) -> Result<(), EngineError> {
+        self.send(Command::StopAllClips)
+    }
+
     pub fn reset_clock(&mut self) -> Result<(), EngineError> {
         self.send(Command::ResetClock)
     }
@@ -439,6 +467,12 @@ impl AudioProcessor {
                 self.rhythm.apply(update);
                 self.update_bus_targets();
             }
+            Command::SetClip { lane, slot, clip } => {
+                self.rhythm.set_clip(lane as usize, slot as usize, clip)
+            }
+            Command::LaunchClip { lane, slot } => self.rhythm.launch(lane as usize, slot as usize),
+            Command::StopLane { lane } => self.rhythm.stop_lane(lane as usize),
+            Command::StopAllClips => self.rhythm.stop_all(),
             Command::ResetClock => {
                 self.rhythm.request_reset();
                 if !self.clock.is_playing() {
@@ -752,6 +786,12 @@ mod tests {
             assert!(self.commands.push(command).is_ok());
         }
 
+        fn send_all(&mut self, commands: Vec<Command>) {
+            for command in commands {
+                self.send(command);
+            }
+        }
+
         /// Renders `frames` frames in 512-frame buffers; returns the peak.
         fn peak(&mut self, frames: usize) -> f32 {
             let mut buffer = vec![0.0f32; 512];
@@ -775,15 +815,29 @@ mod tests {
         })
     }
 
-    fn rhythm(tracks: &[(usize, RhythmTrackParams)]) -> RhythmUpdate {
-        let mut slots = [None; MAX_RHYTHM];
+    /// Each track as a lane with its pattern in clip slot 0, launched.
+    /// Lanes left out are deleted.
+    fn rhythm(tracks: &[(usize, RhythmTrackParams)]) -> Vec<Command> {
+        let mut lanes = [None; MAX_RHYTHM];
         for (slot, params) in tracks {
-            slots[*slot] = Some(*params);
+            lanes[*slot] = Some(params.lane());
         }
-        RhythmUpdate {
-            tracks: slots,
+        let mut commands = vec![Command::SetRhythm(RhythmUpdate {
+            lanes,
             ticks_per_step: 24,
+        })];
+        for (slot, params) in tracks {
+            commands.push(Command::SetClip {
+                lane: *slot as u8,
+                slot: 0,
+                clip: Some(params.clip()),
+            });
+            commands.push(Command::LaunchClip {
+                lane: *slot as u8,
+                slot: 0,
+            });
         }
+        commands
     }
 
     fn every_step(sample: u16, level: f32) -> RhythmTrackParams {
@@ -809,10 +863,7 @@ mod tests {
         });
         let mut muted = every_step(0, 1.0);
         muted.muted = true;
-        harness.send(Command::SetRhythm(rhythm(&[
-            (0, muted),
-            (1, every_step(1, 1.0)),
-        ])));
+        harness.send_all(rhythm(&[(0, muted), (1, every_step(1, 1.0))]));
         harness.send(Command::SetPlaying(true));
         let peak = harness.peak(48_000);
         assert!(
@@ -825,10 +876,7 @@ mod tests {
             id: 1,
             data: Some(sample(0.1)),
         });
-        harness.send(Command::SetRhythm(rhythm(&[
-            (0, every_step(0, 1.0)),
-            (1, every_step(1, 0.5)),
-        ])));
+        harness.send_all(rhythm(&[(0, every_step(0, 1.0)), (1, every_step(1, 0.5))]));
         harness.send(Command::SetPlaying(true));
         // One hit per 6000 samples on a 48 000-sample sample: up to 8 voices
         // overlap, each at 0.1 x 0.5.
@@ -846,16 +894,16 @@ mod tests {
         let mut once = every_step(0, 1.0);
         once.steps = 32;
         once.pulses = 1;
-        harness.send(Command::SetRhythm(rhythm(&[(0, once)])));
+        harness.send_all(rhythm(&[(0, once)]));
         harness.send(Command::SetPlaying(true));
         assert!(harness.peak(1024) > 0.4);
         let mut muted = once;
         muted.muted = true;
-        harness.send(Command::SetRhythm(rhythm(&[(0, muted)])));
+        harness.send_all(rhythm(&[(0, muted)]));
         // A 5 ms fade, then silence; unmuting doesn't bring the voice back.
         harness.peak(1024);
         assert_eq!(harness.peak(2048), 0.0);
-        harness.send(Command::SetRhythm(rhythm(&[(0, once)])));
+        harness.send_all(rhythm(&[(0, once)]));
         assert_eq!(harness.peak(2048), 0.0);
     }
 
@@ -885,10 +933,7 @@ mod tests {
                 &[NoteEvent::new(0, 2, 3, 100), NoteEvent::new(4, 1, 7, 90)],
             ),
         }));
-        harness.send(Command::SetRhythm(rhythm(&[
-            (0, every_step(0, 1.0)),
-            (1, every_step(1, 0.5)),
-        ])));
+        harness.send_all(rhythm(&[(0, every_step(0, 1.0)), (1, every_step(1, 0.5))]));
         harness.send(Command::SetPlaying(true));
         // Warm up outside the measurement (first-use lazies in std, if any).
         harness.peak(4096);
@@ -897,11 +942,8 @@ mod tests {
         let mut edited = every_step(1, 0.5);
         edited.steps = 7;
         edited.pulses = 3;
-        harness.send(Command::SetRhythm(rhythm(&[
-            (0, every_step(0, 1.0)),
-            (1, edited),
-        ])));
-        harness.send(Command::SetRhythm(rhythm(&[(1, edited)]))); // delete track 1
+        harness.send_all(rhythm(&[(0, every_step(0, 1.0)), (1, edited)]));
+        harness.send_all(rhythm(&[(1, edited)])); // delete track 1
         harness.send(Command::SetSample {
             id: 0,
             data: Some(sample(0.3)),
@@ -948,7 +990,7 @@ mod tests {
             track: 0,
             notes: TrackNotes::from_notes(16, &[]),
         }));
-        harness.send(Command::SetRhythm(rhythm(&[(0, every_step(0, 1.0))])));
+        harness.send_all(rhythm(&[(0, every_step(0, 1.0))]));
         harness.send(Command::SetPlaying(true));
         // 120 BPM at 48 kHz: 250 samples a tick, 6000 a 16th step.
         harness.peak(6000 * 3 + 1000);

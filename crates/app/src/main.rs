@@ -20,9 +20,9 @@ use egui_extras::{Column, Size, StripBuilder, TableBuilder};
 use mononym_core::euclid::{self, EuclidTrack, MAX_EUCLID_TRACKS};
 use mononym_core::tuning::{Cents, TuningSystem};
 use mononym_engine::{
-    Engine, MAX_RHYTHM, MAX_STEPS, MAX_TRACKS, NoteEvent, PPQ, Phase, RHYTHM_STEP_LENGTHS,
-    RhythmShared, RhythmTrackParams, RhythmUpdate, SampleData, Take, TrackNotes, TrackVoice,
-    Waveform, dbfs,
+    Clip, Engine, LaneParams, MAX_CLIPS, MAX_RHYTHM, MAX_STEPS, MAX_TRACKS, NoteEvent, PPQ, Phase,
+    Queued, RHYTHM_STEP_LENGTHS, RhythmShared, RhythmUpdate, SampleData, Take, TrackNotes,
+    TrackVoice, Waveform, dbfs,
 };
 use project::{
     PROJECT_VERSION, Project, ProjectView, RhythmSettings, Roll, RollNote, SampleToStore,
@@ -58,7 +58,7 @@ const TRACK_COLORS: [Color32; 8] = [
 const KEY_WIDTH: f32 = 76.0;
 const ROW_HEIGHT: f32 = 13.0;
 /// The Rhythm track table's width, columns and padding included.
-const TRACK_TABLE_WIDTH: f32 = 745.0;
+const TRACK_TABLE_WIDTH: f32 = 755.0;
 /// The sample browser's starting (and narrowest) width.
 const BROWSER_WIDTH: f32 = 240.0;
 const ALIGNMENT_CAP: u64 = 4096;
@@ -281,14 +281,55 @@ enum DragMode {
 
 // ------------------------------------------------------------------ rhythm state
 
+/// The clip a new lane, or a new clip slot with nothing to copy, starts with.
+const DEFAULT_CYCLE: Cycle = Cycle {
+    steps: 8,
+    pulses: 3,
+    rotation: 0,
+    offset: 0,
+};
+
+fn normalized(mut cycle: Cycle) -> Cycle {
+    cycle.steps = cycle.steps.clamp(1, 32);
+    cycle.pulses = cycle.pulses.min(cycle.steps);
+    cycle.rotation = cycle.rotation.min(cycle.steps - 1);
+    cycle.offset = cycle.offset.min(31);
+    cycle
+}
+
+fn engine_clip(cycle: Cycle) -> Clip {
+    let cycle = normalized(cycle);
+    Clip {
+        steps: cycle.steps as u8,
+        pulses: cycle.pulses as u8,
+        rotation: cycle.rotation as u8,
+        offset: cycle.offset as u8,
+    }
+}
+
+/// Something a person does to what's playing. The mouse goes through here,
+/// and so will the keyboard and a Launchpad, so they all behave alike.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PerformAction {
+    /// Start a lane's clip on the next bar (at once when stopped).
+    LaunchClip { lane: usize, slot: usize },
+    /// Silence a lane from the next bar.
+    StopLane(usize),
+    /// Silence every lane from the next bar.
+    StopAll,
+}
+
 #[derive(Clone)]
 struct EuclidTrackState {
     name: String,
     colour: usize,
-    steps: u32,
-    pulses: u32,
-    rotation: u32,
-    offset: u32,
+    /// The lane's clips. Slot n becomes scene n in the Perform grid.
+    clips: [Option<Cycle>; MAX_CLIPS],
+    /// The slot the editor (and the rings' faint outer dots) show.
+    selected: usize,
+    /// The slot last launched: playing, or starting on the next bar. `None`
+    /// is a silent lane.
+    launched: Option<usize>,
     sample: Option<String>,
     velocity: f32,
     pitch: f32,
@@ -301,13 +342,14 @@ struct EuclidTrackState {
 
 impl EuclidTrackState {
     fn new(index: usize) -> Self {
+        let mut clips = [None; MAX_CLIPS];
+        clips[0] = Some(DEFAULT_CYCLE);
         Self {
             name: format!("Euclid {}", index + 1),
             colour: index,
-            steps: 8,
-            pulses: 3,
-            rotation: 0,
-            offset: 0,
+            clips,
+            selected: 0,
+            launched: Some(0),
             sample: None,
             velocity: 0.8,
             pitch: 0.0,
@@ -317,49 +359,38 @@ impl EuclidTrackState {
         }
     }
 
-    fn to_core(&self) -> EuclidTrack {
-        EuclidTrack {
+    /// The clip the editor shows, if its slot holds one.
+    fn clip(&self) -> Option<Cycle> {
+        self.clips.get(self.selected).copied().flatten()
+    }
+
+    fn clip_mut(&mut self) -> Option<&mut Cycle> {
+        self.clips.get_mut(self.selected)?.as_mut()
+    }
+
+    /// The selected clip's pattern (empty for an empty slot).
+    fn pattern(&self) -> Vec<bool> {
+        self.clip().map(|clip| clip.pattern()).unwrap_or_default()
+    }
+
+    fn normalize(&mut self) {
+        for clip in self.clips.iter_mut().flatten() {
+            *clip = normalized(*clip);
+        }
+    }
+
+    fn lane_params(&self, registry: &SampleRegistry) -> LaneParams {
+        let core = EuclidTrack {
             name: self.name.clone(),
-            steps: self.steps,
-            pulses: self.pulses,
-            rotation: self.rotation,
-            offset: self.offset,
             sample: self.sample.clone(),
             velocity: self.velocity,
             pitch: self.pitch,
             muted: self.muted,
             soloed: self.soloed,
+            ..EuclidTrack::default()
         }
-        .clamped()
-    }
-
-    fn pattern(&self) -> Vec<bool> {
-        self.to_core().pattern()
-    }
-
-    fn normalize(&mut self) {
-        self.steps = self.steps.clamp(1, 32);
-        self.pulses = self.pulses.min(self.steps);
-        self.rotation = self.rotation.min(self.steps - 1);
-        self.offset = self.offset.min(31);
-    }
-
-    fn cycle(&self) -> Cycle {
-        Cycle {
-            steps: self.steps.max(1),
-            pulses: self.pulses,
-            rotation: self.rotation,
-            offset: self.offset,
-        }
-    }
-
-    fn params(&self, registry: &SampleRegistry) -> RhythmTrackParams {
-        let core = self.to_core();
-        RhythmTrackParams {
-            steps: core.steps as u8,
-            pulses: core.pulses as u8,
-            rotation: core.rotation as u8,
-            offset: core.offset as u8,
+        .clamped();
+        LaneParams {
             sample: core
                 .sample
                 .as_deref()
@@ -371,6 +402,161 @@ impl EuclidTrackState {
         }
         .clamped()
     }
+}
+
+/// What was done to a lane's clip strip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClipInput {
+    /// Show this clip in the editor.
+    Select(usize),
+    /// Make a clip in an empty slot and show it.
+    Create(usize),
+    Launch(usize),
+    Stop,
+    Delete(usize),
+}
+
+/// A lane's 8 clip slots, then ▶ (launch the selected clip) and ■ (stop
+/// the lane). Clicking only selects, so choosing a clip to edit never
+/// changes what's heard; double-click or ▶ launches.
+#[allow(clippy::too_many_arguments)]
+fn clip_strip(
+    ui: &mut egui::Ui,
+    index: usize,
+    track: &EuclidTrackState,
+    color: Color32,
+    playing: Option<usize>,
+    queued: Option<Queued>,
+    phase: Option<Phase>,
+    beat_on: bool,
+) -> Option<(usize, ClipInput)> {
+    let mut input = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        for slot in 0..MAX_CLIPS {
+            let clip = track.clips[slot];
+            let (rect, response) =
+                ui.allocate_exact_size(egui::vec2(11.0, 14.0), egui::Sense::click());
+            let painter = ui.painter();
+            let is_playing = playing == Some(slot);
+            let is_queued = queued == Some(Queued::Clip(slot as u8));
+            let stopping = is_playing && queued == Some(Queued::Stop);
+            match clip {
+                Some(clip) => {
+                    let lit = if is_queued || stopping {
+                        beat_on != stopping
+                    } else {
+                        is_playing
+                    };
+                    let fill = if lit {
+                        color
+                    } else {
+                        color.gamma_multiply(0.3)
+                    };
+                    painter.rect_filled(rect, 2.0, fill);
+                    if is_playing && let Some(Phase::At(step)) = phase {
+                        let fraction = (step + 1) as f32 / clip.steps.max(1) as f32;
+                        let bar = egui::Rect::from_min_size(
+                            rect.left_bottom() - egui::vec2(0.0, 2.0),
+                            egui::vec2(rect.width() * fraction.min(1.0), 2.0),
+                        );
+                        painter.rect_filled(bar, 0.0, Color32::WHITE.gamma_multiply(0.8));
+                    }
+                }
+                None => {
+                    painter.rect_stroke(
+                        rect.shrink(0.5),
+                        2.0,
+                        Stroke::new(1.0_f32, BORDER),
+                        egui::StrokeKind::Inside,
+                    );
+                    if response.hovered() {
+                        painter.text(
+                            rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "+",
+                            egui::FontId::proportional(11.0),
+                            SECONDARY,
+                        );
+                    }
+                }
+            }
+            if slot == track.selected {
+                painter.rect_stroke(
+                    rect.expand(1.0),
+                    2.5,
+                    Stroke::new(1.5_f32, TEXT),
+                    egui::StrokeKind::Outside,
+                );
+            }
+            let hover = match clip {
+                Some(clip) => format!(
+                    "Clip {}: {}/{}. Double-click to play it from the next bar",
+                    slot + 1,
+                    clip.pulses,
+                    clip.steps
+                ),
+                None => format!("Clip {}: empty. Click to make one", slot + 1),
+            };
+            let response = response.on_hover_text(hover);
+            if response.double_clicked() && clip.is_some() {
+                input = Some((index, ClipInput::Launch(slot)));
+            } else if response.clicked() {
+                input = Some((
+                    index,
+                    if clip.is_some() {
+                        ClipInput::Select(slot)
+                    } else {
+                        ClipInput::Create(slot)
+                    },
+                ));
+            }
+            if clip.is_some() {
+                response.context_menu(|ui| {
+                    if ui.button("Delete clip").clicked() {
+                        input = Some((index, ClipInput::Delete(slot)));
+                        ui.close();
+                    }
+                });
+            }
+        }
+        ui.add_space(2.0);
+        // Painted, not buttons, so the strip fits its column.
+        let small = |ui: &mut egui::Ui, glyph: &str, enabled: bool, hover: &str| {
+            let sense = if enabled {
+                egui::Sense::click()
+            } else {
+                egui::Sense::hover()
+            };
+            let (rect, response) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), sense);
+            let fill = if response.hovered() && enabled {
+                BORDER
+            } else {
+                INPUT
+            };
+            ui.painter().rect_filled(rect, 2.0, fill);
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                glyph,
+                egui::FontId::proportional(9.0),
+                if enabled { TEXT } else { HINT },
+            );
+            response.on_hover_text(hover).clicked()
+        };
+        if small(
+            ui,
+            "▶",
+            track.clip().is_some(),
+            "Play the selected clip from the next bar",
+        ) {
+            input = Some((index, ClipInput::Launch(track.selected)));
+        }
+        if small(ui, "■", true, "Stop this track on the next bar") {
+            input = Some((index, ClipInput::Stop));
+        }
+    });
+    input
 }
 
 /// A sample choice, from a track's menu or the browser.
@@ -781,7 +967,7 @@ impl MononymApp {
                 app.rhythm_state = engine.rhythm_state();
                 app.engine = Some(engine);
                 app.push_all_rolls();
-                app.push_rhythm();
+                app.push_rhythm_all();
             }
             Err(err) => app.status = Some(engine_error_message(&err)),
         }
@@ -1958,40 +2144,183 @@ impl MononymApp {
 
     // ---------------------------------------------------------- rhythm
 
-    fn push_rhythm(&mut self) {
-        let mut tracks = [None; MAX_RHYTHM];
+    fn rhythm_update(&self) -> RhythmUpdate {
+        let mut lanes = [None; MAX_RHYTHM];
         for track in &self.rhythm {
-            if let Some(slot) = tracks.get_mut(track.slot) {
-                *slot = Some(track.params(&self.registry));
+            if let Some(slot) = lanes.get_mut(track.slot) {
+                *slot = Some(track.lane_params(&self.registry));
             }
         }
-        let update = RhythmUpdate {
-            tracks,
+        RhythmUpdate {
+            lanes,
             ticks_per_step: self.rhythm_ticks_per_step,
+        }
+    }
+
+    /// Sends every lane's sound and mix, and each lane's selected clip (the
+    /// only one an edit can have changed).
+    fn push_rhythm(&mut self) {
+        let update = self.rhythm_update();
+        let clips: Vec<(usize, usize, Option<Clip>)> = self
+            .rhythm
+            .iter()
+            .map(|track| (track.slot, track.selected, track.clip().map(engine_clip)))
+            .collect();
+        let Some(engine) = &mut self.engine else {
+            return;
         };
-        if let Some(engine) = &mut self.engine
-            && let Err(err) = engine.set_rhythm(update)
-        {
+        let result = engine.set_rhythm(update).and_then(|()| {
+            clips
+                .into_iter()
+                .try_for_each(|(lane, slot, clip)| engine.set_clip(lane, slot, clip))
+        });
+        if let Err(err) = result {
             self.status = Some(engine_error_message(&err));
         }
     }
 
-    /// What a track is playing, as the engine last reported it, and where
-    /// it is. While stopped, or before the engine has seen the track, the
-    /// UI's own values from the start.
-    fn track_now(&self, index: usize) -> (Cycle, Phase) {
+    /// Sends everything: lanes, every clip, and what each lane plays. Used
+    /// when the engine starts, a project opens or a lane is added.
+    fn push_rhythm_all(&mut self) {
+        let update = self.rhythm_update();
+        let lanes: Vec<(usize, [Option<Cycle>; MAX_CLIPS], Option<usize>)> = self
+            .rhythm
+            .iter()
+            .map(|track| (track.slot, track.clips, track.launched))
+            .collect();
+        let Some(engine) = &mut self.engine else {
+            return;
+        };
+        let result = engine.set_rhythm(update).and_then(|()| {
+            lanes.into_iter().try_for_each(|(lane, clips, launched)| {
+                for (slot, clip) in clips.iter().enumerate() {
+                    engine.set_clip(lane, slot, clip.map(engine_clip))?;
+                }
+                match launched {
+                    Some(slot) => engine.launch_clip(lane, slot),
+                    None => engine.stop_lane(lane),
+                }
+            })
+        });
+        if let Err(err) = result {
+            self.status = Some(engine_error_message(&err));
+        }
+    }
+
+    fn perform(&mut self, action: PerformAction) {
+        let result = match action {
+            PerformAction::LaunchClip { lane, slot } => {
+                let Some(track) = self.rhythm.get_mut(lane) else {
+                    return;
+                };
+                if track.clips.get(slot).copied().flatten().is_none() {
+                    return;
+                }
+                track.launched = Some(slot);
+                let lane = track.slot;
+                self.engine
+                    .as_mut()
+                    .map(|engine| engine.launch_clip(lane, slot))
+            }
+            PerformAction::StopLane(lane) => {
+                let Some(track) = self.rhythm.get_mut(lane) else {
+                    return;
+                };
+                track.launched = None;
+                let lane = track.slot;
+                self.engine.as_mut().map(|engine| engine.stop_lane(lane))
+            }
+            PerformAction::StopAll => {
+                for track in &mut self.rhythm {
+                    track.launched = None;
+                }
+                self.engine.as_mut().map(|engine| engine.stop_all_clips())
+            }
+        };
+        if let Some(Err(err)) = result {
+            self.status = Some(engine_error_message(&err));
+        }
+    }
+
+    /// The clip slot a lane is playing (as the engine reports it while
+    /// playing) and what happens on the next bar.
+    fn lane_state(&self, index: usize) -> (Option<usize>, Option<Queued>) {
         let track = &self.rhythm[index];
         if self.playing
             && let Some(view) = self.rhythm_state.slot(track.slot)
         {
-            return (Cycle::of_view(&view), view.phase);
+            return (view.playing.map(usize::from), view.queued);
         }
-        let start = if track.offset == 0 {
+        (track.launched, None)
+    }
+
+    /// What a lane is playing, as the engine last reported it, and where it
+    /// is; `None` for a silent lane. While stopped, or before the engine has
+    /// seen the lane, the UI's own launched clip from the start.
+    fn track_now(&self, index: usize) -> Option<(Cycle, Phase)> {
+        let track = &self.rhythm[index];
+        if self.playing
+            && let Some(view) = self.rhythm_state.slot(track.slot)
+        {
+            view.playing?;
+            return Some((Cycle::of_view(&view), view.phase));
+        }
+        let cycle = track.clips.get(track.launched?).copied().flatten()?;
+        let start = if cycle.offset == 0 {
             Phase::At(0)
         } else {
-            Phase::Waiting(track.offset - 1)
+            Phase::Waiting(cycle.offset - 1)
         };
-        (track.cycle(), start)
+        Some((cycle, start))
+    }
+
+    /// The UI's latest version of the clip a lane is playing, edits
+    /// included, for working out when they land.
+    fn playing_target(&self, index: usize) -> Option<Cycle> {
+        let (playing, _) = self.lane_state(index);
+        self.rhythm[index].clips.get(playing?).copied().flatten()
+    }
+
+    fn engine_tick(&self) -> u64 {
+        self.engine
+            .as_ref()
+            .map_or(0, |engine| engine.current_tick())
+    }
+
+    fn clip_input(&mut self, index: usize, input: ClipInput) {
+        let Some(track) = self.rhythm.get_mut(index) else {
+            return;
+        };
+        match input {
+            ClipInput::Select(slot) => track.selected = slot,
+            ClipInput::Create(slot) => {
+                let copy = track
+                    .launched
+                    .and_then(|playing| track.clips[playing])
+                    .unwrap_or(DEFAULT_CYCLE);
+                track.clips[slot] = Some(copy);
+                track.selected = slot;
+                self.push_rhythm();
+            }
+            ClipInput::Launch(slot) => {
+                track.selected = slot;
+                self.perform(PerformAction::LaunchClip { lane: index, slot });
+            }
+            ClipInput::Stop => self.perform(PerformAction::StopLane(index)),
+            ClipInput::Delete(slot) => {
+                track.clips[slot] = None;
+                if track.launched == Some(slot) {
+                    track.launched = None;
+                }
+                // The editor shows the empty slot until another is picked.
+                let lane = track.slot;
+                if let Some(engine) = &mut self.engine
+                    && let Err(err) = engine.set_clip(lane, slot, None)
+                {
+                    self.status = Some(engine_error_message(&err));
+                }
+            }
+        }
     }
 
     fn global_step(&self) -> u64 {
@@ -2016,12 +2345,11 @@ impl MononymApp {
         }
         (0..self.rhythm.len())
             .filter(|&index| self.audible(index))
-            .filter(|&index| {
-                let (cycle, phase) = self.track_now(index);
-                match phase {
-                    Phase::At(step) => cycle.pattern().get(step as usize).copied().unwrap_or(false),
-                    Phase::Waiting(_) => false,
+            .filter(|&index| match self.track_now(index) {
+                Some((cycle, Phase::At(step))) => {
+                    cycle.pattern().get(step as usize).copied().unwrap_or(false)
                 }
+                _ => false,
             })
             .map(|index| self.rhythm[index].name.clone())
             .collect()
@@ -2051,13 +2379,26 @@ impl MononymApp {
             if radius < 20.0 {
                 break;
             }
-            // Draw what is playing; an edit that hasn't landed yet shows as
-            // faint dots outside the ring.
-            let (now_cycle, phase) = self.track_now(index);
+            // Draw what is playing. The clip being edited, when it isn't
+            // exactly that (an edit still to land, or another clip), shows as
+            // faint dots outside the ring. A silent lane draws its selected
+            // clip dimmed.
+            let now = self.track_now(index);
+            let silent = now.is_none();
+            let (now_cycle, phase) =
+                now.unwrap_or((track.clip().unwrap_or(DEFAULT_CYCLE), Phase::Waiting(0)));
+            let color = if silent {
+                color.gamma_multiply(0.3)
+            } else {
+                color
+            };
             let steps = now_cycle.steps.max(1);
-            let pattern = now_cycle.pattern();
-            let target = track.cycle();
-            let ghost = (target != now_cycle).then_some(target);
+            let pattern = if silent && track.clip().is_none() {
+                Vec::new()
+            } else {
+                now_cycle.pattern()
+            };
+            let ghost = track.clip().filter(|clip| !silent && *clip != now_cycle);
             let angle_of = |step: f32, steps: u32| {
                 -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * step / steps as f32
             };
@@ -2131,15 +2472,22 @@ impl MononymApp {
         );
 
         // Centre readout.
+        let sounding: Vec<(Cycle, Phase, Cycle)> = (0..self.rhythm.len())
+            .filter_map(|index| {
+                let (now_cycle, phase) = self.track_now(index)?;
+                let target = self.playing_target(index).unwrap_or(now_cycle);
+                Some((now_cycle, phase, target))
+            })
+            .collect();
         let cycle = euclid::lcm_of(
-            self.rhythm.iter().map(|track| track.steps.max(1) as u64),
+            sounding
+                .iter()
+                .map(|(_, _, target)| target.steps.max(1) as u64),
             ALIGNMENT_CAP,
         );
-        let phases: Vec<euclid::TrackPhase> = (0..self.rhythm.len())
-            .map(|index| {
-                let (now_cycle, phase) = self.track_now(index);
-                timeline::settled_phase(phase, now_cycle, self.rhythm[index].cycle())
-            })
+        let phases: Vec<euclid::TrackPhase> = sounding
+            .iter()
+            .map(|(now_cycle, phase, target)| timeline::settled_phase(*phase, *now_cycle, *target))
             .collect();
         let alignment = euclid::next_alignment(&phases, ALIGNMENT_CAP);
         let cycle_text = cycle
@@ -2214,11 +2562,12 @@ impl MononymApp {
                 let notches = (self.scroll_accum / 40.0).trunc();
                 if notches != 0.0 {
                     self.scroll_accum -= notches * 40.0;
-                    let track = &mut self.rhythm[ring];
-                    track.rotation = (track.rotation as i32 + notches as i32)
-                        .rem_euclid(track.steps.max(1) as i32)
-                        as u32;
-                    self.push_rhythm();
+                    if let Some(clip) = self.rhythm[ring].clip_mut() {
+                        clip.rotation = (clip.rotation as i32 + notches as i32)
+                            .rem_euclid(clip.steps.max(1) as i32)
+                            as u32;
+                        self.push_rhythm();
+                    }
                 }
                 if response.clicked() {
                     self.selected_track = Some(ring);
@@ -2251,6 +2600,13 @@ impl MononymApp {
                 && let Err(err) = engine.reset_clock()
             {
                 self.status = Some(engine_error_message(&err));
+            }
+            if ui
+                .button("Stop all clips")
+                .on_hover_text("Every lane goes quiet on the next bar")
+                .clicked()
+            {
+                self.perform(PerformAction::StopAll);
             }
             // The hint goes when the sample browser leaves no room for it.
             if ui.available_width() > 150.0 {
@@ -2290,18 +2646,21 @@ impl MononymApp {
             .map(|track| track.sample.as_deref().map(|name| self.sample_label(name)))
             .collect();
         let mut pick: Option<(usize, SamplePick)> = None;
+        let mut clip_input: Option<(usize, ClipInput)> = None;
+        // Queued clips blink on the beat until their bar.
+        let beat_on = !self.playing || self.engine_tick() / PPQ as u64 % 2 == 0;
 
         TableBuilder::new(ui)
             .id_salt("rhythm_rows")
             .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
             .column(Column::exact(3.0))
             .column(Column::exact(26.0))
-            .column(Column::exact(86.0))
-            .column(Column::exact(52.0))
-            .column(Column::exact(52.0))
-            .column(Column::exact(52.0))
-            .column(Column::exact(52.0))
-            .column(Column::exact(150.0))
+            .column(Column::exact(140.0))
+            .column(Column::exact(46.0))
+            .column(Column::exact(46.0))
+            .column(Column::exact(46.0))
+            .column(Column::exact(46.0))
+            .column(Column::exact(130.0))
             .column(Column::exact(56.0))
             .column(Column::exact(48.0))
             .column(Column::exact(22.0))
@@ -2336,7 +2695,7 @@ impl MononymApp {
                                 .allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::hover());
                             let painter = ui.painter_at(rect);
                             let pattern = self.rhythm[index].pattern();
-                            let steps = self.rhythm[index].steps.max(1);
+                            let steps = pattern.len().max(1) as u32;
                             for step in 0..steps {
                                 let angle = -std::f32::consts::FRAC_PI_2
                                     + std::f32::consts::TAU * step as f32 / steps as f32;
@@ -2376,14 +2735,18 @@ impl MononymApp {
                                     if label.double_clicked() {
                                         self.renaming = Some(index);
                                     }
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{}/{}",
-                                            self.rhythm[index].pulses, self.rhythm[index].steps
-                                        ))
-                                        .color(SECONDARY)
-                                        .size(11.0),
+                                    let (playing, queued) = self.lane_state(index);
+                                    let strip = clip_strip(
+                                        ui,
+                                        index,
+                                        &self.rhythm[index],
+                                        color,
+                                        playing,
+                                        queued,
+                                        self.track_now(index).map(|(_, phase)| phase),
+                                        beat_on,
                                     );
+                                    clip_input = clip_input.or(strip);
                                 });
                             }
                         });
@@ -2393,12 +2756,15 @@ impl MononymApp {
                         let mut timing_changed = false;
                         for field in 0..4 {
                             row.col(|ui| {
-                                let track = &mut self.rhythm[index];
+                                let Some(clip) = self.rhythm[index].clip_mut() else {
+                                    ui.label(RichText::new("–").color(HINT));
+                                    return;
+                                };
                                 let value = match field {
-                                    0 => &mut track.steps,
-                                    1 => &mut track.pulses,
-                                    2 => &mut track.rotation,
-                                    _ => &mut track.offset,
+                                    0 => &mut clip.steps,
+                                    1 => &mut clip.pulses,
+                                    2 => &mut clip.rotation,
+                                    _ => &mut clip.offset,
                                 };
                                 let range = match field {
                                     0 => 1..=32,
@@ -2425,7 +2791,7 @@ impl MononymApp {
                             let outcome = sample_menu(
                                 ui,
                                 ("row_sample", index),
-                                140.0,
+                                120.0,
                                 track.sample.as_deref(),
                                 track_label.as_deref(),
                                 &menu_items,
@@ -2540,6 +2906,10 @@ impl MononymApp {
         if let Some(index) = select_row {
             self.selected_track = Some(index);
         }
+        if let Some((index, input)) = clip_input {
+            self.selected_track = Some(index);
+            self.clip_input(index, input);
+        }
         if let Some((index, path)) = dropped {
             self.selected_track = Some(index);
             self.assign_sample(SampleTarget::Rhythm(index), SamplePick::File(path));
@@ -2593,7 +2963,7 @@ impl MononymApp {
                     .unwrap_or(index);
                 self.rhythm.push(track);
                 self.selected_track = Some(index);
-                self.push_rhythm();
+                self.push_rhythm_all();
             }
         }
     }
@@ -2624,11 +2994,13 @@ impl MononymApp {
         // land, so the future columns show what will be heard.
         let lanes: Vec<Vec<Option<timeline::Cell>>> = (0..self.rhythm.len())
             .map(|index| {
-                let (now_cycle, phase) = self.track_now(index);
+                let Some((now_cycle, phase)) = self.track_now(index) else {
+                    return Vec::new();
+                };
                 timeline::timeline(
                     phase,
                     now_cycle,
-                    self.rhythm[index].cycle(),
+                    self.playing_target(index).unwrap_or(now_cycle),
                     history as usize,
                     future as usize,
                 )
@@ -2771,15 +3143,25 @@ impl MononymApp {
                 .map(|track| project::RhythmTrack {
                     name: track.name.clone(),
                     colour: track.colour,
-                    steps: track.steps,
-                    hits: track.pulses,
-                    rotation: track.rotation,
-                    offset: track.offset,
+                    clips: track
+                        .clips
+                        .iter()
+                        .map(|clip| {
+                            clip.map(|clip| project::RhythmClip {
+                                steps: clip.steps,
+                                hits: clip.pulses,
+                                rotation: clip.rotation,
+                                offset: clip.offset,
+                            })
+                        })
+                        .collect(),
+                    playing: track.launched,
                     sample: track.sample.clone(),
                     level: track.velocity,
                     pitch: track.pitch,
                     muted: track.muted,
                     soloed: track.soloed,
+                    ..project::RhythmTrack::default()
                 })
                 .collect(),
             rolls: self
@@ -2837,10 +3219,19 @@ impl MononymApp {
             .map(|track| EuclidTrackState {
                 name: track.name.clone(),
                 colour: track.colour,
-                steps: track.steps,
-                pulses: track.hits,
-                rotation: track.rotation,
-                offset: track.offset,
+                clips: std::array::from_fn(|slot| {
+                    track.clips.get(slot).cloned().flatten().map(|clip| Cycle {
+                        steps: clip.steps,
+                        pulses: clip.hits,
+                        rotation: clip.rotation,
+                        offset: clip.offset,
+                    })
+                }),
+                selected: track
+                    .playing
+                    .or_else(|| track.clips.iter().position(Option::is_some))
+                    .unwrap_or(0),
+                launched: track.playing,
                 sample: track.sample.clone(),
                 velocity: track.level,
                 pitch: track.pitch,
@@ -2907,7 +3298,7 @@ impl MononymApp {
             let _ = engine.set_master_volume(self.master_db);
         }
         self.push_all_rolls();
-        self.push_rhythm();
+        self.push_rhythm_all();
         self.project_path = project_dir;
         self.last_autosave = Instant::now();
         self.saved_project = self.to_project();
