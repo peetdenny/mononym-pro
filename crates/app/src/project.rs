@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 /// Version 2 added sampled roll voices (`Roll::sample` and `root_note`).
-pub const PROJECT_VERSION: u32 = 3;
+pub const PROJECT_VERSION: u32 = 4;
 pub const PROJECT_FILE: &str = "project.ron";
 pub const RECOVERY_FILE: &str = "recovery.ron";
 pub const SAMPLES_DIR: &str = "samples";
@@ -121,6 +121,8 @@ pub struct Project {
     pub tuning: ProjectTuning,
     pub rhythm: RhythmSettings,
     pub rhythm_tracks: Vec<RhythmTrack>,
+    /// [`CLIP_SLOTS`] scenes; scene n is clip slot n on every track.
+    pub scenes: Vec<Scene>,
     pub rolls: Vec<Roll>,
     pub samples: Vec<ProjectSample>,
     pub view: ProjectView,
@@ -136,6 +138,7 @@ impl Default for Project {
             tuning: ProjectTuning::default(),
             rhythm: RhythmSettings::default(),
             rhythm_tracks: Vec::new(),
+            scenes: vec![Scene::default(); CLIP_SLOTS],
             rolls: Vec::new(),
             samples: Vec::new(),
             view: ProjectView::default(),
@@ -180,10 +183,21 @@ impl Default for RhythmSettings {
 /// Clip slots per Rhythm track.
 pub const CLIP_SLOTS: usize = 8;
 
-/// One Rhythm clip: a Euclidean pattern.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Longest clip or scene name, in characters.
+pub const MAX_NAME_CHARS: usize = 16;
+
+/// A name as stored: trimmed, at most [`MAX_NAME_CHARS`], `None` if blank.
+pub fn clean_name(name: &str) -> Option<String> {
+    let name: String = name.trim().chars().take(MAX_NAME_CHARS).collect();
+    let name = name.trim_end().to_string();
+    (!name.is_empty()).then_some(name)
+}
+
+/// One Rhythm clip: a Euclidean pattern, and an optional name.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RhythmClip {
+    pub name: Option<String>,
     pub steps: u32,
     pub hits: u32,
     pub rotation: u32,
@@ -193,6 +207,7 @@ pub struct RhythmClip {
 impl Default for RhythmClip {
     fn default() -> Self {
         Self {
+            name: None,
             steps: 8,
             hits: 3,
             rotation: 0,
@@ -203,12 +218,20 @@ impl Default for RhythmClip {
 
 impl RhythmClip {
     fn clamped(mut self) -> Self {
+        self.name = self.name.as_deref().and_then(clean_name);
         self.steps = self.steps.clamp(1, 32);
         self.hits = self.hits.min(self.steps);
         self.rotation = self.rotation.min(self.steps - 1);
         self.offset = self.offset.min(31);
         self
     }
+}
+
+/// A row of the Perform grid: clip slot n on every Rhythm track.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Scene {
+    pub name: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -242,7 +265,7 @@ impl Default for RhythmTrack {
     fn default() -> Self {
         let legacy = RhythmClip::default();
         let mut clips = vec![None; CLIP_SLOTS];
-        clips[0] = Some(legacy);
+        clips[0] = Some(legacy.clone());
         Self {
             name: "Euclid".to_string(),
             colour: 0,
@@ -387,6 +410,9 @@ impl Project {
         if self.version < 3 {
             self = migrate_v2_to_v3(self);
         }
+        if self.version < 4 {
+            self = migrate_v3_to_v4(self);
+        }
         self.version = PROJECT_VERSION;
         self
     }
@@ -402,10 +428,14 @@ impl Project {
             self.rhythm.ticks_per_step = 24;
         }
         self.rhythm_tracks.truncate(8);
+        self.scenes.resize(CLIP_SLOTS, Scene::default());
+        for scene in &mut self.scenes {
+            scene.name = scene.name.as_deref().and_then(clean_name);
+        }
         for track in &mut self.rhythm_tracks {
             track.clips.resize(CLIP_SLOTS, None);
             for clip in track.clips.iter_mut().flatten() {
-                *clip = clip.clamped();
+                *clip = clip.clone().clamped();
             }
             track.playing = track
                 .playing
@@ -457,6 +487,7 @@ fn migrate_v2_to_v3(mut project: Project) -> Project {
     for track in &mut project.rhythm_tracks {
         let mut clips = vec![None; CLIP_SLOTS];
         clips[0] = Some(RhythmClip {
+            name: None,
             steps: track.steps,
             hits: track.hits,
             rotation: track.rotation,
@@ -465,6 +496,13 @@ fn migrate_v2_to_v3(mut project: Project) -> Project {
         track.clips = clips;
         track.playing = Some(0);
     }
+    project
+}
+
+/// Version 4 added clip and scene names. A version 3 project has none, which
+/// the defaults describe; the bump stops an older Mononym from dropping
+/// names silently when it saves.
+fn migrate_v3_to_v4(project: Project) -> Project {
     project
 }
 
@@ -695,7 +733,8 @@ mod tests {
                     colour: index,
                     clips: (0..CLIP_SLOTS)
                         .map(|slot| {
-                            (slot <= index % 4).then_some(RhythmClip {
+                            (slot <= index % 4).then(|| RhythmClip {
+                                name: (slot == 1).then(|| format!("Clip {index}")),
                                 steps: 5 + index as u32,
                                 hits: 2 + slot as u32,
                                 rotation: index as u32 % 3,
@@ -805,6 +844,7 @@ mod tests {
         assert_eq!(
             track.clips[0],
             Some(RhythmClip {
+                name: None,
                 steps: 7,
                 hits: 5,
                 rotation: 2,
@@ -817,6 +857,33 @@ mod tests {
         let saved = project.to_ron();
         let again = Project::from_ron(&saved).unwrap().migrated().validated();
         assert_eq!(again.rhythm_tracks[0].clips, track.clips);
+    }
+
+    #[test]
+    fn a_version_3_project_opens_with_eight_unnamed_scenes() {
+        let text =
+            "(version: 3, rhythm_tracks: [(clips: [Some((steps: 5, hits: 2))], playing: Some(0))])";
+        let project = Project::from_ron(text).unwrap().migrated().validated();
+        assert_eq!(project.version, PROJECT_VERSION);
+        assert_eq!(project.scenes, vec![Scene::default(); CLIP_SLOTS]);
+        assert_eq!(
+            project.rhythm_tracks[0].clips[0].as_ref().unwrap().name,
+            None
+        );
+    }
+
+    #[test]
+    fn names_round_trip_and_blank_names_are_none() {
+        let mut project = Project::default();
+        project.scenes[2].name = Some("Chorus".to_string());
+        project.scenes[3].name = Some("   ".to_string());
+        let loaded = Project::from_ron(&project.to_ron())
+            .unwrap()
+            .migrated()
+            .validated();
+        assert_eq!(loaded.scenes[2].name.as_deref(), Some("Chorus"));
+        assert_eq!(loaded.scenes[3].name, None);
+        assert_eq!(clean_name(" Fast kick "), Some("Fast kick".to_string()));
     }
 
     #[test]
@@ -1007,6 +1074,7 @@ mod tests {
             rhythm_tracks: vec![
                 RhythmTrack {
                     clips: vec![Some(RhythmClip {
+                        name: Some("  A name far longer than sixteen  ".to_string()),
                         steps: 99,
                         hits: 200,
                         rotation: 500,
@@ -1054,6 +1122,7 @@ mod tests {
         assert_eq!(
             track.clips[0],
             Some(RhythmClip {
+                name: Some("A name far longe".to_string()),
                 steps: 32,
                 hits: 32,
                 rotation: 31,

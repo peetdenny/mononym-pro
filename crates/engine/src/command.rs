@@ -375,6 +375,11 @@ pub enum Command {
     },
     /// Silences every lane from the next bar; the clock keeps running.
     StopAllClips,
+    /// Every lane plays its clip in slot `scene` from the next bar; a lane
+    /// with that slot empty stops. One command, so no lane can miss the bar.
+    LaunchScene {
+        scene: u8,
+    },
     /// Restarts every Rhythm track and roll from step 0: on the next Rhythm
     /// step when playing, at once when stopped.
     ResetClock,
