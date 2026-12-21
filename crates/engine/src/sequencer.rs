@@ -8,8 +8,72 @@
 //! Activity is delivered through a callback, so chords of any size work
 //! without allocating.
 
-use crate::clock::ROLL_TICKS_PER_STEP;
-use crate::command::{MAX_STEPS, MAX_TRACKS, TrackNotes};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU16, Ordering};
+
+use crate::clock::{BAR_TICKS, ROLL_TICKS_PER_STEP};
+use crate::command::{MAX_CLIPS, MAX_STEPS, MAX_TRACKS, TrackNotes};
+use crate::rhythm::Queued;
+
+/// The step a stopped roll reports: none.
+pub const NO_ROLL_STEP: usize = usize::MAX;
+
+/// What each roll is playing and what it does on the next bar, published by
+/// the audio thread for the UI.
+pub struct RollShared {
+    slots: [AtomicU16; MAX_TRACKS],
+}
+
+/// One roll's entry in [`RollShared`], decoded.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RollView {
+    /// The clip slot playing; `None` when the roll is silent.
+    pub playing: Option<u8>,
+    pub queued: Option<Queued>,
+}
+
+impl RollView {
+    fn encode(self) -> u16 {
+        let playing = self.playing.map_or(0xFF, |slot| slot as u16);
+        let queued = match self.queued {
+            None => 0xFF,
+            Some(Queued::Stop) => 0xFE,
+            Some(Queued::Clip(slot)) => slot as u16,
+        };
+        playing | queued << 8
+    }
+
+    fn decode(value: u16) -> Self {
+        let playing = (value & 0xFF) as u8;
+        let queued = (value >> 8) as u8;
+        Self {
+            playing: (playing != 0xFF).then_some(playing),
+            queued: match queued {
+                0xFF => None,
+                0xFE => Some(Queued::Stop),
+                slot => Some(Queued::Clip(slot)),
+            },
+        }
+    }
+}
+
+impl Default for RollShared {
+    fn default() -> Self {
+        let none = RollView::default().encode();
+        Self {
+            slots: std::array::from_fn(|_| AtomicU16::new(none)),
+        }
+    }
+}
+
+impl RollShared {
+    pub fn roll(&self, track: usize) -> RollView {
+        self.slots
+            .get(track)
+            .map(|slot| RollView::decode(slot.load(Ordering::Relaxed)))
+            .unwrap_or_default()
+    }
+}
 
 const MAX_SOUNDING: usize = MAX_TRACKS * MAX_STEPS;
 
@@ -36,7 +100,13 @@ pub enum StepActivity {
 }
 
 pub struct Sequencer {
+    /// The notes each roll is playing now (empty while it's stopped).
     tracks: [TrackNotes; MAX_TRACKS],
+    /// Each roll's clip bank, preallocated.
+    clips: [[Option<TrackNotes>; MAX_CLIPS]; MAX_TRACKS],
+    playing_clip: [Option<u8>; MAX_TRACKS],
+    queued: [Option<Queued>; MAX_TRACKS],
+    shared: Arc<RollShared>,
     step: [usize; MAX_TRACKS],
     /// Samples in one 16th-note roll step.
     samples_per_step: f64,
@@ -51,6 +121,10 @@ impl Sequencer {
     pub fn new(sample_rate: f64) -> Self {
         let mut sequencer = Self {
             tracks: [TrackNotes::empty(16); MAX_TRACKS],
+            clips: [[None; MAX_CLIPS]; MAX_TRACKS],
+            playing_clip: [None; MAX_TRACKS],
+            queued: [None; MAX_TRACKS],
+            shared: Arc::new(RollShared::default()),
             step: [0; MAX_TRACKS],
             samples_per_step: 0.0,
             bpm: 120.0,
@@ -77,12 +151,144 @@ impl Sequencer {
         }
     }
 
+    pub fn shared(&self) -> Arc<RollShared> {
+        Arc::clone(&self.shared)
+    }
+
+    fn publish(&self, track: usize) {
+        if let Some(slot) = self.shared.slots.get(track) {
+            let view = RollView {
+                playing: self.playing_clip[track],
+                queued: self.queued[track],
+            };
+            slot.store(view.encode(), Ordering::Relaxed);
+        }
+    }
+
+    /// Stores a clip in a roll's slot, or empties it. Editing the playing
+    /// clip is heard from the next time its steps come round; any other
+    /// clip is silent until launched. Emptying the playing slot stops the
+    /// roll on the next bar (at once while stopped).
+    pub fn set_clip(&mut self, track: usize, slot: usize, notes: Option<TrackNotes>) {
+        if track >= MAX_TRACKS || slot >= MAX_CLIPS {
+            return;
+        }
+        self.clips[track][slot] = notes;
+        if self.playing_clip[track] == Some(slot as u8) {
+            match notes {
+                Some(notes) => self.set_track(track, notes),
+                None => self.stop(track),
+            }
+        }
+        if self.queued[track] == Some(Queued::Clip(slot as u8)) && notes.is_none() {
+            self.queued[track] = None;
+            self.publish(track);
+        }
+    }
+
+    /// Starts a roll's clip from its step 0 on the next bar, or at once
+    /// while stopped. An empty slot is ignored.
+    pub fn launch(&mut self, track: usize, slot: usize) {
+        if track >= MAX_TRACKS || slot >= MAX_CLIPS || self.clips[track][slot].is_none() {
+            return;
+        }
+        self.queued[track] = Some(Queued::Clip(slot as u8));
+        if !self.playing {
+            self.apply_queued(track, &mut |_| {});
+        }
+        self.publish(track);
+    }
+
+    /// Silences a roll from the next bar, or at once while stopped.
+    pub fn stop(&mut self, track: usize) {
+        if track >= MAX_TRACKS {
+            return;
+        }
+        self.queued[track] = Some(Queued::Stop);
+        if !self.playing {
+            self.apply_queued(track, &mut |_| {});
+        }
+        self.publish(track);
+    }
+
+    pub fn stop_all(&mut self) {
+        for track in 0..MAX_TRACKS {
+            self.stop(track);
+        }
+    }
+
+    /// Roll i plays clip `picks[i]` from the next bar, or stops for `None`
+    /// (or an empty slot).
+    pub fn launch_scene(&mut self, picks: [Option<u8>; MAX_TRACKS]) {
+        for (track, pick) in picks.into_iter().enumerate() {
+            match pick.filter(|slot| {
+                self.clips[track]
+                    .get(*slot as usize)
+                    .is_some_and(Option::is_some)
+            }) {
+                Some(slot) => self.launch(track, slot as usize),
+                None => self.stop(track),
+            }
+        }
+    }
+
+    /// Applies a roll's queued launch or stop: its sounding notes are
+    /// released and the new clip starts at step 0.
+    fn apply_queued(&mut self, track: usize, activity: &mut impl FnMut(StepActivity)) {
+        let Some(queued) = self.queued[track].take() else {
+            return;
+        };
+        self.release_track(track, activity);
+        let next = match queued {
+            Queued::Clip(slot) => self.clips[track][slot as usize].map(|notes| (slot, notes)),
+            Queued::Stop => None,
+        };
+        match next {
+            Some((slot, notes)) => {
+                self.playing_clip[track] = Some(slot);
+                self.tracks[track] = notes;
+            }
+            None => {
+                self.playing_clip[track] = None;
+                self.tracks[track] = TrackNotes::empty(16);
+            }
+        }
+        self.step[track] = 0;
+        self.publish(track);
+    }
+
+    fn apply_all_queued(&mut self, activity: &mut impl FnMut(StepActivity)) {
+        for track in 0..MAX_TRACKS {
+            self.apply_queued(track, activity);
+        }
+    }
+
+    fn release_track(&mut self, track: usize, activity: &mut impl FnMut(StepActivity)) {
+        for sounding in &mut self.sounding {
+            if let Some(active) = sounding
+                && active.track as usize == track
+            {
+                activity(StepActivity::Release {
+                    track,
+                    degree: active.degree,
+                });
+                *sounding = None;
+            }
+        }
+    }
+
     pub fn set_tempo(&mut self, bpm: f64) {
         self.bpm = bpm.clamp(20.0, 400.0);
         self.update_step_duration();
     }
 
     pub fn set_playing(&mut self, playing: bool) {
+        if playing != self.playing {
+            // Queued launches land when the transport starts or stops; the
+            // engine releases sounding notes itself on Stop.
+            self.sounding = [None; MAX_SOUNDING];
+            self.apply_all_queued(&mut |_| {});
+        }
         if playing && !self.playing {
             self.step = [0; MAX_TRACKS];
             self.sounding = [None; MAX_SOUNDING];
@@ -95,6 +301,7 @@ impl Sequencer {
     /// sounding (used by Reset, which restarts the rolls with the Rhythm
     /// tracks).
     pub fn restart(&mut self, activity: &mut impl FnMut(StepActivity)) {
+        self.apply_all_queued(activity);
         for sounding in &mut self.sounding {
             if let Some(active) = sounding.take() {
                 activity(StepActivity::Release {
@@ -168,8 +375,16 @@ impl Sequencer {
         if let Some(tick) = tick
             && tick % ROLL_TICKS_PER_STEP == 0
         {
+            if tick % BAR_TICKS as u64 == 0 {
+                self.apply_all_queued(activity);
+            }
             for (track, step) in self.step.iter().enumerate() {
-                activity(StepActivity::Step { track, step: *step });
+                let step = if self.playing_clip[track].is_some() {
+                    *step
+                } else {
+                    NO_ROLL_STEP
+                };
+                activity(StepActivity::Step { track, step });
             }
             self.start_due_notes(activity);
             for (step, track) in self.step.iter_mut().zip(self.tracks.iter()) {
@@ -330,5 +545,120 @@ mod tests {
         assert_eq!(harness.starts, vec![(0, 100), (7, 100)]);
         // The short note ends at step 3; the long one at step 4.
         assert_eq!(harness.ends, vec![7, 0]);
+    }
+
+    /// 120 BPM at 48 kHz: 6000 samples a step, 96 000 a bar.
+    const STEP: usize = 6000;
+    const BAR: usize = 16 * STEP;
+
+    fn clip(degree: i16) -> TrackNotes {
+        TrackNotes::from_notes(4, &[NoteEvent::new(0, 1, degree, 100)])
+    }
+
+    #[test]
+    fn a_roll_clip_launched_while_playing_starts_on_the_next_bar() {
+        let mut harness = Harness::new();
+        harness.sequencer.set_clip(0, 0, Some(clip(1)));
+        harness.sequencer.set_clip(0, 1, Some(clip(2)));
+        harness.sequencer.set_playing(false);
+        harness.sequencer.launch(0, 0);
+        harness.sequencer.set_playing(true);
+        harness.run(5 * STEP + 10);
+        harness.sequencer.launch(0, 1);
+        assert_eq!(
+            harness.sequencer.shared().roll(0),
+            RollView {
+                playing: Some(0),
+                queued: Some(Queued::Clip(1)),
+            }
+        );
+        harness.starts.clear();
+        // Clip 0 (4 steps) loops on at steps 8 and 12 of the bar.
+        harness.run(BAR - 5 * STEP - 20);
+        assert_eq!(harness.starts, vec![(1, 100), (1, 100)]);
+        harness.starts.clear();
+        harness.run(20);
+        assert_eq!(harness.starts, vec![(2, 100)], "clip 1 starts on the bar");
+        assert_eq!(harness.sequencer.shared().roll(0).playing, Some(1));
+    }
+
+    #[test]
+    fn stopping_a_roll_releases_its_notes_on_the_bar() {
+        let mut harness = Harness::new();
+        let long = TrackNotes::from_notes(32, &[NoteEvent::new(0, 32, 4, 100)]);
+        harness.sequencer.set_clip(0, 0, Some(long));
+        harness.sequencer.set_playing(false);
+        harness.sequencer.launch(0, 0);
+        harness.sequencer.set_playing(true);
+        harness.run(STEP);
+        harness.sequencer.stop(0);
+        harness.run(BAR - STEP - 10);
+        assert!(harness.ends.is_empty(), "held until the bar");
+        harness.run(20);
+        assert_eq!(harness.ends, vec![4]);
+        harness.starts.clear();
+        harness.run(2 * BAR);
+        assert!(harness.starts.is_empty(), "silent once stopped");
+    }
+
+    #[test]
+    fn editing_a_roll_clip_that_isnt_playing_is_silent() {
+        let mut harness = Harness::new();
+        harness.sequencer.set_clip(0, 0, Some(clip(1)));
+        harness.sequencer.set_playing(false);
+        harness.sequencer.launch(0, 0);
+        harness.sequencer.set_playing(true);
+        harness.sequencer.set_clip(0, 3, Some(clip(9)));
+        harness.run(2 * BAR);
+        assert!(harness.starts.iter().all(|(degree, _)| *degree == 1));
+        // Editing the playing clip is heard from its next loop.
+        harness.starts.clear();
+        harness.sequencer.set_clip(0, 0, Some(clip(5)));
+        harness.run(4 * STEP);
+        assert_eq!(harness.starts, vec![(5, 100)]);
+    }
+
+    #[test]
+    fn launching_while_stopped_applies_at_once_and_reset_applies_queued() {
+        let mut sequencer = Sequencer::new(48_000.0);
+        sequencer.set_clip(2, 5, Some(clip(1)));
+        sequencer.launch(2, 5);
+        assert_eq!(sequencer.shared().roll(2).playing, Some(5));
+        sequencer.set_clip(2, 6, Some(clip(2)));
+        sequencer.set_playing(true);
+        sequencer.launch(2, 6);
+        assert_eq!(sequencer.shared().roll(2).queued, Some(Queued::Clip(6)));
+        sequencer.restart(&mut |_| {});
+        assert_eq!(
+            sequencer.shared().roll(2),
+            RollView {
+                playing: Some(6),
+                queued: None,
+            }
+        );
+        // An empty slot can't be launched; a scene with it stops the roll.
+        sequencer.launch(2, 7);
+        assert_eq!(sequencer.shared().roll(2).queued, None);
+        let mut picks = [None; MAX_TRACKS];
+        picks[2] = Some(7);
+        sequencer.launch_scene(picks);
+        assert_eq!(sequencer.shared().roll(2).queued, Some(Queued::Stop));
+    }
+
+    #[test]
+    fn roll_views_round_trip() {
+        for view in [
+            RollView::default(),
+            RollView {
+                playing: Some(7),
+                queued: Some(Queued::Stop),
+            },
+            RollView {
+                playing: None,
+                queued: Some(Queued::Clip(3)),
+            },
+        ] {
+            assert_eq!(RollView::decode(view.encode()), view);
+        }
     }
 }

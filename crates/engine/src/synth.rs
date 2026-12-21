@@ -352,7 +352,27 @@ impl Synth {
     }
 
     pub fn render_sample(&mut self) -> f32 {
-        let sum: f32 = self.voices.iter_mut().map(Voice::next_sample).sum();
+        self.render_sample_with(&[])
+    }
+
+    /// Renders one sample, scaling each roll's notes by its bus gain in
+    /// `roll_gains` (indexed by the roll's source). Notes played by pitch,
+    /// and rolls past the end of the slice, play at full gain.
+    pub fn render_sample_with(&mut self, roll_gains: &[f32]) -> f32 {
+        let sum: f32 = self
+            .voices
+            .iter_mut()
+            .map(|voice| {
+                let gain = match voice.degree {
+                    Some(_) => roll_gains
+                        .get(voice.source as usize)
+                        .copied()
+                        .unwrap_or(1.0),
+                    None => 1.0,
+                };
+                voice.next_sample() * gain
+            })
+            .sum();
         (sum * self.gain).clamp(-1.0, 1.0)
     }
 }

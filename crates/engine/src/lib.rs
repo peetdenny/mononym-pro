@@ -16,7 +16,7 @@ pub use clock::{
 };
 pub use command::{
     Clip, Command, Garbage, LaneParams, MAX_CLIPS, MAX_RHYTHM, MAX_SAMPLES, MAX_STEPS, MAX_TRACKS,
-    MAX_VELOCITY, NoteEvent, RhythmTrackParams, RhythmUpdate, TrackNotes, TrackUpdate, TrackVoice,
+    MAX_VELOCITY, NoteEvent, RhythmTrackParams, RhythmUpdate, RollMix, TrackNotes, TrackVoice,
     TuningTable,
 };
 pub use engine::{Engine, EngineError};
@@ -25,5 +25,5 @@ pub use recorder::{Take, TakeShared, part_path};
 pub use rhythm::{Phase, Queued, Rhythm, RhythmShared, SlotView};
 pub use sampler::{Sampler, pitch_rate};
 pub use samples::{SampleData, SampleLoadError, is_sample_file, load_bank, load_sample, load_take};
-pub use sequencer::{Sequencer, StepActivity};
+pub use sequencer::{RollShared, RollView, Sequencer, StepActivity};
 pub use synth::{Synth, Waveform};

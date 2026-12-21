@@ -260,6 +260,7 @@ impl Sampler {
     pub fn render_frame(
         &mut self,
         bus_gains: &[f32],
+        roll_gains: &[f32],
         retire: &mut impl FnMut(Arc<SampleData>),
     ) -> SamplerFrame {
         let mut frame = SamplerFrame::default();
@@ -283,7 +284,10 @@ impl Sampler {
                     let gain = bus_gains.get(bus as usize).copied().unwrap_or(1.0);
                     frame.mix += value * gain;
                 }
-                Owner::Roll { .. } => frame.mix += value * ROLL_GAIN,
+                Owner::Roll { track, .. } => {
+                    let gain = roll_gains.get(track as usize).copied().unwrap_or(1.0);
+                    frame.mix += value * ROLL_GAIN * gain;
+                }
                 Owner::Preview => frame.preview += value,
             }
             voice.position += voice.step;
@@ -300,7 +304,7 @@ impl Sampler {
         bus_gains: &[f32],
         retire: &mut impl FnMut(Arc<SampleData>),
     ) -> f32 {
-        let frame = self.render_frame(bus_gains, retire);
+        let frame = self.render_frame(bus_gains, &[], retire);
         frame.mix + frame.preview
     }
 
@@ -455,7 +459,7 @@ mod tests {
         let mut sampler = sampler_with(sample(&[0.5; 64], 48_000));
         sampler.trigger(0, 0, 1.0, 1.0, &mut drop);
         sampler.preview(sample(&[1.0; 64], 48_000), &mut drop);
-        let frame = sampler.render_frame(&[1.0; 8], &mut drop);
+        let frame = sampler.render_frame(&[1.0; 8], &[], &mut drop);
         assert!((frame.mix - 0.5).abs() < 1e-6);
         assert!((frame.preview - PREVIEW_GAIN).abs() < 1e-6);
     }
@@ -467,14 +471,14 @@ mod tests {
         render(&mut sampler);
         sampler.preview(sample(&[0.0; 48_000], 48_000), &mut drop);
         // The old audition ramps down rather than cutting off.
-        let first = sampler.render_frame(&[1.0; 8], &mut drop).preview;
-        let second = sampler.render_frame(&[1.0; 8], &mut drop).preview;
+        let first = sampler.render_frame(&[1.0; 8], &[], &mut drop).preview;
+        let second = sampler.render_frame(&[1.0; 8], &[], &mut drop).preview;
         assert!(first > 0.5 * PREVIEW_GAIN && second < first);
         let fade = (PREVIEW_FADE_SECS * 48_000.0) as usize;
         for _ in 0..fade + 2 {
             render(&mut sampler);
         }
-        assert_eq!(sampler.render_frame(&[1.0; 8], &mut drop).preview, 0.0);
+        assert_eq!(sampler.render_frame(&[1.0; 8], &[], &mut drop).preview, 0.0);
         sampler.stop_preview();
         for _ in 0..fade + 2 {
             render(&mut sampler);
