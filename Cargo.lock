@@ -1936,7 +1936,7 @@ dependencies = [
 
 [[package]]
 name = "mononym-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "directories",
@@ -1955,14 +1955,14 @@ dependencies = [
 
 [[package]]
 name = "mononym-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "mononym-engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cpal",
  "hound",
