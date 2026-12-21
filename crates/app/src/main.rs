@@ -2055,7 +2055,7 @@ impl MononymApp {
                 }
             }
             Err(err) => {
-                self.status = Some(format!("Couldn’t open {title}: {err}"));
+                self.status = Some(err.open_message(&title));
             }
         }
     }
@@ -2136,7 +2136,7 @@ impl MononymApp {
             });
         }
         project::save_project(&mut project, dir, &to_store, &preserved)
-            .map_err(|err| format!("Couldn’t save {}: {err}", self.project_title()))?;
+            .map_err(|err| err.save_message(&self.project_title()))?;
         self.sample_table = project.samples.clone();
         self.saved_project = self.to_project();
         self.last_autosave = Instant::now();

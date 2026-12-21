@@ -20,13 +20,90 @@ pub const PROJECT_EXTENSION: &str = "mononym";
 #[derive(Debug, thiserror::Error)]
 pub enum ProjectError {
     #[error("could not read or write {path}: {message}")]
-    Io { path: String, message: String },
+    Io {
+        path: String,
+        kind: std::io::ErrorKind,
+        os_code: Option<i32>,
+        message: String,
+    },
+    #[error("the sample \"{name}\" couldn't be read ({message})")]
+    SampleUnreadable { name: String, message: String },
     #[error("project.ron is damaged ({message})")]
     Damaged { message: String },
     #[error(
         "this project was saved by a newer version of Mononym (format {found}, this app supports {supported})"
     )]
     NewerVersion { found: u32, supported: u32 },
+}
+
+impl ProjectError {
+    fn io(path: &Path, err: &std::io::Error) -> Self {
+        ProjectError::Io {
+            path: path.display().to_string(),
+            kind: err.kind(),
+            os_code: err.raw_os_error(),
+            message: err.to_string(),
+        }
+    }
+
+    /// Plain-language message for a failed save.
+    pub fn save_message(&self, title: &str) -> String {
+        match self {
+            ProjectError::Io { kind, os_code, .. }
+                if *kind == std::io::ErrorKind::StorageFull || *os_code == Some(28) =>
+            {
+                format!(
+                    "Couldn’t save {title}: the disk is full. Your work is still open; try Save As somewhere else."
+                )
+            }
+            ProjectError::Io { kind, os_code, .. }
+                if *kind == std::io::ErrorKind::PermissionDenied
+                    || *kind == std::io::ErrorKind::ReadOnlyFilesystem
+                    || *os_code == Some(30) =>
+            {
+                format!(
+                    "Couldn’t save {title}: Mononym isn’t allowed to write there. Your work is still open; try Save As somewhere else."
+                )
+            }
+            ProjectError::SampleUnreadable { name, .. } => format!(
+                "Couldn’t save {title}: the sample \"{name}\" couldn’t be read. Your work is still open."
+            ),
+            other => format!(
+                "Couldn’t save {title}: {}. Your work is still open; try Save As somewhere else.",
+                other.short_reason()
+            ),
+        }
+    }
+
+    /// Plain-language message for a failed open.
+    pub fn open_message(&self, title: &str) -> String {
+        match self {
+            ProjectError::Damaged { message } => {
+                format!("Couldn’t open {title}: project.ron is damaged ({message}).")
+            }
+            ProjectError::NewerVersion { .. } => format!(
+                "{title} was saved by a newer version of Mononym. Update Mononym to open it."
+            ),
+            other => format!("Couldn’t open {title}: {}.", other.short_reason()),
+        }
+    }
+
+    fn short_reason(&self) -> String {
+        match self {
+            ProjectError::Io { kind, .. } => match kind {
+                std::io::ErrorKind::NotFound => "the file or folder is missing".to_string(),
+                std::io::ErrorKind::PermissionDenied => {
+                    "Mononym isn’t allowed to read it".to_string()
+                }
+                other => format!("{other}"),
+            },
+            ProjectError::SampleUnreadable { name, .. } => {
+                format!("the sample \"{name}\" couldn’t be read")
+            }
+            ProjectError::Damaged { message } => format!("project.ron is damaged ({message})"),
+            ProjectError::NewerVersion { .. } => "it was saved by a newer version".to_string(),
+        }
+    }
 }
 
 // ------------------------------------------------------------------ format
@@ -179,6 +256,10 @@ pub struct ProjectSample {
     pub bank: Option<String>,
     /// Content hash, for dedupe and relinking.
     pub hash: Option<String>,
+    /// Absolute path of the original file. Only written to recovery files for
+    /// unsaved projects, so samples can be reloaded; omitted otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -242,6 +323,40 @@ impl Project {
         self
     }
 
+    /// Clamps everything a hand-edited or damaged file could get wrong.
+    pub fn validated(mut self) -> Self {
+        fn finite(value: f64, fallback: f64) -> f64 {
+            if value.is_finite() { value } else { fallback }
+        }
+        self.tempo = finite(self.tempo, 120.0).clamp(20.0, 300.0);
+        self.master_db = (finite(f64::from(self.master_db), 0.0) as f32).clamp(-24.0, 6.0);
+        if ![48, 24, 12, 16].contains(&self.rhythm.ticks_per_step) {
+            self.rhythm.ticks_per_step = 24;
+        }
+        self.rhythm_tracks.truncate(8);
+        for track in &mut self.rhythm_tracks {
+            track.steps = track.steps.clamp(1, 32);
+            track.hits = track.hits.min(track.steps);
+            track.rotation = track.rotation.min(track.steps - 1);
+            track.offset = track.offset.min(31);
+            track.level = finite(f64::from(track.level), 0.8) as f32;
+            track.level = track.level.clamp(0.0, 1.0);
+            track.pitch = (finite(f64::from(track.pitch), 0.0) as f32).clamp(-24.0, 24.0);
+        }
+        self.rolls.truncate(8);
+        for roll in &mut self.rolls {
+            roll.steps = roll.steps.clamp(1, 64);
+            roll.note_length = roll.note_length.clamp(1, 16);
+            roll.notes.retain(|note| note.start < 64);
+            for note in &mut roll.notes {
+                note.length = note.length.max(1);
+            }
+        }
+        self.view.lanes_height =
+            finite(f64::from(self.view.lanes_height), 200.0).clamp(70.0, 600.0) as f32;
+        self
+    }
+
     pub fn content_eq(&self, other: &Self) -> bool {
         // View state doesn't count as a change.
         let mut a = self.clone();
@@ -259,10 +374,7 @@ impl Project {
 pub fn write_atomic(path: &Path, contents: &str) -> Result<(), ProjectError> {
     use std::io::Write;
 
-    let io_error = |err: std::io::Error| ProjectError::Io {
-        path: path.display().to_string(),
-        message: err.to_string(),
-    };
+    let io_error = |err: std::io::Error| ProjectError::io(path, &err);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(io_error)?;
     }
@@ -273,7 +385,10 @@ pub fn write_atomic(path: &Path, contents: &str) -> Result<(), ProjectError> {
         file.flush().map_err(io_error)?;
         file.sync_all().map_err(io_error)?;
     }
-    std::fs::rename(&temporary, path).map_err(io_error)?;
+    std::fs::rename(&temporary, path).map_err(|err| {
+        let _ = std::fs::remove_file(&temporary);
+        io_error(err)
+    })?;
     Ok(())
 }
 
@@ -291,8 +406,33 @@ pub fn sha256_file(path: &Path) -> Option<String> {
     Some(digest.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-/// Saves the project to `dir`, copying used samples in and pruning unused
-/// ones. Sample files are deduplicated by content hash.
+fn is_hidden(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with('.'))
+}
+
+/// Copies `source` to `target` through a temporary name in the same folder.
+fn copy_atomic(source: &Path, target: &Path) -> Result<(), ProjectError> {
+    let name = target
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let temporary = target.with_file_name(format!(".{name}.tmp"));
+    let result = (|| {
+        std::fs::copy(source, &temporary)?;
+        std::fs::File::open(&temporary)?.sync_all()?;
+        std::fs::rename(&temporary, target)
+    })();
+    result.map_err(|err| {
+        let _ = std::fs::remove_file(&temporary);
+        ProjectError::io(target, &err)
+    })
+}
+
+/// Saves the project to `dir`, copying used samples in and, once `project.ron`
+/// is safely written, pruning samples nothing references. Sample files are
+/// deduplicated by content hash.
 pub fn save_project(
     project: &mut Project,
     dir: &Path,
@@ -300,17 +440,33 @@ pub fn save_project(
     preserved: &[ProjectSample],
 ) -> Result<(), ProjectError> {
     let samples_dir = dir.join(SAMPLES_DIR);
-    std::fs::create_dir_all(&samples_dir).map_err(|err| ProjectError::Io {
-        path: samples_dir.display().to_string(),
-        message: err.to_string(),
-    })?;
+    std::fs::create_dir_all(&samples_dir).map_err(|err| ProjectError::io(&samples_dir, &err))?;
 
-    // Hash everything already stored.
+    // Hash every source first: an unreadable one fails the save before
+    // anything is copied or removed.
+    let mut hashes = Vec::new();
+    for sample in samples {
+        let hash = std::fs::read(&sample.source)
+            .map(|bytes| {
+                Sha256::digest(&bytes)
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>()
+            })
+            .map_err(|err| ProjectError::SampleUnreadable {
+                name: sample.name.clone(),
+                message: err.to_string(),
+            })?;
+        hashes.push(hash);
+    }
+
+    // Hash everything already stored (ignoring hidden temporary files).
     let mut stored: HashMap<String, String> = HashMap::new();
     if let Ok(entries) = std::fs::read_dir(&samples_dir) {
         for entry in entries.filter_map(Result::ok) {
             let path = entry.path();
             if path.is_file()
+                && !is_hidden(&path)
                 && let Some(hash) = sha256_file(&path)
                 && let Some(name) = path.file_name().and_then(|name| name.to_str())
             {
@@ -319,12 +475,8 @@ pub fn save_project(
         }
     }
 
-    let mut used_files = Vec::new();
     let mut entries = Vec::new();
-    for sample in samples {
-        let Some(hash) = sha256_file(&sample.source) else {
-            continue;
-        };
+    for (sample, hash) in samples.iter().zip(hashes) {
         let file_name = match stored.get(&hash) {
             Some(existing) => existing.clone(),
             None => {
@@ -340,38 +492,19 @@ pub fn save_project(
                     file_name = format!("{stem} ({counter}){extension}");
                     counter += 1;
                 }
-                std::fs::copy(&sample.source, samples_dir.join(&file_name)).map_err(|err| {
-                    ProjectError::Io {
-                        path: sample.source.display().to_string(),
-                        message: err.to_string(),
-                    }
-                })?;
+                copy_atomic(&sample.source, &samples_dir.join(&file_name))?;
                 stored.insert(hash.clone(), file_name.clone());
                 file_name
             }
         };
-        used_files.push(file_name.clone());
         entries.push(ProjectSample {
             name: sample.name.clone(),
             file: format!("{SAMPLES_DIR}/{file_name}"),
             original_name: sample.original_name.clone(),
             bank: sample.bank.clone(),
             hash: Some(hash),
+            source: None,
         });
-    }
-
-    // Drop samples no track uses any more.
-    if let Ok(files) = std::fs::read_dir(&samples_dir) {
-        for entry in files.filter_map(Result::ok) {
-            let path = entry.path();
-            let is_used = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| used_files.iter().any(|used| used == name));
-            if path.is_file() && !is_used {
-                let _ = std::fs::remove_file(&path);
-            }
-        }
     }
 
     // References to samples that are still missing keep their entries, so a
@@ -384,17 +517,38 @@ pub fn save_project(
 
     project.version = PROJECT_VERSION;
     project.samples = entries;
-    write_atomic(&dir.join(PROJECT_FILE), &project.to_ron())
+    write_atomic(&dir.join(PROJECT_FILE), &project.to_ron())?;
+
+    // Only now that project.ron is safe, drop files nothing references,
+    // plus stale temporary copies.
+    let referenced: Vec<&str> = project
+        .samples
+        .iter()
+        .filter_map(|sample| sample.file.strip_prefix("samples/"))
+        .collect();
+    if let Ok(files) = std::fs::read_dir(&samples_dir) {
+        for entry in files.filter_map(Result::ok) {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            let stale_tmp = name.starts_with('.') && name.ends_with(".tmp");
+            if stale_tmp || (!is_hidden(&path) && !referenced.contains(&name)) {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Reads `project.ron` from a project folder.
 pub fn load_project(dir: &Path) -> Result<Project, ProjectError> {
     let path = dir.join(PROJECT_FILE);
-    let text = std::fs::read_to_string(&path).map_err(|err| ProjectError::Io {
-        path: path.display().to_string(),
-        message: err.to_string(),
-    })?;
-    Project::from_ron(&text).map(Project::migrated)
+    let text = std::fs::read_to_string(&path).map_err(|err| ProjectError::io(&path, &err))?;
+    Project::from_ron(&text).map(|project| project.migrated().validated())
 }
 
 /// Ensures a chosen path names a `.mononym` folder.
@@ -417,7 +571,9 @@ pub fn write_recovery(path: &Path, project: &Project) -> Result<(), ProjectError
 
 pub fn read_recovery(path: &Path) -> Option<Project> {
     let text = std::fs::read_to_string(path).ok()?;
-    Project::from_ron(&text).ok()
+    Project::from_ron(&text)
+        .ok()
+        .map(|project| project.migrated().validated())
 }
 
 #[cfg(test)]
@@ -605,5 +761,207 @@ mod tests {
 
         std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
         std::fs::remove_dir_all(source_dir).unwrap();
+    }
+
+    fn sample_source(tag: &str, content: &[u8]) -> (PathBuf, PathBuf) {
+        let dir = temp_dir(tag);
+        let path = dir.join("Kick.wav");
+        std::fs::write(&path, content).unwrap();
+        (dir, path)
+    }
+
+    fn store(name: &str, source: &Path) -> SampleToStore {
+        SampleToStore {
+            name: name.to_string(),
+            source: source.to_path_buf(),
+            original_name: format!("{name}.wav"),
+            bank: None,
+        }
+    }
+
+    #[test]
+    fn prune_waits_for_a_successful_write() {
+        let root = temp_dir("prune-late");
+        let dir = root.join("P.mononym");
+        let (src_dir, kick) = sample_source("prune-late-src", b"kick");
+        let rim = src_dir.join("Rim.wav");
+        std::fs::write(&rim, b"rim").unwrap();
+        let mut project = Project::default();
+        save_project(&mut project, &dir, &[store("Kick", &kick)], &[]).unwrap();
+        // Block project.ron so the write fails.
+        std::fs::remove_file(dir.join(PROJECT_FILE)).unwrap();
+        std::fs::create_dir(dir.join(PROJECT_FILE)).unwrap();
+        let result = save_project(&mut project, &dir, &[store("Rim", &rim)], &[]);
+        assert!(result.is_err());
+        assert!(dir.join("samples/Kick.wav").exists(), "old sample kept");
+        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(src_dir).unwrap();
+    }
+
+    #[test]
+    fn unreadable_source_fails_and_prunes_nothing() {
+        let root = temp_dir("unreadable");
+        let dir = root.join("P.mononym");
+        let (src_dir, kick) = sample_source("unreadable-src", b"kick");
+        let mut project = Project::default();
+        save_project(&mut project, &dir, &[store("Kick", &kick)], &[]).unwrap();
+        let missing = src_dir.join("Gone.wav");
+        let err = save_project(&mut project, &dir, &[store("Gone", &missing)], &[]).unwrap_err();
+        assert!(matches!(err, ProjectError::SampleUnreadable { ref name, .. } if name == "Gone"));
+        assert!(dir.join("samples/Kick.wav").exists());
+        assert!(err.save_message("P").contains("\"Gone\" couldn’t be read"));
+        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(src_dir).unwrap();
+    }
+
+    #[test]
+    fn preserved_entries_survive_the_prune_and_temp_files_go() {
+        let root = temp_dir("preserved");
+        let dir = root.join("P.mononym");
+        std::fs::create_dir_all(dir.join("samples")).unwrap();
+        std::fs::write(dir.join("samples/Old.wav"), b"old").unwrap();
+        std::fs::write(dir.join("samples/.Junk.wav.tmp"), b"x").unwrap();
+        let keep = ProjectSample {
+            name: "Old".into(),
+            file: "samples/Old.wav".into(),
+            ..ProjectSample::default()
+        };
+        let mut project = Project::default();
+        save_project(&mut project, &dir, &[], &[keep]).unwrap();
+        assert!(dir.join("samples/Old.wav").exists());
+        assert!(!dir.join("samples/.Junk.wav.tmp").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn validated_clamps_everything() {
+        let mut project = Project {
+            tempo: f64::NAN,
+            master_db: 99.0,
+            rhythm: RhythmSettings { ticks_per_step: 7 },
+            rhythm_tracks: vec![
+                RhythmTrack {
+                    steps: 99,
+                    hits: 200,
+                    rotation: 500,
+                    offset: 100,
+                    level: 3.0,
+                    pitch: f32::NAN,
+                    ..RhythmTrack::default()
+                };
+                10
+            ],
+            rolls: vec![
+                Roll {
+                    steps: 0,
+                    note_length: 99,
+                    notes: vec![
+                        RollNote {
+                            start: 70,
+                            length: 1,
+                            degree: 0,
+                            velocity: 1
+                        },
+                        RollNote {
+                            start: 3,
+                            length: 0,
+                            degree: 0,
+                            velocity: 1
+                        },
+                    ],
+                    ..Roll::default()
+                };
+                9
+            ],
+            ..Project::default()
+        };
+        project.view.lanes_height = f32::INFINITY;
+        let project = project.validated();
+        assert_eq!(project.tempo, 120.0);
+        assert_eq!(project.master_db, 6.0);
+        assert_eq!(project.rhythm.ticks_per_step, 24);
+        assert_eq!(project.rhythm_tracks.len(), 8);
+        let track = &project.rhythm_tracks[0];
+        assert_eq!(
+            (track.steps, track.hits, track.rotation, track.offset),
+            (32, 32, 31, 31)
+        );
+        assert_eq!((track.level, track.pitch), (1.0, 0.0));
+        assert_eq!(project.rolls.len(), 8);
+        let roll = &project.rolls[0];
+        assert_eq!((roll.steps, roll.note_length), (1, 16));
+        assert_eq!(roll.notes.len(), 1);
+        assert_eq!(roll.notes[0].length, 1);
+        assert_eq!(project.view.lanes_height, 200.0);
+
+        let mut low = Project {
+            tempo: 1.0,
+            ..Project::default()
+        };
+        low.view.lanes_height = 10.0;
+        let low = low.validated();
+        assert_eq!((low.tempo, low.view.lanes_height), (20.0, 70.0));
+    }
+
+    #[test]
+    fn unknown_fields_are_ignored() {
+        let project = Project::from_ron("(version: 1, tempo: 100.0, future_thing: 5)").unwrap();
+        assert_eq!(project.tempo, 100.0);
+    }
+
+    #[test]
+    fn source_round_trips_and_is_omitted_when_none() {
+        let mut project = Project::default();
+        project.samples.push(ProjectSample {
+            name: "A".into(),
+            ..ProjectSample::default()
+        });
+        assert!(!project.to_ron().contains("source"));
+        project.samples[0].source = Some("/tmp/A.wav".into());
+        let text = project.to_ron();
+        assert!(text.contains("source"));
+        assert_eq!(Project::from_ron(&text).unwrap(), project);
+    }
+
+    #[test]
+    fn messages_are_plain_language() {
+        let io = |kind, os_code| ProjectError::Io {
+            path: "x".into(),
+            kind,
+            os_code,
+            message: "m".into(),
+        };
+        assert_eq!(
+            io(std::io::ErrorKind::Other, Some(28)).save_message("Robot Funk"),
+            "Couldn’t save Robot Funk: the disk is full. Your work is still open; try Save As somewhere else."
+        );
+        assert_eq!(
+            io(std::io::ErrorKind::PermissionDenied, None).save_message("R"),
+            "Couldn’t save R: Mononym isn’t allowed to write there. Your work is still open; try Save As somewhere else."
+        );
+        assert!(
+            io(std::io::ErrorKind::NotFound, None)
+                .save_message("R")
+                .ends_with("Your work is still open; try Save As somewhere else.")
+        );
+        assert_eq!(
+            ProjectError::Damaged {
+                message: "line 3".into()
+            }
+            .open_message("R"),
+            "Couldn’t open R: project.ron is damaged (line 3)."
+        );
+        assert_eq!(
+            ProjectError::NewerVersion {
+                found: 9,
+                supported: 1
+            }
+            .open_message("R"),
+            "R was saved by a newer version of Mononym. Update Mononym to open it."
+        );
+        assert_eq!(
+            io(std::io::ErrorKind::NotFound, None).open_message("R"),
+            "Couldn’t open R: the file or folder is missing."
+        );
     }
 }
