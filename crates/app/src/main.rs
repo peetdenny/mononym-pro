@@ -4,6 +4,7 @@
 mod project;
 mod registry;
 mod timeline;
+mod tuning_choice;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -14,17 +15,17 @@ use egui::{Color32, RichText, Stroke};
 use egui_extras::{Column, Size, StripBuilder, TableBuilder};
 
 use mononym_core::euclid::{self, EuclidTrack, MAX_EUCLID_TRACKS};
-use mononym_core::tuning::{Cents, Ratio, TuningSystem};
+use mononym_core::tuning::TuningSystem;
 use mononym_engine::{
     Engine, MAX_RHYTHM, MAX_STEPS, MAX_TRACKS, NoteEvent, PPQ, Phase, RHYTHM_STEP_LENGTHS,
     RhythmShared, RhythmTrackParams, RhythmUpdate, SampleData, Take, TrackNotes, Waveform, dbfs,
 };
 use project::{
-    PROJECT_VERSION, Project, ProjectTuning, ProjectView, RhythmSettings, Roll, RollNote,
-    SampleToStore,
+    PROJECT_VERSION, Project, ProjectView, RhythmSettings, Roll, RollNote, SampleToStore,
 };
 use registry::SampleRegistry;
 use timeline::Cycle;
+use tuning_choice::{Tuning, TuningKind};
 
 // ------------------------------------------------------------------ palette
 
@@ -156,142 +157,6 @@ fn install_fonts(ctx: &egui::Context) {
         .families
         .insert(bold_family(), vec!["fira-bold".to_owned()]);
     ctx.set_fonts(fonts);
-}
-
-// ------------------------------------------------------------------ tuning
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum TuningKind {
-    Edo12,
-    Edo19,
-    Edo24,
-    Edo31,
-    JustMajor,
-}
-
-impl TuningKind {
-    const ALL: [Self; 5] = [
-        Self::Edo12,
-        Self::Edo19,
-        Self::Edo24,
-        Self::Edo31,
-        Self::JustMajor,
-    ];
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Edo12 => "12-EDO",
-            Self::Edo19 => "19-EDO",
-            Self::Edo24 => "24-EDO",
-            Self::Edo31 => "31-EDO",
-            Self::JustMajor => "Just major",
-        }
-    }
-
-    fn tuning(self) -> TuningSystem {
-        let reference_hz = Cents::C4.hz();
-        match self {
-            Self::JustMajor => TuningSystem::JustIntonation {
-                ratios: vec![
-                    Ratio::new(1, 1),
-                    Ratio::new(9, 8),
-                    Ratio::new(5, 4),
-                    Ratio::new(4, 3),
-                    Ratio::new(3, 2),
-                    Ratio::new(5, 3),
-                    Ratio::new(15, 8),
-                ],
-                reference_hz,
-            },
-            other => {
-                let divisions = match other {
-                    Self::Edo12 => 12,
-                    Self::Edo19 => 19,
-                    Self::Edo24 => 24,
-                    Self::Edo31 => 31,
-                    Self::JustMajor => unreachable!(),
-                };
-                TuningSystem::EqualTemperament {
-                    divisions,
-                    reference_hz,
-                }
-            }
-        }
-    }
-
-    fn id(self) -> &'static str {
-        match self {
-            Self::Edo12 => "edo12",
-            Self::Edo19 => "edo19",
-            Self::Edo24 => "edo24",
-            Self::Edo31 => "edo31",
-            Self::JustMajor => "just-major",
-        }
-    }
-
-    fn to_project(self) -> ProjectTuning {
-        match self.tuning() {
-            TuningSystem::EqualTemperament {
-                divisions,
-                reference_hz,
-            } => ProjectTuning {
-                id: self.id().to_string(),
-                divisions: Some(divisions),
-                ratios: None,
-                reference_hz,
-            },
-            TuningSystem::JustIntonation {
-                ratios,
-                reference_hz,
-            } => ProjectTuning {
-                id: self.id().to_string(),
-                divisions: None,
-                ratios: Some(ratios.iter().map(|ratio| (ratio.num, ratio.den)).collect()),
-                reference_hz,
-            },
-        }
-    }
-
-    fn from_project(project: &ProjectTuning) -> Self {
-        match project.id.as_str() {
-            "edo12" => Self::Edo12,
-            "edo19" => Self::Edo19,
-            "edo24" => Self::Edo24,
-            "edo31" => Self::Edo31,
-            "just-major" => Self::JustMajor,
-            _ => {
-                // A tuning this build doesn't know: fall back on its definition.
-                if project.ratios.is_some() {
-                    Self::JustMajor
-                } else {
-                    match project.divisions.unwrap_or(19) {
-                        12 => Self::Edo12,
-                        24 => Self::Edo24,
-                        31 => Self::Edo31,
-                        _ => Self::Edo19,
-                    }
-                }
-            }
-        }
-    }
-
-    fn info(self) -> String {
-        match self.tuning() {
-            TuningSystem::EqualTemperament { divisions, .. } => {
-                format!(
-                    "{divisions} equal steps per octave · {:.2}¢ per step",
-                    1200.0 / divisions as f64
-                )
-            }
-            TuningSystem::JustIntonation { ratios, .. } => {
-                let span = ratios.last().map(|ratio| ratio.cents()).unwrap_or(0.0);
-                format!(
-                    "{} just ratios within an octave · {span:.1}¢ span",
-                    ratios.len()
-                )
-            }
-        }
-    }
 }
 
 // ------------------------------------------------------------------ rolls
@@ -460,7 +325,7 @@ struct MononymApp {
     device_lost_handled: bool,
     playing: bool,
     bpm: f64,
-    tuning: TuningKind,
+    tuning: Tuning,
     rolls: Vec<RollTrackState>,
     current_step: [Option<usize>; MAX_TRACKS],
     drag: Option<Drag>,
@@ -532,7 +397,7 @@ impl MononymApp {
             device_lost_handled: false,
             playing: false,
             bpm: 120.0,
-            tuning: TuningKind::Edo19,
+            tuning: Tuning::default(),
             rolls: vec![
                 RollTrackState {
                     name: "Roll 1".to_string(),
@@ -619,7 +484,7 @@ impl MononymApp {
             Ok(mut engine) => {
                 if let Err(err) = engine
                     .set_tempo(app.bpm)
-                    .and_then(|()| engine.set_tuning(&app.tuning.tuning()))
+                    .and_then(|()| engine.set_tuning(&app.tuning.system.clone()))
                 {
                     app.status = Some(engine_error_message(&err));
                 }
@@ -723,10 +588,19 @@ impl MononymApp {
                 .selected_text(self.tuning.label())
                 .width(96.0)
                 .show_ui(ui, |ui| {
+                    if self.tuning.builtin.is_none() {
+                        // A tuning from the open project's file.
+                        let _ = ui.selectable_label(true, self.tuning.label());
+                    }
                     for kind in TuningKind::ALL {
-                        tuning_changed |= ui
-                            .selectable_value(&mut self.tuning, kind, kind.label())
-                            .changed();
+                        if ui
+                            .selectable_label(self.tuning.builtin == Some(kind), kind.label())
+                            .clicked()
+                            && self.tuning.builtin != Some(kind)
+                        {
+                            self.tuning = Tuning::builtin(kind);
+                            tuning_changed = true;
+                        }
                     }
                 });
             if tuning_changed {
@@ -803,7 +677,7 @@ impl MononymApp {
     }
 
     fn send_tuning(&mut self) {
-        let tuning = self.tuning.tuning();
+        let tuning = self.tuning.system.clone();
         if let Some(engine) = &mut self.engine
             && let Err(err) = engine.set_tuning(&tuning)
         {
@@ -859,7 +733,7 @@ impl MononymApp {
     }
 
     fn roll_range(&self) -> (i32, i32) {
-        let len = self.tuning.tuning().len().max(1) as i32;
+        let len = self.tuning.system.len().max(1) as i32;
         let mut min_degree = 0;
         let mut max_degree = len - 1;
         for track in &self.rolls {
@@ -875,7 +749,7 @@ impl MononymApp {
     }
 
     fn roll_band(&mut self, ui: &mut egui::Ui, track: usize, low: i32, high: i32, cell_width: f32) {
-        let tuning = self.tuning.tuning();
+        let tuning = self.tuning.system.clone();
         let len = tuning.len().max(1) as i32;
         let rows = (high - low) as usize;
         let steps = self.rolls[track].steps as usize;
@@ -2118,7 +1992,7 @@ impl MononymApp {
         self.bpm = project.tempo;
         self.master_db = project.master_db;
         self.take_names = project.take_names.clone();
-        self.tuning = TuningKind::from_project(&project.tuning);
+        self.tuning = Tuning::from_project(&project.tuning);
         self.rhythm_ticks_per_step = project.rhythm.ticks_per_step;
         self.rhythm = project
             .rhythm_tracks
@@ -2189,7 +2063,7 @@ impl MononymApp {
 
         if let Some(engine) = &mut self.engine {
             let _ = engine.set_tempo(self.bpm);
-            let _ = engine.set_tuning(&self.tuning.tuning());
+            let _ = engine.set_tuning(&self.tuning.system);
             let _ = engine.set_master_volume(self.master_db);
         }
         self.push_all_rolls();

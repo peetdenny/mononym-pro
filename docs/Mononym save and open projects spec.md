@@ -28,7 +28,7 @@ The rule: anything that changes what you hear, plus the view you were looking at
 | Area | Saved |
 | --- | --- |
 | Transport | Tempo |
-| Tuning | The selected tuning (e.g. 19-EDO), saved by its identifier, plus its full definition if it’s custom, so it still loads if the built-in list changes |
+| Tuning | The selected tuning (e.g. 19-EDO): its identifier, its full definition (divisions or ratios) and its root frequency. On open, a valid definition wins over the identifier, so a piece reopens exactly as written even if the built-ins change or it was never one of them; a tuning that isn't a built-in shows in the Tuning menu as its own entry. An invalid definition (0 or more than 72 degrees, ratios outside 1/1 to 2/1 or without 1/1, a root outside 20–2000 Hz) falls back on the identifier, then on 19-EDO |
 | Rhythm panel | Step length |
 | Each Rhythm track | Name, colour, steps, hits, rotation, offset, sample, level, pitch, mute, solo, and order in the list |
 | Each piano roll | Name, colour, voice, steps, new note length, and every note: start step, length and pitch |
