@@ -450,6 +450,12 @@ struct MononymApp {
     renaming_take: Option<usize>,
     delete_take_armed: Option<usize>,
     delete_prompt: Option<PendingAction>,
+    egui_ctx: egui::Context,
+    quit_deadline: Option<Instant>,
+    take_loading: Option<(
+        PathBuf,
+        std::sync::mpsc::Receiver<Result<mononym_engine::SampleData, String>>,
+    )>,
 }
 
 impl MononymApp {
@@ -527,7 +533,14 @@ impl MononymApp {
             renaming_take: None,
             delete_take_armed: None,
             delete_prompt: None,
+            egui_ctx: cc.egui_ctx.clone(),
+            quit_deadline: None,
+            take_loading: None,
         };
+        // Recover takes a crash left in the Untitled folder.
+        if let Some(message) = recover_parts(&app.recordings_dir()).pop() {
+            app.status = Some(message);
+        }
         app.recent = load_recent(&app.config_dir);
         app.saved_project = app.to_project();
         let recovery = app.config_dir.join(project::RECOVERY_FILE);
@@ -567,6 +580,11 @@ impl MononymApp {
             // Stopping playback closes the take after its tail.
             self.stop_recording();
         }
+        // Playing while armed starts the take first, so the first block of
+        // audio is never missed.
+        if self.playing && self.armed {
+            self.start_recording();
+        }
         let playing = self.playing;
         if let Some(engine) = &mut self.engine {
             let result = if playing {
@@ -577,10 +595,6 @@ impl MononymApp {
             if let Err(err) = result {
                 self.status = Some(err.to_string());
             }
-        }
-        // Playing while armed starts the take.
-        if self.playing && self.armed {
-            self.start_recording();
         }
     }
 
@@ -2011,7 +2025,7 @@ impl MononymApp {
                 self.saved_project = self.to_project();
             }
             PendingAction::Open(path) => self.open_project(path),
-            PendingAction::Quit => self.closing = true,
+            PendingAction::Quit => self.begin_quit(),
         }
     }
 
@@ -2152,6 +2166,7 @@ impl MononymApp {
             return;
         }
         let _ = std::fs::create_dir_all(&new_dir);
+        carry_take_counter(&old_dir, &new_dir);
         let title = self
             .project_path
             .as_ref()
@@ -2337,19 +2352,32 @@ impl MononymApp {
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         if ui.button("Delete").clicked() {
-                            let dir = self.config_dir.join("recordings").join("untitled");
-                            let _ = std::fs::remove_dir_all(dir);
+                            let message = trash_untitled_takes(&self.config_dir);
                             self.takes.clear();
                             self.delete_prompt = None;
                             self.pending_action = None;
                             self.clear_recovery();
                             self.perform_action(action.clone());
+                            self.status = Some(message);
                         }
                         if ui.button("Keep").clicked() {
+                            let message = match keep_untitled_takes(
+                                &self.config_dir,
+                                &chrono::Local::now().format("%Y-%m-%d %H.%M").to_string(),
+                            ) {
+                                Ok(Some(dir)) => {
+                                    format!("Kept the recordings in {}.", dir.display())
+                                }
+                                Ok(None) => "No recordings to keep.".to_string(),
+                                Err(err) => format!(
+                                    "Couldn’t move the recordings out of the way: {err}. They’re still in the Untitled recordings folder."
+                                ),
+                            };
                             self.delete_prompt = None;
                             self.pending_action = None;
                             self.clear_recovery();
                             self.perform_action(action.clone());
+                            self.status = Some(message);
                         }
                     });
                 });
@@ -2510,37 +2538,40 @@ impl MononymApp {
         }
     }
 
-    fn next_take_path(&self) -> PathBuf {
+    fn next_take(&self) -> (u32, PathBuf) {
         let dir = self.recordings_dir();
-        let title = self.project_title();
-        let prefix = format!("{title} - take ");
-        let mut highest = 0u32;
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            for entry in entries.filter_map(Result::ok) {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if let Some(rest) = name.strip_prefix(&prefix)
-                    && let Some(number) = rest
-                        .split(['.', ' '])
-                        .next()
-                        .and_then(|number| number.parse::<u32>().ok())
-                {
-                    highest = highest.max(number);
-                }
-            }
+        let number = next_take_number(&dir);
+        let path = dir.join(format!("{} - take {number}.wav", self.project_title()));
+        (number, path)
+    }
+
+    /// Starts closing a take (if one is running) before the window closes.
+    fn begin_quit(&mut self) {
+        if self.capture.is_some() {
+            self.stop_recording();
+            self.status = Some("Finishing the recording…".to_string());
+            self.quit_deadline
+                .get_or_insert(Instant::now() + std::time::Duration::from_secs(5));
+        } else {
+            self.closing = true;
         }
-        dir.join(format!("{title} - take {}.wav", highest + 1))
     }
 
     fn start_recording(&mut self) {
         if self.capture.is_some() || self.engine.is_none() {
             return;
         }
-        let path = self.next_take_path();
+        let (number, path) = self.next_take();
         let Some(engine) = &mut self.engine else {
             return;
         };
         match engine.start_capture(path) {
             Ok(take) => {
+                // Claim the number so it is never reused, even if the take is
+                // later deleted or renamed.
+                if let Some(dir) = take.path.parent() {
+                    let _ = write_take_counter(dir, number);
+                }
                 self.capture = Some(take);
                 self.armed = false;
                 self.recording_started = Some(Instant::now());
@@ -2570,6 +2601,7 @@ impl MononymApp {
     }
 
     fn poll_capture(&mut self) {
+        self.poll_take_load();
         let finished = self
             .capture
             .as_ref()
@@ -2831,20 +2863,58 @@ impl MononymApp {
         if self.playing {
             self.toggle_playing();
         }
-        match mononym_engine::load_sample(path) {
+        if self.take_loading.as_ref().is_some_and(|(p, _)| p == path) {
+            return;
+        }
+        // Decode on a background thread; long takes would stall the UI.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let file = path.to_path_buf();
+        let ctx = self.egui_ctx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("mononym-take-load".to_string())
+            .spawn(move || {
+                let result = mononym_engine::load_take(&file).map_err(|err| err.to_string());
+                let _ = tx.send(result);
+                ctx.request_repaint();
+            });
+        match spawned {
+            Ok(_) => {
+                self.take_loading = Some((path.to_path_buf(), rx));
+                self.status = Some("Loading the take…".to_string());
+            }
+            Err(err) => self.status = Some(format!("Couldn’t play the take: {err}")),
+        }
+    }
+
+    fn poll_take_load(&mut self) {
+        let Some((path, rx)) = &self.take_loading else {
+            return;
+        };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Err("the file couldn’t be read".to_string())
+            }
+        };
+        let path = path.clone();
+        self.take_loading = None;
+        match result {
             Ok(sample) => {
                 let data = Arc::new(sample);
                 if let Some(engine) = &mut self.engine {
                     let _ = engine.play_take(Arc::clone(&data));
                 }
-                self.playing_take = Some(path.to_path_buf());
+                self.playing_take = Some(path);
                 self.playing_take_data = Some(data);
+                self.status = None;
             }
             Err(err) => self.status = Some(format!("Couldn’t play the take: {err}")),
         }
     }
 
     fn stop_take(&mut self) {
+        self.take_loading = None;
         if let Some(engine) = &mut self.engine {
             let _ = engine.stop_take();
         }
@@ -2854,25 +2924,52 @@ impl MononymApp {
 
     fn rename_take(&mut self, index: usize) {
         let display = self.takes[index].name.clone();
-        if display.trim().is_empty() {
-            return;
-        }
+        let stem = sanitize_file_name(&display);
         let old = self.takes[index].path.clone();
         let file_name = old
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let new_path = old.with_file_name(format!("{}.wav", sanitize_file_name(&display)));
-        if new_path != old && std::fs::rename(&old, &new_path).is_ok() {
-            self.takes[index].path = new_path.clone();
-            self.take_names.retain(|(file, _)| file != &file_name);
-            self.take_names.push((
-                new_path
+        if stem.is_empty() {
+            self.takes[index].name = self
+                .take_names
+                .iter()
+                .find(|(file, _)| file == &file_name)
+                .map(|(_, display)| display.clone())
+                .unwrap_or_else(|| take_display_name(&file_name));
+            self.status = Some("A take needs a name. Type one and press Enter.".to_string());
+            return;
+        }
+        let Some(dir) = old.parent() else {
+            return;
+        };
+        if old.file_name().and_then(|name| name.to_str()) == Some(&format!("{stem}.wav")) {
+            return;
+        }
+        let new_path = unique_wav_path(dir, &stem);
+        match std::fs::rename(&old, &new_path) {
+            Ok(()) => {
+                let new_name = new_path
                     .file_name()
                     .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
-                display,
-            ));
+                    .unwrap_or_default();
+                // If the name was taken, show the name the file really has.
+                let shown = if new_name == format!("{stem}.wav") {
+                    display
+                } else {
+                    new_name
+                        .strip_suffix(".wav")
+                        .unwrap_or(&new_name)
+                        .to_string()
+                };
+                self.takes[index].path = new_path;
+                self.takes[index].name = shown.clone();
+                self.take_names.retain(|(file, _)| file != &file_name);
+                self.take_names.push((new_name, shown));
+            }
+            Err(err) => {
+                self.status = Some(format!("Couldn’t rename the take: {err}"));
+            }
         }
     }
 }
@@ -2890,8 +2987,16 @@ fn update_hold(hold: &mut f32, at: &mut Instant, peak: f32) {
 /// Keeps a rename from breaking paths.
 fn sanitize_file_name(name: &str) -> String {
     name.chars()
-        .map(|c| if matches!(c, '/' | ':') { '-' } else { c })
+        .map(|c| {
+            if matches!(c, '/' | '\\' | ':') || c.is_control() {
+                '-'
+            } else {
+                c
+            }
+        })
         .collect::<String>()
+        .trim()
+        .trim_start_matches('.')
         .trim()
         .to_string()
 }
@@ -2953,50 +3058,214 @@ fn take_display_name(file_name: &str) -> String {
     }
 }
 
-/// Repairs `.wav.part` files left by a crash: patches the header from the file
-/// length and renames them "(recovered)".
+/// Repairs `.wav.part` files left by a crash and renames them "(recovered)".
 fn recover_parts(dir: &Path) -> Vec<String> {
     let mut messages = Vec::new();
     let Ok(entries) = std::fs::read_dir(dir) else {
         return messages;
     };
-    for entry in entries.filter_map(Result::ok) {
-        let path = entry.path();
+    let mut parts: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().ends_with(".wav.part"))
+        })
+        .collect();
+    parts.sort();
+    for path in parts {
         let name = path
             .file_name()
-            .map(|name| name.to_string_lossy().into_owned());
-        let Some(name) = name else { continue };
-        let Some(stem) = name.strip_suffix(".wav.part") else {
-            continue;
-        };
-        let Ok(mut bytes) = std::fs::read(&path) else {
-            continue;
-        };
-        let repaired = bytes.len() > 44
-            && bytes.starts_with(b"RIFF")
-            && bytes.get(8..12) == Some(b"WAVE")
-            && {
-                let length = bytes.len() as u32;
-                bytes[4..8].copy_from_slice(&(length - 8).to_le_bytes());
-                if let Some(position) = bytes.windows(4).position(|window| window == b"data") {
-                    let data_size = length - (position as u32 + 8);
-                    bytes[position + 4..position + 8].copy_from_slice(&data_size.to_le_bytes());
-                    true
-                } else {
-                    false
-                }
-            };
-        if repaired {
-            let target = path.with_file_name(format!("{stem} (recovered).wav"));
-            if std::fs::write(&target, &bytes).is_ok() {
-                let _ = std::fs::remove_file(&path);
-                messages.push(format!("Recovered a take as {}", target.display()));
-            }
-        } else {
-            messages.push(format!("Couldn’t repair {}", path.display()));
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        match repair_part(&path) {
+            Ok(target) => messages.push(format!("Recovered a take as {}", target.display())),
+            Err(why) => messages.push(format!(
+                "Couldn’t repair {name}: {why}. The file was left as it was."
+            )),
         }
     }
     messages
+}
+
+/// Repairs one part without reading it into memory: finds the `data` chunk,
+/// trims a half-written last frame, patches the sizes and renames it.
+fn repair_part(path: &Path) -> Result<PathBuf, String> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let io = |err: std::io::Error| err.to_string();
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(io)?;
+    let len = file.metadata().map_err(io)?.len();
+    let mut head = [0u8; 12];
+    if len < 12
+        || file.read_exact(&mut head).is_err()
+        || &head[0..4] != b"RIFF"
+        || &head[8..12] != b"WAVE"
+    {
+        return Err("it isn’t a WAV file".to_string());
+    }
+    let mut offset = 12u64;
+    let mut block_align = 0u64;
+    let data_start = loop {
+        if offset + 8 > len {
+            return Err("there is no audio in it".to_string());
+        }
+        file.seek(SeekFrom::Start(offset)).map_err(io)?;
+        let mut chunk = [0u8; 8];
+        file.read_exact(&mut chunk).map_err(io)?;
+        let size = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]) as u64;
+        match &chunk[0..4] {
+            b"data" => break offset + 8,
+            b"fmt " => {
+                if size < 16 {
+                    return Err("its format header is damaged".to_string());
+                }
+                let mut fmt = [0u8; 16];
+                file.read_exact(&mut fmt).map_err(io)?;
+                block_align = u16::from_le_bytes([fmt[12], fmt[13]]) as u64;
+            }
+            _ => {}
+        }
+        offset += 8 + size + (size & 1);
+    };
+    if block_align == 0 {
+        return Err("it has no usable format header".to_string());
+    }
+    let data_len = (len - data_start) / block_align * block_align;
+    if data_len == 0 {
+        return Err("there is no audio in it".to_string());
+    }
+    let riff_size = data_start - 8 + data_len;
+    let (Ok(riff_size), Ok(data_size)) = (u32::try_from(riff_size), u32::try_from(data_len)) else {
+        return Err("it is too big for a WAV file (over 4 GB)".to_string());
+    };
+    file.set_len(data_start + data_len).map_err(io)?;
+    file.seek(SeekFrom::Start(4)).map_err(io)?;
+    file.write_all(&riff_size.to_le_bytes()).map_err(io)?;
+    file.seek(SeekFrom::Start(data_start - 4)).map_err(io)?;
+    file.write_all(&data_size.to_le_bytes()).map_err(io)?;
+    file.sync_all().map_err(io)?;
+    drop(file);
+
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let stem = name.strip_suffix(".wav.part").unwrap_or(&name);
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let target = unique_wav_path(dir, &format!("{stem} (recovered)"));
+    std::fs::rename(path, &target).map_err(io)?;
+    Ok(target)
+}
+
+/// `<stem>.wav` in `dir`, or `<stem> (2).wav`, `(3)`, ... if that exists.
+fn unique_wav_path(dir: &Path, stem: &str) -> PathBuf {
+    let first = dir.join(format!("{stem}.wav"));
+    if !first.exists() {
+        return first;
+    }
+    (2u32..)
+        .map(|n| dir.join(format!("{stem} ({n}).wav")))
+        .find(|path| !path.exists())
+        .unwrap_or(first)
+}
+
+const TAKE_COUNTER: &str = ".take-counter";
+
+/// The number in a take's file name ("X - take 12.wav", "... .wav.part").
+fn take_number_of(file_name: &str) -> Option<u32> {
+    let (_, rest) = file_name.rsplit_once(" - take ")?;
+    rest.split(['.', ' ']).next()?.parse().ok()
+}
+
+fn highest_take_number(dir: &Path) -> u32 {
+    std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter_map(|entry| take_number_of(&entry.file_name().to_string_lossy()))
+                .max()
+                .unwrap_or(0)
+        })
+        .unwrap_or(0)
+}
+
+fn read_take_counter(dir: &Path) -> u32 {
+    std::fs::read_to_string(dir.join(TAKE_COUNTER))
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// Records the highest take number used in this folder (atomic write).
+fn write_take_counter(dir: &Path, number: u32) -> std::io::Result<()> {
+    use std::io::Write;
+    let temp = dir.join(format!("{TAKE_COUNTER}.tmp"));
+    let mut file = std::fs::File::create(&temp)?;
+    file.write_all(number.to_string().as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&temp, dir.join(TAKE_COUNTER))
+}
+
+/// The next take number: past both the counter and any take still on disk.
+fn next_take_number(dir: &Path) -> u32 {
+    read_take_counter(dir).max(highest_take_number(dir)) + 1
+}
+
+/// When Untitled takes move into a project, its counter comes too.
+fn carry_take_counter(old_dir: &Path, new_dir: &Path) {
+    let counter = read_take_counter(old_dir).max(read_take_counter(new_dir));
+    if counter > 0 {
+        let _ = write_take_counter(new_dir, counter);
+    }
+}
+
+/// Moves the Untitled takes to the Trash. Returns a status message.
+fn trash_untitled_takes(config_dir: &Path) -> String {
+    let dir = config_dir.join("recordings").join("untitled");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return "No recordings to delete.".to_string();
+    };
+    let (mut done, mut failed) = (0, 0);
+    for path in entries.filter_map(Result::ok).map(|entry| entry.path()) {
+        if path.file_name().is_some_and(|name| name == TAKE_COUNTER) {
+            continue;
+        }
+        match trash::delete(&path) {
+            Ok(()) => done += 1,
+            Err(_) => failed += 1,
+        }
+    }
+    if failed == 0 {
+        format!("Moved {done} recordings to the Trash.")
+    } else {
+        format!(
+            "Moved {done} recordings to the Trash, but {failed} couldn’t be moved. They’re still in {}.",
+            dir.display()
+        )
+    }
+}
+
+/// Moves the Untitled recordings folder to `kept <stamp>` next to it, so the
+/// next Untitled project doesn't adopt them. Returns the new folder.
+fn keep_untitled_takes(config_dir: &Path, stamp: &str) -> std::io::Result<Option<PathBuf>> {
+    let recordings = config_dir.join("recordings");
+    let dir = recordings.join("untitled");
+    if !dir.is_dir() {
+        return Ok(None);
+    }
+    let mut target = recordings.join(format!("kept {stamp}"));
+    let mut n = 2;
+    while target.exists() {
+        target = recordings.join(format!("kept {stamp} ({n})"));
+        n += 1;
+    }
+    std::fs::rename(&dir, &target)?;
+    Ok(Some(target))
 }
 
 fn config_dir() -> PathBuf {
@@ -3181,6 +3450,14 @@ impl eframe::App for MononymApp {
             ctx.request_repaint();
         }
 
+        if let Some(deadline) = self.quit_deadline {
+            let done = self.capture.is_none() || Instant::now() >= deadline;
+            if done {
+                self.closing = true;
+            } else {
+                ctx.request_repaint();
+            }
+        }
         if self.closing {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         } else if ctx.input(|input| input.viewport().close_requested()) {
@@ -3188,7 +3465,7 @@ impl eframe::App for MononymApp {
             if self.is_dirty() {
                 self.pending_action = Some(PendingAction::Quit);
             } else {
-                self.closing = true;
+                self.begin_quit();
             }
         }
 
@@ -3285,4 +3562,125 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| Ok(Box::new(MononymApp::new(cc)))),
     )
+}
+
+#[cfg(test)]
+mod take_tests {
+    use super::*;
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("mononym-app-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn rename_never_overwrites() {
+        let dir = temp("rename");
+        assert_eq!(unique_wav_path(&dir, "Bass"), dir.join("Bass.wav"));
+        std::fs::write(dir.join("Bass.wav"), b"a").unwrap();
+        assert_eq!(unique_wav_path(&dir, "Bass"), dir.join("Bass (2).wav"));
+        std::fs::write(dir.join("Bass (2).wav"), b"b").unwrap();
+        assert_eq!(unique_wav_path(&dir, "Bass"), dir.join("Bass (3).wav"));
+        assert_eq!(sanitize_file_name("  ../ "), "-");
+        assert_eq!(sanitize_file_name("  "), "");
+        assert_eq!(sanitize_file_name(" .. "), "");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn take_numbers_are_never_reused() {
+        let dir = temp("numbers");
+        assert_eq!(next_take_number(&dir), 1);
+        std::fs::write(dir.join("Song - take 1.wav"), b"").unwrap();
+        std::fs::write(dir.join("Song - take 4.wav.part"), b"").unwrap();
+        assert_eq!(next_take_number(&dir), 5);
+        write_take_counter(&dir, 5).unwrap();
+        // Delete the highest take and rename another: still 6.
+        std::fs::remove_file(dir.join("Song - take 4.wav.part")).unwrap();
+        std::fs::rename(dir.join("Song - take 1.wav"), dir.join("Bass.wav")).unwrap();
+        assert_eq!(next_take_number(&dir), 6);
+        assert_eq!(take_number_of("Song - take 12 (recovered).wav"), Some(12));
+        assert_eq!(take_number_of("Bass.wav"), None);
+
+        let project = temp("numbers-project");
+        carry_take_counter(&dir, &project);
+        assert_eq!(next_take_number(&project), 6);
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(project);
+    }
+
+    #[test]
+    fn keeping_untitled_takes_moves_them_aside() {
+        let config = temp("keep");
+        let untitled = config.join("recordings").join("untitled");
+        std::fs::create_dir_all(&untitled).unwrap();
+        std::fs::write(untitled.join("Untitled - take 1.wav"), b"x").unwrap();
+        let kept = keep_untitled_takes(&config, "2026-12-21 10.00")
+            .unwrap()
+            .unwrap();
+        assert!(kept.join("Untitled - take 1.wav").exists());
+        assert!(!untitled.exists());
+        assert_eq!(keep_untitled_takes(&config, "x").unwrap(), None);
+        let _ = std::fs::remove_dir_all(config);
+    }
+
+    fn crashed_wav(dir: &Path, name: &str, frames: usize, extra: &[u8]) -> PathBuf {
+        let path = dir.join(name);
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: 48_000,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        let mut writer = hound::WavWriter::create(&path, spec).unwrap();
+        for i in 0..frames * 2 {
+            writer.write_sample(i as f32 / 1000.0).unwrap();
+        }
+        writer.finalize().unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[4..8].fill(0);
+        let data = bytes.windows(4).position(|w| w == b"data").unwrap();
+        bytes[data + 4..data + 8].fill(0);
+        bytes.extend_from_slice(extra);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_crashed_part_is_repaired() {
+        let dir = temp("recover");
+        crashed_wav(&dir, "Song - take 1.wav.part", 100, &[1, 2, 3]);
+        // A recovered file of that name already exists: it must survive.
+        std::fs::write(dir.join("Song - take 1 (recovered).wav"), b"keep").unwrap();
+        let messages = recover_parts(&dir);
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert!(messages[0].starts_with("Recovered"));
+        let target = dir.join("Song - take 1 (recovered) (2).wav");
+        assert_eq!(
+            std::fs::read(dir.join("Song - take 1 (recovered).wav")).unwrap(),
+            b"keep"
+        );
+        let reader = hound::WavReader::open(&target).unwrap();
+        assert_eq!(reader.len(), 200);
+        assert_eq!(reader.into_samples::<f32>().count(), 200);
+        assert!(!dir.join("Song - take 1.wav.part").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_part_that_is_not_a_wav_is_left_alone() {
+        let dir = temp("notwav");
+        let path = dir.join("x.wav.part");
+        std::fs::write(&path, b"hello this is not a riff file at all").unwrap();
+        let messages = recover_parts(&dir);
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].contains("Couldn’t repair"), "{messages:?}");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"hello this is not a riff file at all"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

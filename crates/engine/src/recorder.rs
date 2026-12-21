@@ -227,21 +227,36 @@ fn write_take(
         }
     }
 
-    if let Some(writer) = writer
-        && let Err(err) = writer.finalize()
-        && error.is_none()
-    {
-        error = Some(format!("couldn’t finalise the take: {err}"));
-    }
-    if error.is_none() {
-        if let Err(err) = std::fs::rename(&part_path, &final_path) {
-            error = Some(format!("couldn’t close the take: {err}"));
-        }
-    }
-    if let Some(message) = error {
+    if let Some(message) = close_take(&part_path, &final_path, writer, error) {
         set_error(&shared, message);
     }
     shared.finished.store(true, Ordering::Relaxed);
+}
+
+/// The post-loop close step. Finalises the WAV and, if that worked, renames
+/// the `.part` into place, even when an earlier write error stopped the take,
+/// so what was captured is kept. Returns the message to show, if any.
+fn close_take(
+    part_path: &Path,
+    final_path: &Path,
+    writer: Option<hound::WavWriter<std::io::BufWriter<std::fs::File>>>,
+    mut error: Option<String>,
+) -> Option<String> {
+    let mut finalised = false;
+    if let Some(writer) = writer {
+        match writer.finalize() {
+            Ok(()) => finalised = true,
+            Err(err) => {
+                if error.is_none() {
+                    error = Some(format!("couldn’t finalise the take: {err}"));
+                }
+            }
+        }
+    }
+    if finalised && let Err(err) = std::fs::rename(part_path, final_path) {
+        error.get_or_insert(format!("couldn’t close the take: {err}"));
+    }
+    error
 }
 
 #[cfg(test)]
@@ -300,6 +315,34 @@ mod tests {
         assert!(frames <= 251);
         drop(capture);
         wait(&take);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_write_error_still_closes_the_take_and_keeps_the_message() {
+        let dir = std::env::temp_dir().join(format!("mononym-close-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = dir.join("take.wav.part");
+        let path = dir.join("take.wav");
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: 48_000,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        let mut writer = hound::WavWriter::create(&part, spec).unwrap();
+        for _ in 0..20 {
+            writer.write_sample(0.25f32).unwrap();
+        }
+        let error = close_take(&part, &path, Some(writer), Some("disk full".to_string()));
+        assert_eq!(error.as_deref(), Some("disk full"));
+        assert!(path.exists());
+        assert!(!part.exists());
+        assert_eq!(hound::WavReader::open(&path).unwrap().len(), 20);
+
+        // No writer: nothing to rename, the message survives.
+        let error = close_take(&part, &dir.join("none.wav"), None, Some("x".to_string()));
+        assert_eq!(error.as_deref(), Some("x"));
         let _ = std::fs::remove_dir_all(dir);
     }
 }
