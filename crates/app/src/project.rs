@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 /// Version 2 added sampled roll voices (`Roll::sample` and `root_note`).
-pub const PROJECT_VERSION: u32 = 2;
+pub const PROJECT_VERSION: u32 = 3;
 pub const PROJECT_FILE: &str = "project.ron";
 pub const RECOVERY_FILE: &str = "recovery.ron";
 pub const SAMPLES_DIR: &str = "samples";
@@ -177,37 +177,86 @@ impl Default for RhythmSettings {
     }
 }
 
+/// Clip slots per Rhythm track.
+pub const CLIP_SLOTS: usize = 8;
+
+/// One Rhythm clip: a Euclidean pattern.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RhythmClip {
+    pub steps: u32,
+    pub hits: u32,
+    pub rotation: u32,
+    pub offset: u32,
+}
+
+impl Default for RhythmClip {
+    fn default() -> Self {
+        Self {
+            steps: 8,
+            hits: 3,
+            rotation: 0,
+            offset: 0,
+        }
+    }
+}
+
+impl RhythmClip {
+    fn clamped(mut self) -> Self {
+        self.steps = self.steps.clamp(1, 32);
+        self.hits = self.hits.min(self.steps);
+        self.rotation = self.rotation.min(self.steps - 1);
+        self.offset = self.offset.min(31);
+        self
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RhythmTrack {
     pub name: String,
     pub colour: usize,
-    pub steps: u32,
-    pub hits: u32,
-    pub rotation: u32,
-    pub offset: u32,
+    /// [`CLIP_SLOTS`] slots, each empty or holding a clip.
+    pub clips: Vec<Option<RhythmClip>>,
+    /// The slot playing, or `None` for a silent track.
+    pub playing: Option<usize>,
     /// Sample name; `Project::samples` maps it to a file in the project.
     pub sample: Option<String>,
     pub level: f32,
     pub pitch: f32,
     pub muted: bool,
     pub soloed: bool,
+    /// Format 2 kept one pattern per track. Read only, to migrate it into
+    /// clip 1.
+    #[serde(skip_serializing)]
+    pub steps: u32,
+    #[serde(skip_serializing)]
+    pub hits: u32,
+    #[serde(skip_serializing)]
+    pub rotation: u32,
+    #[serde(skip_serializing)]
+    pub offset: u32,
 }
 
 impl Default for RhythmTrack {
     fn default() -> Self {
+        let legacy = RhythmClip::default();
+        let mut clips = vec![None; CLIP_SLOTS];
+        clips[0] = Some(legacy);
         Self {
             name: "Euclid".to_string(),
             colour: 0,
-            steps: 8,
-            hits: 3,
-            rotation: 0,
-            offset: 0,
+            clips,
+            playing: Some(0),
             sample: None,
             level: 0.8,
             pitch: 0.0,
             muted: false,
             soloed: false,
+            steps: legacy.steps,
+            hits: legacy.hits,
+            rotation: legacy.rotation,
+            offset: legacy.offset,
         }
     }
 }
@@ -335,6 +384,9 @@ impl Project {
         if self.version < 2 {
             self = migrate_v1_to_v2(self);
         }
+        if self.version < 3 {
+            self = migrate_v2_to_v3(self);
+        }
         self.version = PROJECT_VERSION;
         self
     }
@@ -351,10 +403,13 @@ impl Project {
         }
         self.rhythm_tracks.truncate(8);
         for track in &mut self.rhythm_tracks {
-            track.steps = track.steps.clamp(1, 32);
-            track.hits = track.hits.min(track.steps);
-            track.rotation = track.rotation.min(track.steps - 1);
-            track.offset = track.offset.min(31);
+            track.clips.resize(CLIP_SLOTS, None);
+            for clip in track.clips.iter_mut().flatten() {
+                *clip = clip.clamped();
+            }
+            track.playing = track
+                .playing
+                .filter(|slot| track.clips.get(*slot).is_some_and(Option::is_some));
             track.level = finite(f64::from(track.level), 0.8) as f32;
             track.level = track.level.clamp(0.0, 1.0);
             track.pitch = (finite(f64::from(track.pitch), 0.0) as f32).clamp(-24.0, 24.0);
@@ -393,6 +448,23 @@ impl Project {
 /// describe, so nothing changes; the bump stops an older Mononym from
 /// quietly playing a sampled roll as a sine.
 fn migrate_v1_to_v2(project: Project) -> Project {
+    project
+}
+
+/// Version 2 had one pattern per Rhythm track. It becomes the track's clip
+/// 1, playing, so the project sounds exactly as before.
+fn migrate_v2_to_v3(mut project: Project) -> Project {
+    for track in &mut project.rhythm_tracks {
+        let mut clips = vec![None; CLIP_SLOTS];
+        clips[0] = Some(RhythmClip {
+            steps: track.steps,
+            hits: track.hits,
+            rotation: track.rotation,
+            offset: track.offset,
+        });
+        track.clips = clips;
+        track.playing = Some(0);
+    }
     project
 }
 
@@ -621,15 +693,23 @@ mod tests {
                 .map(|index| RhythmTrack {
                     name: format!("Euclid {}", index + 1),
                     colour: index,
-                    steps: 5 + index as u32,
-                    hits: 2 + index as u32,
-                    rotation: index as u32 % 3,
-                    offset: index as u32,
+                    clips: (0..CLIP_SLOTS)
+                        .map(|slot| {
+                            (slot <= index % 4).then_some(RhythmClip {
+                                steps: 5 + index as u32,
+                                hits: 2 + slot as u32,
+                                rotation: index as u32 % 3,
+                                offset: index as u32,
+                            })
+                        })
+                        .collect(),
+                    playing: (index != 5).then_some(index % 4),
                     sample: Some(format!("Sample {index}")),
                     level: 0.5 + index as f32 * 0.05,
                     pitch: index as f32 - 3.0,
                     muted: index % 2 == 0,
                     soloed: index == 3,
+                    ..RhythmTrack::default()
                 })
                 .collect(),
             rolls: vec![
@@ -714,6 +794,29 @@ mod tests {
         assert_eq!(roll.voice, "saw");
         assert_eq!(roll.sample, None);
         assert_eq!(roll.root_note, DEFAULT_ROOT_NOTE);
+    }
+
+    #[test]
+    fn a_version_2_project_plays_each_pattern_as_clip_1() {
+        let text = "(version: 2, rhythm_tracks: [(name: \"Kick\", steps: 7, hits: 5, rotation: 2, offset: 1, muted: true)])";
+        let project = Project::from_ron(text).unwrap().migrated().validated();
+        assert_eq!(project.version, PROJECT_VERSION);
+        let track = &project.rhythm_tracks[0];
+        assert_eq!(
+            track.clips[0],
+            Some(RhythmClip {
+                steps: 7,
+                hits: 5,
+                rotation: 2,
+                offset: 1
+            })
+        );
+        assert!(track.clips[1..].iter().all(Option::is_none));
+        assert_eq!(track.playing, Some(0));
+        assert!(track.muted);
+        let saved = project.to_ron();
+        let again = Project::from_ron(&saved).unwrap().migrated().validated();
+        assert_eq!(again.rhythm_tracks[0].clips, track.clips);
     }
 
     #[test]
@@ -903,10 +1006,13 @@ mod tests {
             rhythm: RhythmSettings { ticks_per_step: 7 },
             rhythm_tracks: vec![
                 RhythmTrack {
-                    steps: 99,
-                    hits: 200,
-                    rotation: 500,
-                    offset: 100,
+                    clips: vec![Some(RhythmClip {
+                        steps: 99,
+                        hits: 200,
+                        rotation: 500,
+                        offset: 100,
+                    })],
+                    playing: Some(3),
                     level: 3.0,
                     pitch: f32::NAN,
                     ..RhythmTrack::default()
@@ -944,10 +1050,17 @@ mod tests {
         assert_eq!(project.rhythm.ticks_per_step, 24);
         assert_eq!(project.rhythm_tracks.len(), 8);
         let track = &project.rhythm_tracks[0];
+        assert_eq!(track.clips.len(), CLIP_SLOTS);
         assert_eq!(
-            (track.steps, track.hits, track.rotation, track.offset),
-            (32, 32, 31, 31)
+            track.clips[0],
+            Some(RhythmClip {
+                steps: 32,
+                hits: 32,
+                rotation: 31,
+                offset: 31
+            })
         );
+        assert_eq!(track.playing, None, "slot 3 is empty");
         assert_eq!((track.level, track.pitch), (1.0, 0.0));
         assert_eq!(project.rolls.len(), 8);
         let roll = &project.rolls[0];

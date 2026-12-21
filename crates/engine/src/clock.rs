@@ -13,6 +13,9 @@ pub const RHYTHM_STEP_LENGTHS: [(&str, u16); 4] = [
     ("16th triplet", 16),
 ];
 pub const DEFAULT_RHYTHM_TICKS_PER_STEP: u16 = 24;
+/// One 4/4 bar. Clip launches and step-length changes land on bars, and
+/// every Rhythm step length divides it, so a bar is always a step boundary.
+pub const BAR_TICKS: u32 = 4 * PPQ;
 
 pub struct Clock {
     sample_rate: f64,

@@ -1,5 +1,10 @@
 //! Rhythm tracks: Euclidean patterns triggering samples on the master clock.
 //!
+//! Each lane holds up to [`MAX_CLIPS`] clips (patterns) and plays at most
+//! one. Launching a clip, or stopping a lane, lands on the next bar
+//! ([`BAR_TICKS`]): the clip starts at its step 0 there, then waits its
+//! offset as usual. While stopped, launches apply at once.
+//!
 //! Each track keeps its own position in its cycle and moves forward one step
 //! on every Rhythm step boundary (polymeter). Edits land like this:
 //!
@@ -10,6 +15,8 @@
 //!   changed offset then delays (or brings forward) that step 0 by the
 //!   difference, as if the track had started with the new offset.
 //! - **Sample, level, pitch, mute and solo** apply at once.
+//! - **Step length** lands on the next bar, so bars stay on step boundaries.
+//! - Editing a clip that isn't playing changes nothing that's heard.
 //! - While stopped, every edit applies at once.
 //!
 //! Everything here is heap-free: patterns come from a table built when the
@@ -20,8 +27,8 @@ use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 
 use mononym_core::rhythm::euclidean;
 
-use crate::clock::DEFAULT_RHYTHM_TICKS_PER_STEP;
-use crate::command::{MAX_RHYTHM, RhythmTrackParams, RhythmUpdate};
+use crate::clock::{BAR_TICKS, DEFAULT_RHYTHM_TICKS_PER_STEP};
+use crate::command::{Clip, LaneParams, MAX_CLIPS, MAX_RHYTHM, RhythmTrackParams, RhythmUpdate};
 
 const MAX_STEPS: usize = 32;
 
@@ -68,19 +75,47 @@ pub enum Phase {
     At(u32),
 }
 
+/// What a lane does on the next bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Queued {
+    /// Start this clip slot from its step 0.
+    Clip(u8),
+    /// Go silent.
+    Stop,
+}
+
 #[derive(Clone, Copy)]
 struct Track {
-    /// What is playing now.
+    /// What is playing now (the lane's sound, and the playing clip's
+    /// pattern as it stands this cycle).
     current: RhythmTrackParams,
     /// The latest edit from the UI; differs from `current` while an edit is
     /// waiting to land.
     target: RhythmTrackParams,
     mask: u32,
     phase: Phase,
+    /// The clip slot playing, if any. A lane with none is silent.
+    playing: Option<u8>,
+    queued: Option<Queued>,
 }
 
 impl Track {
+    fn new(lane: LaneParams, table: &PatternTable) -> Self {
+        let params = RhythmTrackParams::new(lane, Clip::default());
+        Self {
+            current: params,
+            target: params,
+            mask: table.mask(params.steps, params.pulses, params.rotation),
+            phase: Phase::Waiting(0),
+            playing: None,
+            queued: None,
+        }
+    }
+
     fn is_hit(&self) -> bool {
+        if self.playing.is_none() {
+            return false;
+        }
         match self.phase {
             Phase::At(step) => self.mask & (1 << step) != 0,
             Phase::Waiting(_) => false,
@@ -89,6 +124,28 @@ impl Track {
 
     fn pending(&self) -> bool {
         self.current.steps != self.target.steps || self.current.cycle_fields_differ(&self.target)
+    }
+
+    /// Starts `clip` (from `slot`) at its step 0 on the next boundary.
+    fn start(&mut self, slot: u8, clip: Clip, table: &PatternTable) {
+        let params = RhythmTrackParams::new(self.current.lane(), clip);
+        self.current = params;
+        self.target = params;
+        self.mask = table.mask(params.steps, params.pulses, params.rotation);
+        self.phase = Phase::Waiting(params.offset as u32);
+        self.playing = Some(slot);
+    }
+
+    /// Applies what was queued for the bar.
+    fn take_queued(&mut self, clips: &[Option<Clip>; MAX_CLIPS], table: &PatternTable) {
+        match self.queued.take() {
+            Some(Queued::Clip(slot)) => match clips[slot as usize] {
+                Some(clip) => self.start(slot, clip, table),
+                None => self.playing = None,
+            },
+            Some(Queued::Stop) => self.playing = None,
+            None => {}
+        }
     }
 }
 
@@ -111,6 +168,10 @@ pub struct SlotView {
     pub phase: Phase,
     /// An edit is waiting to land.
     pub pending: bool,
+    /// The clip slot playing; `None` when the lane is silent.
+    pub playing: Option<u8>,
+    /// What happens on the next bar.
+    pub queued: Option<Queued>,
 }
 
 impl SlotView {
@@ -126,6 +187,12 @@ impl SlotView {
             | waiting << 29
             | (track.pending() as u64) << 30
             | value << 32
+            | (track.playing.map_or(0xF, |slot| slot as u64 & 0x7)) << 48
+            | (match track.queued {
+                None => 0xF,
+                Some(Queued::Stop) => 0xE,
+                Some(Queued::Clip(slot)) => slot as u64 & 0x7,
+            }) << 52
     }
 
     fn decode(word: u64) -> Option<Self> {
@@ -145,6 +212,15 @@ impl SlotView {
                 Phase::At(value)
             },
             pending: word >> 30 & 1 == 1,
+            playing: match (word >> 48) & 0xF {
+                0xF => None,
+                slot => Some(slot as u8),
+            },
+            queued: match (word >> 52) & 0xF {
+                0xF => None,
+                0xE => Some(Queued::Stop),
+                slot => Some(Queued::Clip(slot as u8)),
+            },
         })
     }
 }
@@ -183,6 +259,8 @@ impl RhythmShared {
 
 pub struct Rhythm {
     tracks: [Option<Track>; MAX_RHYTHM],
+    /// Every lane's clips, playing or not.
+    clips: [[Option<Clip>; MAX_CLIPS]; MAX_RHYTHM],
     table: PatternTable,
     ticks_per_step: u16,
     pending_ticks_per_step: Option<u16>,
@@ -190,6 +268,8 @@ pub struct Rhythm {
     ticks_to_boundary: u16,
     /// Steps since start; `None` before the first boundary.
     global_step: Option<u64>,
+    /// Master ticks since the last bar (0 = the next tick is a bar).
+    bar_tick: u32,
     playing: bool,
     reset_requested: bool,
     shared: Arc<RhythmShared>,
@@ -206,11 +286,13 @@ impl Rhythm {
     pub fn new(shared: Arc<RhythmShared>) -> Self {
         Self {
             tracks: [None; MAX_RHYTHM],
+            clips: [[None; MAX_CLIPS]; MAX_RHYTHM],
             table: PatternTable::new(),
             ticks_per_step: DEFAULT_RHYTHM_TICKS_PER_STEP,
             pending_ticks_per_step: None,
             ticks_to_boundary: 0,
             global_step: None,
+            bar_tick: 0,
             playing: false,
             reset_requested: false,
             shared,
@@ -225,61 +307,23 @@ impl Rhythm {
         self.ticks_per_step
     }
 
-    /// Applies a UI edit (see the module docs for when each field lands).
+    /// Applies the lanes' sound and mix (at once) and the step length (on
+    /// the next bar while playing).
     pub fn apply(&mut self, update: RhythmUpdate) {
-        let next_step = self.global_step.map_or(0, |step| step + 1);
-        for (slot, params) in self.tracks.iter_mut().zip(update.tracks) {
-            let Some(params) = params.map(RhythmTrackParams::clamped) else {
+        for (index, (slot, lane)) in self.tracks.iter_mut().zip(update.lanes).enumerate() {
+            let Some(lane) = lane.map(LaneParams::clamped) else {
                 *slot = None;
+                self.clips[index] = [None; MAX_CLIPS];
                 continue;
             };
             match slot {
                 Some(track) => {
                     // Instant fields land now, on what plays and on what's queued.
                     for side in [&mut track.current, &mut track.target] {
-                        side.sample = params.sample;
-                        side.level = params.level;
-                        side.rate = params.rate;
-                        side.muted = params.muted;
-                        side.soloed = params.soloed;
-                    }
-                    track.target = params;
-                    let not_started = matches!(track.phase, Phase::Waiting(_));
-                    if !self.playing || not_started {
-                        let offset_change = params.offset as i64 - track.current.offset as i64;
-                        track.current = params;
-                        track.mask = self
-                            .table
-                            .mask(params.steps, params.pulses, params.rotation);
-                        if let Phase::Waiting(remaining) = track.phase {
-                            track.phase =
-                                Phase::Waiting((remaining as i64 + offset_change).max(0) as u32);
-                        }
+                        *side = RhythmTrackParams::new(lane, side.clip());
                     }
                 }
-                None => {
-                    // A new track joins in step with the master clock, as if it
-                    // had been there from the start.
-                    let mask = self
-                        .table
-                        .mask(params.steps, params.pulses, params.rotation);
-                    let offset = params.offset as u64;
-                    let phase = if !self.playing {
-                        Phase::Waiting(params.offset as u32)
-                    } else if next_step < offset {
-                        Phase::Waiting((offset - next_step) as u32)
-                    } else {
-                        // Advancing from here reaches the right step next boundary.
-                        let steps = params.steps as u64;
-                        Phase::At(((next_step - offset + steps - 1) % steps) as u32)
-                    };
-                    *slot = Some(Track {
-                        current: params,
-                        target: params,
-                        mask,
-                        phase,
-                    });
-                }
+                None => *slot = Some(Track::new(lane, &self.table)),
             }
         }
         let ticks = update.ticks_per_step.clamp(1, 96);
@@ -290,8 +334,92 @@ impl Rhythm {
                 self.ticks_per_step = ticks;
                 self.pending_ticks_per_step = None;
             }
+        } else {
+            self.pending_ticks_per_step = None;
         }
         self.publish();
+    }
+
+    /// Stores a clip, or empties a slot (see [`crate::Command::SetClip`]).
+    pub fn set_clip(&mut self, lane: usize, slot: usize, clip: Option<Clip>) {
+        if lane >= MAX_RHYTHM || slot >= MAX_CLIPS {
+            return;
+        }
+        let clip = clip.map(Clip::clamped);
+        self.clips[lane][slot] = clip;
+        let Some(track) = &mut self.tracks[lane] else {
+            return;
+        };
+        if track.queued == Some(Queued::Clip(slot as u8)) && clip.is_none() {
+            track.queued = None;
+        }
+        if track.playing != Some(slot as u8) {
+            return;
+        }
+        let Some(clip) = clip else {
+            if self.playing {
+                track.queued.get_or_insert(Queued::Stop);
+            } else {
+                track.playing = None;
+            }
+            self.publish();
+            return;
+        };
+        // Editing the playing clip: the live-edit rules.
+        let params = RhythmTrackParams::new(track.current.lane(), clip);
+        track.target = params;
+        let not_started = matches!(track.phase, Phase::Waiting(_));
+        if !self.playing || not_started {
+            let offset_change = params.offset as i64 - track.current.offset as i64;
+            track.current = params;
+            track.mask = self
+                .table
+                .mask(params.steps, params.pulses, params.rotation);
+            if let Phase::Waiting(remaining) = track.phase {
+                track.phase = Phase::Waiting((remaining as i64 + offset_change).max(0) as u32);
+            }
+        }
+        self.publish();
+    }
+
+    /// Launches a clip: on the next bar while playing, at once when stopped.
+    pub fn launch(&mut self, lane: usize, slot: usize) {
+        if lane >= MAX_RHYTHM || slot >= MAX_CLIPS {
+            return;
+        }
+        let Some(clip) = self.clips[lane][slot] else {
+            return;
+        };
+        let Some(track) = &mut self.tracks[lane] else {
+            return;
+        };
+        if self.playing {
+            track.queued = Some(Queued::Clip(slot as u8));
+        } else {
+            track.queued = None;
+            track.start(slot as u8, clip, &self.table);
+        }
+        self.publish();
+    }
+
+    /// Silences a lane: from the next bar while playing, at once when stopped.
+    pub fn stop_lane(&mut self, lane: usize) {
+        let Some(Some(track)) = self.tracks.get_mut(lane) else {
+            return;
+        };
+        if self.playing && track.playing.is_some() {
+            track.queued = Some(Queued::Stop);
+        } else {
+            track.queued = None;
+            track.playing = None;
+        }
+        self.publish();
+    }
+
+    pub fn stop_all(&mut self) {
+        for lane in 0..MAX_RHYTHM {
+            self.stop_lane(lane);
+        }
     }
 
     /// Per-slot gate (mute/solo) and level targets for the mixer.
@@ -347,7 +475,9 @@ impl Rhythm {
 
     /// Every track back to the start of its pattern, all edits applied.
     pub fn restart(&mut self) {
-        for track in self.tracks.iter_mut().flatten() {
+        for (track, clips) in self.tracks.iter_mut().zip(&self.clips) {
+            let Some(track) = track else { continue };
+            track.take_queued(clips, &self.table);
             track.current = track.target;
             track.mask = self.table.mask(
                 track.current.steps,
@@ -360,8 +490,10 @@ impl Rhythm {
             self.ticks_per_step = ticks;
         }
         self.ticks_to_boundary = 0;
+        self.bar_tick = 0;
         self.global_step = None;
         self.reset_requested = false;
+        self.publish();
     }
 
     /// Advances the master clock by one tick, calling `play(slot, params)`
@@ -370,13 +502,23 @@ impl Rhythm {
         if !self.playing {
             return;
         }
+        let bar = self.bar_tick == 0;
+        self.bar_tick = (self.bar_tick + 1) % BAR_TICKS;
         if self.ticks_to_boundary > 0 {
             self.ticks_to_boundary -= 1;
             return;
         }
-        // A step-length change lands here, so every track keeps its place.
-        if let Some(ticks) = self.pending_ticks_per_step.take() {
-            self.ticks_per_step = ticks;
+        if bar {
+            // A step-length change lands on the bar, so every track keeps its
+            // place and later bars stay on step boundaries.
+            if let Some(ticks) = self.pending_ticks_per_step.take() {
+                self.ticks_per_step = ticks;
+            }
+            for (track, clips) in self.tracks.iter_mut().zip(&self.clips) {
+                if let Some(track) = track {
+                    track.take_queued(clips, &self.table);
+                }
+            }
         }
         self.ticks_to_boundary = self.ticks_per_step - 1;
         self.global_step = Some(self.global_step.map_or(0, |step| step + 1));
@@ -388,6 +530,9 @@ impl Rhythm {
             .any(|track| track.current.soloed);
         for (slot, entry) in self.tracks.iter_mut().enumerate() {
             let Some(track) = entry else { continue };
+            if track.playing.is_none() {
+                continue;
+            }
             Self::advance(&self.table, track);
             let audible = !track.current.muted && (!any_solo || track.current.soloed);
             if audible && track.is_hit() {
@@ -475,20 +620,30 @@ mod tests {
         }
     }
 
-    fn update(tracks: &[(usize, RhythmTrackParams)], ticks_per_step: u16) -> RhythmUpdate {
-        let mut slots = [None; MAX_RHYTHM];
+    /// Sends each track as a lane with its pattern in clip slot 0, launching
+    /// it if the lane isn't playing or waiting for anything yet. Lanes left
+    /// out are deleted.
+    fn send(rhythm: &mut Rhythm, tracks: &[(usize, RhythmTrackParams)], ticks_per_step: u16) {
+        let mut lanes = [None; MAX_RHYTHM];
         for (slot, params) in tracks {
-            slots[*slot] = Some(*params);
+            lanes[*slot] = Some(params.lane());
         }
-        RhythmUpdate {
-            tracks: slots,
+        rhythm.apply(RhythmUpdate {
+            lanes,
             ticks_per_step,
+        });
+        for (slot, params) in tracks {
+            rhythm.set_clip(*slot, 0, Some(params.clip()));
+            let view = rhythm.shared().slot(*slot).unwrap();
+            if view.playing.is_none() && view.queued.is_none() {
+                rhythm.launch(*slot, 0);
+            }
         }
     }
 
     fn playing(tracks: &[(usize, RhythmTrackParams)]) -> Rhythm {
         let mut rhythm = Rhythm::default();
-        rhythm.apply(update(tracks, 24));
+        send(&mut rhythm, tracks, 24);
         rhythm.set_playing(true);
         rhythm
     }
@@ -578,7 +733,7 @@ mod tests {
     fn hits_edit_waits_for_step_zero() {
         let mut rhythm = playing(&[(0, track(8, 3))]);
         run(&mut rhythm, 4); // steps 0..3
-        rhythm.apply(update(&[(0, track(8, 8))], 24));
+        send(&mut rhythm, &[(0, track(8, 8))], 24);
         assert!(rhythm.shared().slot(0).unwrap().pending);
         let hits = steps_hit(&run(&mut rhythm, 12), 0); // steps 4..15
         // Old pattern for steps 4..7 (hit on 6), then all 8 from step 8.
@@ -590,10 +745,10 @@ mod tests {
     fn instant_fields_apply_while_an_edit_is_pending() {
         let mut rhythm = playing(&[(0, track(8, 8))]);
         run(&mut rhythm, 1);
-        rhythm.apply(update(&[(0, track(8, 7))], 24));
+        send(&mut rhythm, &[(0, track(8, 7))], 24);
         let mut muted = track(8, 7);
         muted.muted = true;
-        rhythm.apply(update(&[(0, muted)], 24));
+        send(&mut rhythm, &[(0, muted)], 24);
         assert!(run(&mut rhythm, 7).is_empty(), "the mute lands at once");
         assert_eq!(rhythm.gains().0[0], 0.0);
     }
@@ -602,8 +757,8 @@ mod tests {
     fn undoing_an_edit_cancels_it() {
         let mut rhythm = playing(&[(0, track(8, 1))]);
         run(&mut rhythm, 1);
-        rhythm.apply(update(&[(0, track(8, 8))], 24));
-        rhythm.apply(update(&[(0, track(8, 1))], 24));
+        send(&mut rhythm, &[(0, track(8, 8))], 24);
+        send(&mut rhythm, &[(0, track(8, 1))], 24);
         assert!(!rhythm.shared().slot(0).unwrap().pending);
         assert_eq!(steps_hit(&run(&mut rhythm, 15), 0), vec![7]);
     }
@@ -613,7 +768,7 @@ mod tests {
         let mut rhythm = playing(&[(0, track(8, 8))]);
         run(&mut rhythm, 5); // now on step 4
         assert_eq!(phase(&rhythm, 0), Phase::At(4));
-        rhythm.apply(update(&[(0, track(12, 8))], 24));
+        send(&mut rhythm, &[(0, track(12, 8))], 24);
         run(&mut rhythm, 1);
         assert_eq!(
             phase(&rhythm, 0),
@@ -627,7 +782,7 @@ mod tests {
     fn steps_shrinking_past_the_position_starts_a_new_cycle() {
         let mut rhythm = playing(&[(0, track(8, 8))]);
         run(&mut rhythm, 7); // now on step 6
-        rhythm.apply(update(&[(0, track(4, 4))], 24));
+        send(&mut rhythm, &[(0, track(4, 4))], 24);
         let hits = run(&mut rhythm, 1);
         assert_eq!(phase(&rhythm, 0), Phase::At(0));
         assert_eq!(hits.len(), 1, "no silent gap");
@@ -637,7 +792,7 @@ mod tests {
     fn steps_change_never_goes_silent() {
         let mut rhythm = playing(&[(0, track(8, 8))]);
         run(&mut rhythm, 4);
-        rhythm.apply(update(&[(0, track(7, 7))], 24));
+        send(&mut rhythm, &[(0, track(7, 7))], 24);
         assert_eq!(run(&mut rhythm, 12).len(), 12);
     }
 
@@ -647,7 +802,7 @@ mod tests {
         run(&mut rhythm, 2);
         let mut later = track(4, 1);
         later.offset = 1;
-        rhythm.apply(update(&[(0, later)], 24));
+        send(&mut rhythm, &[(0, later)], 24);
         // Steps 2,3 finish the cycle; step 0 then lands one step later: at 5, 9.
         let hits = steps_hit(&run(&mut rhythm, 9), 0);
         assert_eq!(hits, vec![3, 7]);
@@ -657,46 +812,234 @@ mod tests {
     fn deleting_a_track_leaves_the_others_alone() {
         let mut rhythm = playing(&[(0, track(4, 4)), (1, track(5, 5)), (2, track(6, 6))]);
         run(&mut rhythm, 2);
-        rhythm.apply(update(&[(0, track(4, 4)), (2, track(6, 6))], 24));
+        send(&mut rhythm, &[(0, track(4, 4)), (2, track(6, 6))], 24);
         let hits = run(&mut rhythm, 1);
         assert_eq!(hits, vec![(0, 0), (0, 2)]);
         assert_eq!(rhythm.gains().0, [1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
     }
 
-    #[test]
-    fn a_new_track_joins_in_step_with_the_clock() {
-        let mut rhythm = playing(&[(0, track(4, 1))]);
-        run(&mut rhythm, 5); // global steps 0..4
-        rhythm.apply(update(&[(0, track(4, 1)), (1, track(4, 1))], 24));
-        let hits = run(&mut rhythm, 8); // global steps 5..12
-        assert_eq!(steps_hit(&hits, 0), steps_hit(&hits, 1));
+    /// 16th steps in a bar.
+    const BAR: u64 = (BAR_TICKS / 24) as u64;
+
+    fn clip(steps: u8, pulses: u8) -> Clip {
+        Clip {
+            steps,
+            pulses,
+            rotation: 0,
+            offset: 0,
+        }
     }
 
     #[test]
-    fn step_length_change_keeps_each_track_in_place() {
+    fn a_new_track_joins_on_the_next_bar() {
+        let mut rhythm = playing(&[(0, track(4, 1))]);
+        run(&mut rhythm, 5); // global steps 0..4
+        send(&mut rhythm, &[(0, track(4, 1)), (1, track(3, 1))], 24);
+        let hits = run(&mut rhythm, 2 * BAR - 5); // global steps 5..31
+        let lane = steps_hit(&hits, 1);
+        // Run steps count from 5, so the bar at global step 16 is run step 11.
+        assert_eq!(lane.first(), Some(&(BAR - 5)), "silent until the bar");
+        assert_eq!(lane[1] - lane[0], 3, "then from its own step 0");
+    }
+
+    #[test]
+    fn step_length_change_lands_on_the_bar() {
         let mut rhythm = playing(&[(0, track(8, 8))]);
         run(&mut rhythm, 5);
-        rhythm.apply(update(&[(0, track(8, 8))], 48));
-        let mut ticks_between = Vec::new();
+        send(&mut rhythm, &[(0, track(8, 8))], 16);
         let mut last_hit = 0;
-        let mut steps = Vec::new();
-        for tick in 1..=(48 * 3) {
+        let mut gaps = Vec::new();
+        for tick in 1..=(BAR_TICKS as u64 * 2) {
             rhythm.on_tick(&mut |_, _| {
-                ticks_between.push(tick - last_hit);
+                gaps.push(tick - last_hit);
                 last_hit = tick;
             });
-            if let Phase::At(step) = phase(&rhythm, 0) {
-                if steps.last() != Some(&step) {
-                    steps.push(step);
+        }
+        // Steps 5..15 stay 24 ticks long; from the bar they're 16.
+        let before = (BAR - 5) as usize;
+        assert!(gaps[1..before].iter().all(|gap| *gap == 24), "{gaps:?}");
+        assert!(gaps[before + 1..].iter().all(|gap| *gap == 16), "{gaps:?}");
+        assert_eq!(rhythm.ticks_per_step(), 16);
+    }
+
+    #[test]
+    fn a_launch_lands_on_the_next_bar_from_any_step_length() {
+        for ticks in [48, 24, 12, 16] {
+            for into_bar in [1, 7, 100, BAR_TICKS - 1] {
+                let mut rhythm = Rhythm::default();
+                send(&mut rhythm, &[(0, track(8, 8))], ticks);
+                rhythm.set_clip(0, 1, Some(clip(5, 5)));
+                rhythm.set_playing(true);
+                for _ in 0..into_bar {
+                    rhythm.on_tick(&mut |_, _| {});
                 }
+                rhythm.launch(0, 1);
+                assert_eq!(
+                    rhythm.shared().slot(0).unwrap().queued,
+                    Some(Queued::Clip(1))
+                );
+                let mut ticks_seen = 0;
+                loop {
+                    rhythm.on_tick(&mut |_, _| {});
+                    ticks_seen += 1;
+                    if rhythm.shared().slot(0).unwrap().playing == Some(1) {
+                        break;
+                    }
+                }
+                assert_eq!(
+                    ticks_seen,
+                    BAR_TICKS - into_bar + 1,
+                    "{ticks} ticks a step, {into_bar} in"
+                );
+                assert_eq!(phase(&rhythm, 0), Phase::At(0));
             }
         }
-        assert_eq!(steps, vec![5, 6, 7], "no jump");
-        assert_eq!(rhythm.shared().global_step(), 7);
+    }
+
+    #[test]
+    fn launches_on_several_lanes_start_together() {
+        let mut rhythm = playing(&[(0, track(8, 1)), (1, track(7, 1)), (2, track(5, 1))]);
+        run(&mut rhythm, 3);
+        for lane in 0..3 {
+            rhythm.launch(lane, 0);
+        }
+        let hits = run(&mut rhythm, BAR);
+        // Each lane's step 0 lands on the bar, the same run step.
+        for lane in 0..3 {
+            assert!(steps_hit(&hits, lane).contains(&(BAR - 3)), "lane {lane}");
+        }
+        let view = rhythm.shared().slot(1).unwrap();
+        assert_eq!((view.playing, view.queued), (Some(0), None));
+    }
+
+    #[test]
+    fn relaunching_before_the_bar_replaces_the_queued_clip() {
+        let mut rhythm = playing(&[(0, track(8, 1))]);
+        rhythm.set_clip(0, 1, Some(clip(4, 1)));
+        rhythm.set_clip(0, 2, Some(clip(6, 1)));
+        run(&mut rhythm, 2);
+        rhythm.launch(0, 1);
+        rhythm.launch(0, 2);
+        run(&mut rhythm, BAR - 1);
+        let view = rhythm.shared().slot(0).unwrap();
+        assert_eq!((view.playing, view.steps), (Some(2), 6));
+    }
+
+    #[test]
+    fn relaunching_the_playing_clip_restarts_it_on_the_bar() {
+        let mut rhythm = playing(&[(0, track(3, 1))]);
+        run(&mut rhythm, 2); // global steps 0, 1
+        rhythm.launch(0, 0);
+        let hits = steps_hit(&run(&mut rhythm, BAR + 2), 0);
+        // Global 3, 6, 9, 12, 15, then the restart at 16 and 19 (run step = global - 2).
+        assert_eq!(hits, vec![1, 4, 7, 10, 13, 14, 17]);
+    }
+
+    #[test]
+    fn stop_lane_and_stop_all_go_silent_on_the_bar() {
+        let mut rhythm = playing(&[(0, track(4, 4)), (1, track(4, 4))]);
+        run(&mut rhythm, 1);
+        rhythm.stop_lane(0);
+        let hits = run(&mut rhythm, BAR);
         assert_eq!(
-            ticks_between[1..],
-            [48, 48],
-            "the new length applies after the next step"
+            steps_hit(&hits, 0).len() as u64,
+            BAR - 1,
+            "plays to the bar"
+        );
+        assert_eq!(steps_hit(&hits, 1).len() as u64, BAR);
+        assert_eq!(rhythm.shared().slot(0).unwrap().playing, None);
+        run(&mut rhythm, 1);
+        rhythm.stop_all();
+        let hits = run(&mut rhythm, 2 * BAR);
+        assert_eq!(steps_hit(&hits, 1).len() as u64, BAR - 2);
+        assert_eq!(rhythm.shared().slot(1).unwrap().playing, None);
+        assert_eq!(rhythm.gains().0[1], 1.0, "the lane's mix is untouched");
+    }
+
+    #[test]
+    fn editing_an_idle_clip_changes_nothing_heard() {
+        let mut rhythm = playing(&[(0, track(8, 3))]);
+        let before = run(&mut rhythm, BAR);
+        rhythm.set_clip(0, 3, Some(clip(5, 5)));
+        let after = run(&mut rhythm, BAR);
+        assert_eq!(steps_hit(&before, 0), steps_hit(&after, 0));
+        assert!(!rhythm.shared().slot(0).unwrap().pending);
+    }
+
+    #[test]
+    fn emptying_the_playing_slot_stops_the_lane_on_the_bar() {
+        let mut rhythm = playing(&[(0, track(4, 4))]);
+        run(&mut rhythm, 1);
+        rhythm.set_clip(0, 0, None);
+        assert_eq!(rhythm.shared().slot(0).unwrap().queued, Some(Queued::Stop));
+        let hits = run(&mut rhythm, 2 * BAR);
+        assert_eq!(steps_hit(&hits, 0).len() as u64, BAR - 1);
+    }
+
+    #[test]
+    fn mute_lands_at_once_while_a_launch_waits() {
+        let mut rhythm = playing(&[(0, track(4, 4))]);
+        rhythm.set_clip(0, 1, Some(Clip::default()));
+        run(&mut rhythm, 1);
+        rhythm.launch(0, 1);
+        let mut muted = track(4, 4);
+        muted.muted = true;
+        rhythm.apply(RhythmUpdate {
+            lanes: std::array::from_fn(|lane| (lane == 0).then(|| muted.lane())),
+            ticks_per_step: 24,
+        });
+        assert!(run(&mut rhythm, 4).is_empty());
+        assert_eq!(
+            rhythm.shared().slot(0).unwrap().queued,
+            Some(Queued::Clip(1))
+        );
+    }
+
+    #[test]
+    fn reset_applies_queued_launches() {
+        let mut rhythm = playing(&[(0, track(8, 1))]);
+        rhythm.set_clip(0, 1, Some(clip(5, 1)));
+        run(&mut rhythm, 3);
+        rhythm.launch(0, 1);
+        rhythm.request_reset();
+        while !rhythm.take_reset_at_boundary() {
+            rhythm.on_tick(&mut |_, _| {});
+        }
+        rhythm.restart();
+        let view = rhythm.shared().slot(0).unwrap();
+        assert_eq!((view.playing, view.queued, view.steps), (Some(1), None, 5));
+    }
+
+    #[test]
+    fn launches_while_stopped_apply_at_once_and_start_together() {
+        let mut rhythm = Rhythm::default();
+        send(&mut rhythm, &[(0, track(8, 1)), (1, track(4, 1))], 24);
+        rhythm.set_clip(1, 1, Some(clip(3, 1)));
+        rhythm.launch(1, 1);
+        let view = rhythm.shared().slot(1).unwrap();
+        assert_eq!((view.playing, view.queued, view.steps), (Some(1), None, 3));
+        rhythm.stop_lane(0);
+        assert_eq!(rhythm.shared().slot(0).unwrap().playing, None);
+        rhythm.launch(0, 0);
+        rhythm.set_playing(true);
+        let hits = run(&mut rhythm, 1);
+        assert_eq!(hits, vec![(0, 0), (0, 1)]);
+    }
+
+    #[test]
+    fn deleting_a_lane_deletes_its_clips() {
+        let mut rhythm = playing(&[(0, track(4, 4)), (1, track(4, 4))]);
+        send(&mut rhythm, &[(0, track(4, 4))], 24);
+        rhythm.apply(RhythmUpdate {
+            lanes: std::array::from_fn(|lane| (lane < 2).then(LaneParams::default)),
+            ticks_per_step: 24,
+        });
+        rhythm.launch(1, 0);
+        let view = rhythm.shared().slot(1).unwrap();
+        assert_eq!(
+            (view.playing, view.queued),
+            (None, None),
+            "slot 0 was emptied"
         );
     }
 
@@ -724,8 +1067,8 @@ mod tests {
     #[test]
     fn stopped_edits_apply_at_once() {
         let mut rhythm = Rhythm::default();
-        rhythm.apply(update(&[(0, track(8, 3))], 24));
-        rhythm.apply(update(&[(0, track(5, 2))], 16));
+        send(&mut rhythm, &[(0, track(8, 3))], 24);
+        send(&mut rhythm, &[(0, track(5, 2))], 16);
         let view = rhythm.shared().slot(0).unwrap();
         assert_eq!((view.steps, view.pulses, view.pending), (5, 2, false));
         assert_eq!(rhythm.ticks_per_step(), 16);
@@ -744,6 +1087,8 @@ mod tests {
             target: RhythmTrackParams::default(),
             mask: 0,
             phase: Phase::Waiting(40),
+            playing: Some(7),
+            queued: Some(Queued::Stop),
         };
         let view = SlotView::decode(SlotView::encode(&track)).unwrap();
         assert_eq!(
@@ -752,6 +1097,14 @@ mod tests {
         );
         assert_eq!(view.phase, Phase::Waiting(40));
         assert!(view.pending);
+        assert_eq!((view.playing, view.queued), (Some(7), Some(Queued::Stop)));
+        let idle = Track {
+            playing: None,
+            queued: Some(Queued::Clip(5)),
+            ..track
+        };
+        let view = SlotView::decode(SlotView::encode(&idle)).unwrap();
+        assert_eq!((view.playing, view.queued), (None, Some(Queued::Clip(5))));
         assert_eq!(SlotView::decode(0), None);
     }
 }

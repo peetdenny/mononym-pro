@@ -11,6 +11,10 @@ These were optional or "if cheap" in the specs. Check the code before treating t
 - **Drag a take out of the takes list** into Finder or another app.
  
 ## Next
+
+- **Clip grid, step 2: scenes and the Perform view.** Lanes as columns, scenes as rows, scene launch on the next bar; an empty cell stops its lane. See the Rhythm clips spec.
+- **Clip grid, step 3: roll clips,** with a level, mute and ramp (a bus) for each roll.
+- **Launchpad Mini:** MIDI input (`midir`) into the same `PerformAction`s, LEDs from the engine's published state.
  
 - **Export for sharing:** convert a take to 16-bit WAV or MP3 so it's easy to send to family.
 - **Accents:** a second k-of-n layer per Rhythm track that raises the level of matching hits.

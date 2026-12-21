@@ -33,7 +33,7 @@ One master clock drives everything at a fine resolution. The piano rolls and the
 - **Piano rolls are unchanged:** they stay on 16th notes (24 ticks a step), whatever the Rhythm step length is set to.
 - **Rhythm step length** is a Rhythm panel setting that applies only to Rhythm tracks: 8th = 48 ticks, 16th = 24 (default), 32nd = 12, 16th triplet = 16. `ticksPerStep` is that value.
 - `globalStep = floor(globalTick / ticksPerStep)`. Rhythm tracks act only when `globalTick` is an exact multiple of `ticksPerStep`.
-- Changing the step length while playing takes effect at the next step boundary, and every track keeps its place (no jump). The alignment readout recalculates.
+- Changing the step length while playing takes effect on the next bar (4 beats, 384 ticks from Play or Reset), and every track keeps its place (no jump). Every step length divides a bar, so bars always fall on Rhythm steps, and clip launches line up with the piano rolls. The alignment readout recalculates.
 - This leaves room for a per-track step length later (polyrhythm mode) without changing the clock.
 
 **Per-track position**
@@ -111,13 +111,13 @@ On every Rhythm step boundary, each unmuted track whose current step is a hit pl
 - **Hits, rotation and offset** are held by the engine and applied when the track next reaches step 0. Until then, the current pattern keeps playing. Several edits before then merge, and the latest value wins.
 - An **offset** change delays that step 0 by `(new − old) mod n` steps; the track is silent until then.
 - Sample, level, pitch, mute and solo apply immediately, even while another edit is waiting.
-- A track added while playing joins in step with the master clock, as if it had been there from the start.
+- Each track holds up to 8 clips and these rules apply to the clip it is playing. Launching another clip, stopping a track, and a track added while playing all land on the next bar (see the Rhythm clips spec).
 - When transport is stopped, every edit applies at once.
-- The rings draw what is playing, with an edit that hasn't landed shown as faint dots just outside the ring. The lanes and the alignment readout account for edits from the step they will land on.
+- The rings draw what is playing. The clip selected for editing, when it differs from that (an edit still to land, or another clip), shows as faint dots just outside the ring. A silent track draws its selected clip dimmed. The lanes and the alignment readout account for edits from the step they will land on.
 
 **Reset**
 
-- **Reset** restarts the clock at `globalTick` 0, applies all waiting edits and restarts every Rhythm track from its offset, and restarts the piano rolls too. When playing, it happens on the next Rhythm step and playback carries on without stopping.
+- **Reset** restarts the clock at `globalTick` 0, applies all waiting edits and queued clip launches, and restarts every Rhythm track from its offset, and restarts the piano rolls too. When playing, it happens on the next Rhythm step and playback carries on without stopping.
 - Stop then Play also starts from `globalTick` 0.
 
 **Sound routing**
