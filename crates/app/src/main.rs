@@ -370,6 +370,37 @@ fn scene_summary(picks: &[Option<usize>]) -> String {
     }
 }
 
+/// "Scene 1", "Scene 1 and Scene 4", "Intro, Drop and Scene 4".
+fn and_list(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// What the app asks before deleting a clip that scenes play.
+fn clip_delete_message(
+    address: &str,
+    name: Option<&str>,
+    scenes: &[String],
+    track: &str,
+) -> String {
+    let clip = match name {
+        Some(name) => format!("Clip {address} ({name})"),
+        None => format!("Clip {address}"),
+    };
+    let those = if scenes.len() == 1 {
+        "That scene"
+    } else {
+        "Those scenes"
+    };
+    format!(
+        "{clip} is in {}. Delete it? {those} will stop {track}.",
+        and_list(scenes)
+    )
+}
+
 /// The name a copied clip gets: "Fast kick" becomes "Fast kick 2", or the
 /// next number not already taken on that track. Unnamed stays unnamed.
 fn copy_name(name: Option<&str>, taken: &[&str]) -> Option<String> {
@@ -510,6 +541,13 @@ impl EuclidTrackState {
         if let Some(pick) = self.scene_clips.get_mut(scene) {
             *pick = playing;
         }
+    }
+
+    /// The scenes that play `slot` on this track.
+    fn scenes_using(&self, slot: usize) -> Vec<usize> {
+        (0..self.scene_clips.len())
+            .filter(|scene| self.scene_pick(*scene) == Some(slot))
+            .collect()
     }
 
     /// Empties a slot. Scenes that played it stop this track instead.
@@ -1007,6 +1045,9 @@ struct MononymApp {
     rename_focus: bool,
     /// A scene waiting for "Replace with what's playing?".
     confirm_scene_save: Option<usize>,
+    /// A clip delete waiting for the user's OK because scenes use it:
+    /// (track, slot).
+    confirm_clip_delete: Option<(usize, usize)>,
     delete_armed: Option<usize>,
 
     // Project state
@@ -1092,6 +1133,7 @@ impl MononymApp {
             rename: None,
             rename_focus: false,
             confirm_scene_save: None,
+            confirm_clip_delete: None,
             delete_armed: None,
             config_dir: config_dir(),
             project_path: None,
@@ -2531,15 +2573,29 @@ impl MononymApp {
             }
             ClipInput::Stop => self.perform(PerformAction::StopLane(index)),
             ClipInput::Delete(slot) => {
-                track.delete_clip(slot);
-                // The editor shows the empty slot until another is picked.
-                let lane = track.slot;
-                if let Some(engine) = &mut self.engine
-                    && let Err(err) = engine.set_clip(lane, slot, None)
-                {
-                    self.status = Some(engine_error_message(&err));
+                if !track.scenes_using(slot).is_empty() {
+                    self.confirm_clip_delete = Some((index, slot));
+                    return;
                 }
+                self.delete_clip(index, slot);
             }
+        }
+    }
+
+    /// Empties a clip slot, in the UI and the engine. Scenes that used it
+    /// stop this track instead.
+    fn delete_clip(&mut self, index: usize, slot: usize) {
+        let Some(track) = self.rhythm.get_mut(index) else {
+            return;
+        };
+        track.delete_clip(slot);
+        // The editor shows the empty slot, with "+ New", until another is
+        // picked.
+        let lane = track.slot;
+        if let Some(engine) = &mut self.engine
+            && let Err(err) = engine.set_clip(lane, slot, None)
+        {
+            self.status = Some(engine_error_message(&err));
         }
     }
 
@@ -2867,6 +2923,7 @@ impl MononymApp {
             .collect();
         let mut pick: Option<(usize, SamplePick)> = None;
         let mut clip_input: Option<(usize, ClipInput)> = None;
+        let mut new_clip: Option<usize> = None;
         // Queued clips blink on the beat until their bar.
         let beat_on = !self.playing || self.engine_tick() / PPQ as u64 % 2 == 0;
 
@@ -2977,7 +3034,21 @@ impl MononymApp {
                         for field in 0..4 {
                             row.col(|ui| {
                                 let Some(clip) = self.rhythm[index].clip_mut() else {
-                                    ui.label(RichText::new("–").color(HINT));
+                                    if field == 0 {
+                                        let slot = self.rhythm[index].selected;
+                                        if ui
+                                            .button(RichText::new("+ New").size(11.0))
+                                            .on_hover_text(format!(
+                                                "Slot {} is empty. Make a clip here",
+                                                slot + 1
+                                            ))
+                                            .clicked()
+                                        {
+                                            new_clip = Some(index);
+                                        }
+                                    } else {
+                                        ui.label(RichText::new("–").color(HINT));
+                                    }
                                     return;
                                 };
                                 let value = match field {
@@ -3129,6 +3200,11 @@ impl MononymApp {
         if let Some((index, input)) = clip_input {
             self.selected_track = Some(index);
             self.clip_input(index, input);
+        }
+        if let Some(index) = new_clip {
+            let slot = self.rhythm[index].selected;
+            self.selected_track = Some(index);
+            self.clip_input(index, ClipInput::Create(slot));
         }
         if let Some((index, path)) = dropped {
             self.selected_track = Some(index);
@@ -3822,6 +3898,56 @@ impl MononymApp {
         }
     }
 
+    /// Asks before deleting a clip that scenes play.
+    fn clip_delete_window(&mut self, ctx: &egui::Context) {
+        let Some((index, slot)) = self.confirm_clip_delete else {
+            return;
+        };
+        let Some(track) = self.rhythm.get(index) else {
+            self.confirm_clip_delete = None;
+            return;
+        };
+        let scenes: Vec<String> = track
+            .scenes_using(slot)
+            .into_iter()
+            .map(|scene| {
+                self.scene_names[scene]
+                    .clone()
+                    .unwrap_or_else(|| format!("Scene {}", scene + 1))
+            })
+            .collect();
+        let message = clip_delete_message(
+            &clip_address(index, slot),
+            track.clip_name(slot),
+            &scenes,
+            &track.name,
+        );
+        let mut done = None;
+        egui::Window::new("Delete clip")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.label(message);
+                ui.horizontal(|ui| {
+                    if ui.button("Delete").clicked() {
+                        done = Some(true);
+                    }
+                    if ui.button("Cancel").clicked()
+                        || ui.input(|input| input.key_pressed(egui::Key::Escape))
+                    {
+                        done = Some(false);
+                    }
+                });
+            });
+        if let Some(delete) = done {
+            if delete {
+                self.delete_clip(index, slot);
+            }
+            self.confirm_clip_delete = None;
+        }
+    }
+
     /// Asks before Save what's playing replaces a scene that has choices.
     fn scene_save_window(&mut self, ctx: &egui::Context) {
         let Some(scene) = self.confirm_scene_save else {
@@ -3993,6 +4119,7 @@ impl MononymApp {
         });
         self.rename = None;
         self.confirm_scene_save = None;
+        self.confirm_clip_delete = None;
         self.rhythm = project
             .rhythm_tracks
             .iter()
@@ -5765,6 +5892,7 @@ impl eframe::App for MononymApp {
         }
         self.rename_window(ctx);
         self.scene_save_window(ctx);
+        self.clip_delete_window(ctx);
 
         self.prompts(ctx);
         self.takes_window(ctx);
@@ -5788,6 +5916,25 @@ fn main() -> eframe::Result {
 #[cfg(test)]
 mod perform_tests {
     use super::*;
+
+    #[test]
+    fn deleting_a_clip_in_scenes_names_them() {
+        let scenes = ["Scene 1".to_string(), "Scene 4".to_string()];
+        assert_eq!(
+            clip_delete_message("3.1", None, &scenes, "Euclid 3"),
+            "Clip 3.1 is in Scene 1 and Scene 4. Delete it? Those scenes will stop Euclid 3."
+        );
+        assert_eq!(
+            clip_delete_message("2.3", Some("Fast kick"), &scenes[..1], "Euclid 2"),
+            "Clip 2.3 (Fast kick) is in Scene 1. Delete it? That scene will stop Euclid 2."
+        );
+        let three = [
+            "Intro".to_string(),
+            "Drop".to_string(),
+            "Scene 4".to_string(),
+        ];
+        assert_eq!(and_list(&three), "Intro, Drop and Scene 4");
+    }
 
     #[test]
     fn scene_summary_lists_clip_addresses() {
@@ -5865,6 +6012,8 @@ mod perform_tests {
         track.clips[3] = Some(DEFAULT_CYCLE);
         track.scene_clips = [Some(3), Some(0), Some(3), None, None, None, None, None];
         track.launched = Some(3);
+        assert_eq!(track.scenes_using(3), vec![0, 2]);
+        assert!(track.scenes_using(5).is_empty());
         track.delete_clip(3);
         assert_eq!(track.scene_clips[..3], [None, Some(0), None]);
         assert_eq!(track.launched, None);
