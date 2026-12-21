@@ -4,7 +4,14 @@
 
 use mononym_core::tuning::Cents;
 
-const MAX_VOICES: usize = 32;
+/// Voices shared by every roll: room for two dense 16-note chords on each
+/// of two rolls, or one ringing out while the next starts.
+const MAX_VOICES: usize = 64;
+
+/// The synth's output level above which the limiter turns it down.
+const LIMIT_CEILING: f32 = 0.9;
+/// How quickly the limiter lets the level back up once a peak has passed.
+const LIMIT_RELEASE_SECS: f32 = 0.150;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Waveform {
@@ -175,6 +182,9 @@ struct Voice {
     degree: Option<i16>,
     waveform: Waveform,
     env: Envelope,
+    /// When the voice was last triggered, from the synth's note counter, so
+    /// a full pool gives up its oldest note first.
+    age: u64,
 }
 
 impl Voice {
@@ -189,6 +199,7 @@ impl Voice {
             degree: None,
             waveform: Waveform::Sine,
             env: Envelope::new(sample_rate),
+            age: 0,
         }
     }
 
@@ -231,10 +242,45 @@ impl Voice {
     }
 }
 
+/// A peak limiter on the synth's output: it reacts at once to a peak above
+/// [`LIMIT_CEILING`] and recovers smoothly, so a pile of voices gets
+/// quieter instead of hard-clipping.
+struct Limiter {
+    /// The recent peak level, held and then decaying.
+    envelope: f32,
+    release: f32,
+}
+
+impl Limiter {
+    fn new(sample_rate: f32) -> Self {
+        Self {
+            envelope: 0.0,
+            release: (-1.0 / (LIMIT_RELEASE_SECS * sample_rate)).exp(),
+        }
+    }
+
+    fn process(&mut self, input: f32) -> f32 {
+        let peak = input.abs();
+        self.envelope = if peak > self.envelope {
+            peak
+        } else {
+            peak + (self.envelope - peak) * self.release
+        };
+        if self.envelope > LIMIT_CEILING {
+            input * (LIMIT_CEILING / self.envelope)
+        } else {
+            input
+        }
+    }
+}
+
 pub struct Synth {
     voices: [Voice; MAX_VOICES],
     sample_rate: f32,
     gain: f32,
+    /// Counts note starts, to age voices.
+    notes_started: u64,
+    limiter: Limiter,
 }
 
 impl Synth {
@@ -244,6 +290,8 @@ impl Synth {
             sample_rate,
             // Headroom for many simultaneous voices.
             gain: 0.25,
+            notes_started: 0,
+            limiter: Limiter::new(sample_rate),
         }
     }
 
@@ -265,11 +313,15 @@ impl Synth {
                 && voice.degree.is_none()
         }) {
             voice.trigger(source, pitch, velocity, waveform, self.sample_rate);
+            voice.age = self.notes_started;
+            self.notes_started += 1;
             return;
         }
-        if let Some(index) = self.free_voice() {
-            self.voices[index].trigger(source, pitch, velocity, waveform, self.sample_rate);
-        }
+        let index = self.free_voice();
+        let voice = &mut self.voices[index];
+        voice.trigger(source, pitch, velocity, waveform, self.sample_rate);
+        voice.age = self.notes_started;
+        self.notes_started += 1;
     }
 
     /// Starts a roll note. Each degree on a track is its own voice, so a
@@ -286,11 +338,12 @@ impl Synth {
         let held = self.voices.iter().position(|voice| {
             voice.is_active() && voice.source == source && voice.degree == Some(degree)
         });
-        if let Some(index) = held.or_else(|| self.free_voice()) {
-            let voice = &mut self.voices[index];
-            voice.trigger(source, pitch, velocity, waveform, sample_rate);
-            voice.degree = Some(degree);
-        }
+        let index = held.unwrap_or_else(|| self.free_voice());
+        let voice = &mut self.voices[index];
+        voice.trigger(source, pitch, velocity, waveform, sample_rate);
+        voice.degree = Some(degree);
+        voice.age = self.notes_started;
+        self.notes_started += 1;
     }
 
     /// Releases a roll note started by [`Self::note_on_degree`].
@@ -306,18 +359,27 @@ impl Synth {
         }
     }
 
-    /// An idle voice, or else the quietest one to steal.
-    fn free_voice(&self) -> Option<usize> {
-        self.voices
+    /// An idle voice, or else one to steal: the quietest note that's
+    /// already ringing out, or failing that the oldest held note. New notes
+    /// always sound; a just-started voice is never the one taken.
+    fn free_voice(&self) -> usize {
+        if let Some(index) = self.voices.iter().position(|voice| !voice.is_active()) {
+            return index;
+        }
+        let released = self
+            .voices
             .iter()
-            .position(|voice| !voice.is_active())
-            .or_else(|| {
-                self.voices
-                    .iter()
-                    .enumerate()
-                    .min_by(|(_, a), (_, b)| a.env.level().total_cmp(&b.env.level()))
-                    .map(|(index, _)| index)
-            })
+            .enumerate()
+            .filter(|(_, voice)| !voice.gate)
+            .min_by(|(_, a), (_, b)| a.env.level().total_cmp(&b.env.level()))
+            .map(|(index, _)| index);
+        released.unwrap_or_else(|| {
+            self.voices
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, voice)| voice.age)
+                .map_or(0, |(index, _)| index)
+        })
     }
 
     pub fn note_off(&mut self, pitch: Cents) {
@@ -373,7 +435,8 @@ impl Synth {
                 voice.next_sample() * gain
             })
             .sum();
-        (sum * self.gain).clamp(-1.0, 1.0)
+        // The clamp is a last resort; the limiter keeps well inside it.
+        self.limiter.process(sum * self.gain).clamp(-1.0, 1.0)
     }
 }
 
@@ -460,5 +523,53 @@ mod tests {
         synth.note_on_degree(1, 0, Cents::A4, 1.0, Waveform::Sine);
         synth.note_off_degree(1, 0);
         assert_eq!(synth.held_voices(), 1);
+    }
+
+    #[test]
+    fn a_full_pool_steals_the_oldest_voice_not_the_newest() {
+        let mut synth = Synth::new(48_000.0);
+        let extra = 8;
+        let total = MAX_VOICES as i16 + extra;
+        for degree in 0..total {
+            let pitch = Cents(Cents::A4.0 + 10.0 * degree as f64);
+            synth.note_on_degree(0, degree, pitch, 1.0, Waveform::Triangle);
+        }
+        let held = |degree: i16| {
+            synth
+                .voices
+                .iter()
+                .any(|voice| voice.is_active() && voice.gate && voice.degree == Some(degree))
+        };
+        assert!((total - extra..total).all(held), "every new note sounds");
+        assert!((0..extra).all(|degree| !held(degree)), "the oldest go");
+    }
+
+    #[test]
+    fn a_full_pool_steals_released_voices_before_held_ones() {
+        let mut synth = Synth::new(48_000.0);
+        for degree in 0..MAX_VOICES as i16 {
+            synth.note_on_degree(0, degree, Cents::A4, 1.0, Waveform::Triangle);
+        }
+        let _ = (0..480).map(|_| synth.render_sample()).count();
+        // The newest note is released, so it is the one to make room.
+        let last = MAX_VOICES as i16 - 1;
+        synth.note_off_degree(0, last);
+        synth.note_on_degree(0, 100, Cents::A4, 1.0, Waveform::Triangle);
+        assert_eq!(synth.held_voices(), MAX_VOICES);
+        assert!(!synth.voices.iter().any(|voice| voice.degree == Some(last)));
+    }
+
+    #[test]
+    fn many_voices_are_limited_rather_than_hard_clipped() {
+        let mut synth = Synth::new(48_000.0);
+        for degree in 0..24 {
+            let pitch = Cents(Cents::A4.0 - 1200.0 + 100.0 * degree as f64);
+            synth.note_on_degree(0, degree, pitch, 1.0, Waveform::Square);
+        }
+        let clamped = (0..48_000)
+            .map(|_| synth.render_sample())
+            .filter(|sample| sample.abs() >= 1.0)
+            .count();
+        assert_eq!(clamped, 0, "samples hit the hard clamp");
     }
 }
