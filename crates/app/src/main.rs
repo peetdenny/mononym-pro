@@ -3,6 +3,7 @@
 
 mod project;
 mod registry;
+mod roll_edit;
 mod timeline;
 mod tuning_choice;
 
@@ -180,7 +181,16 @@ struct Drag {
 enum DragMode {
     Paint,
     Erase,
-    Resize { index: usize },
+    /// Moving an edge of a note, or the whole note. `original` is the note
+    /// as it was when the drag began, and the anchors are where the pointer
+    /// was then, in steps and degrees.
+    Edit {
+        index: usize,
+        grip: roll_edit::Grip,
+        original: NoteEvent,
+        anchor_steps: f32,
+        anchor_degree: i32,
+    },
 }
 
 // ------------------------------------------------------------------ rhythm state
@@ -814,10 +824,59 @@ impl MononymApp {
             );
         }
 
-        for note in self.rolls[track]
+        // Pointer position in steps (with fractions) and in degrees, also
+        // outside the grid, so a drag past the edge keeps working.
+        let to_steps = |pos: egui::Pos2| (pos.x - rect.left() - KEY_WIDTH) / cell_width;
+        let row_degree =
+            |pos: egui::Pos2| high - 1 - ((pos.y - rect.top()) / ROW_HEIGHT).floor() as i32;
+        let in_grid = |pos: egui::Pos2| {
+            rect.contains(pos) && pos.x >= rect.left() + KEY_WIDTH && row_degree(pos) >= low
+        };
+        let grip_under = |notes: &[NoteEvent], pos: egui::Pos2| {
+            if !in_grid(pos) {
+                return None;
+            }
+            let degree = row_degree(pos) as i16;
+            roll_edit::grip_at(notes, degree, to_steps(pos), cell_width)
+                .filter(|&(index, _)| (notes[index].start as usize) < steps)
+        };
+
+        // The note being edited on this roll, or else the one under the
+        // pointer, and which part of it.
+        let editing = match self.drag {
+            Some(Drag {
+                track: drag_track,
+                mode: DragMode::Edit { index, grip, .. },
+            }) if drag_track == track => Some((index, grip)),
+            _ => None,
+        };
+        let shift = ui.input(|input| input.modifiers.shift);
+        let hovered = if self.drag.is_none() && !shift {
+            response
+                .hover_pos()
+                .and_then(|pos| grip_under(&self.rolls[track].notes, pos))
+        } else {
+            None
+        };
+        let focus = editing.or(hovered);
+        match (focus, editing.is_some()) {
+            (Some((_, roll_edit::Grip::Start | roll_edit::Grip::End)), _) => {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+            }
+            (Some((_, roll_edit::Grip::Body)), true) => {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            }
+            (Some((_, roll_edit::Grip::Body)), false) => {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+            }
+            (None, _) => {}
+        }
+
+        for (index, note) in self.rolls[track]
             .notes
             .iter()
-            .filter(|note| (note.start as usize) < steps)
+            .enumerate()
+            .filter(|(_, note)| (note.start as usize) < steps)
         {
             let row = (high - 1 - note.degree as i32) as usize;
             if row >= rows {
@@ -834,19 +893,57 @@ impl MononymApp {
                     ROW_HEIGHT - 2.0,
                 ),
             );
-            painter.rect_filled(
-                note_rect,
-                2.0,
-                color.gamma_multiply(0.45 + 0.55 * note.gain()),
+            let focused = focus.filter(|&(focus_index, _)| focus_index == index);
+            let fill = color.gamma_multiply(0.45 + 0.55 * note.gain());
+            painter.rect_filled(note_rect, 2.0, fill);
+            if focused.is_some() {
+                painter.rect_stroke(
+                    note_rect,
+                    2.0,
+                    Stroke::new(1.0_f32, TEXT),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            // Edge handles: always a faint one at the end, and both edges on
+            // the note under the pointer, the grabbed one brightest.
+            let handle_width = roll_edit::HANDLE_POINTS
+                .min(note_rect.width() / 3.0)
+                .max(2.0);
+            let handle = |left: f32, alpha: u8| {
+                painter.rect_filled(
+                    egui::Rect::from_min_size(
+                        egui::pos2(left, note_rect.top()),
+                        egui::vec2(handle_width, note_rect.height()),
+                    ),
+                    1.0,
+                    Color32::from_white_alpha(alpha),
+                );
+            };
+            let alpha = |edge: roll_edit::Grip| match focused {
+                Some((_, grip)) if grip == edge => 170,
+                Some(_) => 70,
+                None => 0,
+            };
+            if focused.is_some() {
+                handle(note_rect.left(), alpha(roll_edit::Grip::Start));
+            }
+            handle(
+                note_rect.right() - handle_width,
+                alpha(roll_edit::Grip::End).max(50),
             );
-            painter.rect_filled(
-                egui::Rect::from_min_size(
-                    egui::pos2(note_rect.right() - 3.0, note_rect.top()),
-                    egui::vec2(3.0, note_rect.height()),
-                ),
-                1.0,
-                Color32::from_white_alpha(60),
-            );
+            // While an edge is dragged, say how long the note is.
+            if let Some((_, roll_edit::Grip::Start | roll_edit::Grip::End)) =
+                editing.filter(|&(edit_index, _)| edit_index == index)
+            {
+                let length = note.length;
+                painter.text(
+                    egui::pos2(note_rect.right() + 5.0, note_rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    format!("{length} {}", if length == 1 { "step" } else { "steps" }),
+                    egui::FontId::monospace(10.0),
+                    TEXT,
+                );
+            }
         }
 
         let cell = |pos: egui::Pos2| -> Option<(usize, i16)> {
@@ -863,21 +960,24 @@ impl MononymApp {
         };
 
         if response.drag_started()
-            && let Some(pos) = response.interact_pointer_pos()
-            && let Some((step, degree)) = cell(pos)
+            && let Some(origin) = ui
+                .input(|input| input.pointer.press_origin())
+                .or_else(|| response.interact_pointer_pos())
         {
-            let erase = ui.input(|input| input.modifiers.shift);
-            let existing = self.rolls[track]
-                .notes
-                .iter()
-                .position(|note| note.degree == degree && note.contains(step));
-            let mode = match existing {
-                Some(index) if !erase => DragMode::Resize { index },
-                Some(_) => DragMode::Erase,
-                None if erase => DragMode::Erase,
-                None => DragMode::Paint,
+            let mode = if shift {
+                cell(origin).map(|_| DragMode::Erase)
+            } else if let Some((index, grip)) = grip_under(&self.rolls[track].notes, origin) {
+                Some(DragMode::Edit {
+                    index,
+                    grip,
+                    original: self.rolls[track].notes[index],
+                    anchor_steps: to_steps(origin),
+                    anchor_degree: row_degree(origin),
+                })
+            } else {
+                cell(origin).map(|_| DragMode::Paint)
             };
-            self.drag = Some(Drag { track, mode });
+            self.drag = mode.map(|mode| Drag { track, mode });
         }
         if response.drag_stopped() {
             self.drag = None;
@@ -886,15 +986,14 @@ impl MononymApp {
             && let Some(drag) = self.drag
             && drag.track == track
             && let Some(pos) = response.interact_pointer_pos()
-            && let Some((step, degree)) = cell(pos)
         {
             let new_length = self.rolls[track].note_length as usize;
             let notes = &mut self.rolls[track].notes;
-            let changed = match drag.mode {
-                DragMode::Paint => {
+            let changed = match (drag.mode, cell(pos)) {
+                (DragMode::Paint, Some((step, degree))) => {
                     if notes
                         .iter()
-                        .any(|note| note.start as usize == step && note.degree == degree)
+                        .any(|note| note.degree == degree && note.contains(step))
                     {
                         false
                     } else {
@@ -902,23 +1001,42 @@ impl MononymApp {
                         true
                     }
                 }
-                DragMode::Erase => {
+                (DragMode::Erase, Some((step, degree))) => {
                     let before = notes.len();
                     notes.retain(|note| !(note.degree == degree && note.contains(step)));
                     notes.len() != before
                 }
-                DragMode::Resize { index } => match notes.get_mut(index) {
-                    Some(note) => {
-                        let length = (step as i32 - note.start as i32 + 1).max(1) as u8;
-                        if note.length != length {
-                            note.length = length;
+                (
+                    DragMode::Edit {
+                        index,
+                        grip,
+                        original,
+                        anchor_steps,
+                        anchor_degree,
+                    },
+                    _,
+                ) => {
+                    // Keep a moved note on the rows the roll shows.
+                    let target = (i32::from(original.degree) + row_degree(pos) - anchor_degree)
+                        .clamp(low, high - 1);
+                    let edited = roll_edit::drag(
+                        notes,
+                        index,
+                        original,
+                        grip,
+                        to_steps(pos) - anchor_steps,
+                        target - i32::from(original.degree),
+                        steps,
+                    );
+                    match (edited, notes.get_mut(index)) {
+                        (Some(edited), Some(note)) if *note != edited => {
+                            *note = edited;
                             true
-                        } else {
-                            false
                         }
+                        _ => false,
                     }
-                    None => false,
-                },
+                }
+                _ => false,
             };
             if changed {
                 self.push_roll(track);
