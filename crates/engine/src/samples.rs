@@ -72,8 +72,42 @@ fn decode_error(path: &Path, message: impl ToString) -> SampleLoadError {
     }
 }
 
-/// Decodes one audio file to mono f32 samples.
+/// Decodes one audio file to mono f32 samples, peak-normalized.
 pub fn load_sample(path: &Path) -> Result<SampleData, SampleLoadError> {
+    let (mut mono, sample_rate) = decode_mono(path)?;
+    let peak = mono
+        .iter()
+        .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+    if peak > 0.0 {
+        let gain = 0.9 / peak;
+        for sample in &mut mono {
+            *sample *= gain;
+        }
+    }
+    Ok(sample_data(path, mono, sample_rate))
+}
+
+/// Decodes a recorded take to mono f32 samples at its own level (no
+/// normalising), so playback is true to what was recorded. Meant to be run
+/// off the UI thread for long files.
+pub fn load_take(path: &Path) -> Result<SampleData, SampleLoadError> {
+    let (mono, sample_rate) = decode_mono(path)?;
+    Ok(sample_data(path, mono, sample_rate))
+}
+
+fn sample_data(path: &Path, mono: Vec<f32>, sample_rate: u32) -> SampleData {
+    SampleData {
+        name: path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "sample".to_string()),
+        samples: Arc::new(mono),
+        sample_rate,
+        source: Some(path.to_path_buf()),
+    }
+}
+
+fn decode_mono(path: &Path) -> Result<(Vec<f32>, u32), SampleLoadError> {
     let file = Box::new(File::open(path).map_err(|source| SampleLoadError::Io {
         path: path.display().to_string(),
         source,
@@ -139,25 +173,7 @@ pub fn load_sample(path: &Path) -> Result<SampleData, SampleLoadError> {
     if mono.is_empty() || sample_rate == 0 {
         return Err(SampleLoadError::Empty(path.display().to_string()));
     }
-    let peak = mono
-        .iter()
-        .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
-    if peak > 0.0 {
-        let gain = 0.9 / peak;
-        for sample in &mut mono {
-            *sample *= gain;
-        }
-    }
-
-    Ok(SampleData {
-        name: path
-            .file_stem()
-            .map(|stem| stem.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "sample".to_string()),
-        samples: Arc::new(mono),
-        sample_rate,
-        source: Some(path.to_path_buf()),
-    })
+    Ok((mono, sample_rate))
 }
 
 fn is_sample_file(path: &Path) -> bool {
