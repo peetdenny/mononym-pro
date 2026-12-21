@@ -43,6 +43,8 @@ const TEXT: Color32 = Color32::from_rgb(0xEC, 0xE9, 0xE2);
 const SECONDARY: Color32 = Color32::from_rgb(0x97, 0xA0, 0xB2);
 const HINT: Color32 = Color32::from_rgb(0x5C, 0x66, 0x7A);
 const PLAYHEAD: Color32 = Color32::from_rgb(0xF2, 0xB8, 0x4B);
+/// The app version from Cargo.toml, and the commit it was built from.
+const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"), " · ", env!("MONONYM_BUILD"));
 const ERROR: Color32 = Color32::from_rgb(0xFF, 0x76, 0x76);
 const TRACK_COLORS: [Color32; 8] = [
     Color32::from_rgb(0x5A, 0xA9, 0xE6),
@@ -126,12 +128,16 @@ fn apply_theme(ctx: &egui::Context) {
     visuals.widgets.active.bg_fill = BORDER;
     visuals.widgets.active.weak_bg_fill = BORDER;
     visuals.selection.bg_fill = TRACK_COLORS[0].gamma_multiply(0.4);
-    ctx.set_visuals(visuals);
-
-    let mut style = (*ctx.style()).clone();
-    style.spacing.item_spacing = egui::vec2(6.0, 5.0);
-    style.spacing.button_padding = egui::vec2(7.0, 3.0);
-    ctx.set_style(style);
+    visuals.selection.stroke = Stroke::new(1.0_f32, TEXT);
+    // There is one dark theme. egui otherwise follows the system theme, and
+    // on a Mac in light mode it would switch to its own light style: dark
+    // text on our dark panels.
+    ctx.set_theme(egui::ThemePreference::Dark);
+    ctx.set_visuals_of(egui::Theme::Dark, visuals);
+    ctx.all_styles_mut(|style| {
+        style.spacing.item_spacing = egui::vec2(6.0, 5.0);
+        style.spacing.button_padding = egui::vec2(7.0, 3.0);
+    });
 }
 
 fn install_fonts(ctx: &egui::Context) {
@@ -905,6 +911,9 @@ impl MononymApp {
             ui.selectable_value(&mut self.view, View::Rolls, "Rolls");
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(RichText::new(VERSION).color(HINT).monospace().size(10.0))
+                    .on_hover_text("Mononym version and build");
+                ui.add_space(6.0);
                 let open = self.library.open;
                 if ui
                     .selectable_label(open, "Samples")
