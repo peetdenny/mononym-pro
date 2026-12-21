@@ -12,7 +12,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use crate::clock::Clock;
-use crate::command::{Command, MAX_RHYTHM, MAX_TRACKS, NoteEvent, RhythmUpdate, TrackNotes, TrackUpdate};
+use crate::command::{
+    Command, MAX_RHYTHM, MAX_TRACKS, NoteEvent, RhythmUpdate, TrackNotes, TrackUpdate,
+};
 use crate::master::PeakMeter;
 use crate::recorder::{self, Capture, Take};
 use crate::rhythm::Rhythm;
@@ -375,9 +377,9 @@ impl AudioProcessor {
                 self.clock.set_playing(playing);
                 self.sequencer.set_playing(playing);
             }
-            Command::SetTrack(update) => {
-                self.sequencer.set_track(update.track as usize, update.notes)
-            }
+            Command::SetTrack(update) => self
+                .sequencer
+                .set_track(update.track as usize, update.notes),
             Command::SetTrackVoice { track, waveform } => {
                 if let Some(slot) = self.waveforms.get_mut(track as usize) {
                     *slot = waveform;
@@ -406,7 +408,9 @@ impl AudioProcessor {
                 sample,
                 rate,
                 velocity,
-            } => self.sampler.trigger_named(sample.as_deref(), rate, velocity),
+            } => self
+                .sampler
+                .trigger_named(sample.as_deref(), rate, velocity),
             Command::StartCapture(capture) => {
                 if let Some(previous) = &mut self.capture {
                     previous.request_stop();
@@ -426,8 +430,7 @@ impl AudioProcessor {
             Command::PlayTake(sample) => {
                 self.stop_notes();
                 self.sequencer.set_playing(false);
-                self.take_step =
-                    sample.sample_rate as f64 / self.sample_rate.max(1.0);
+                self.take_step = sample.sample_rate as f64 / self.sample_rate.max(1.0);
                 self.take_position = 0.0;
                 self.take = Some(sample);
             }
@@ -439,8 +442,7 @@ impl AudioProcessor {
     fn update_bus_targets(&mut self) {
         let (gates, levels) = self.rhythm.gains();
         for index in 0..MAX_RHYTHM.min(MAX_TRACKS) {
-            self.bus_gate[index]
-                .set_target(gates[index], MUTE_RAMP_SECS * self.sample_rate as f32);
+            self.bus_gate[index].set_target(gates[index], MUTE_RAMP_SECS * self.sample_rate as f32);
             self.bus_level[index]
                 .set_target(levels[index], LEVEL_RAMP_SECS * self.sample_rate as f32);
             self.gate_killed[index] = gates[index] == 0.0;
@@ -525,11 +527,7 @@ impl AudioProcessor {
                 self.tick.store(tick, Ordering::Relaxed);
                 let sampler = &mut self.sampler;
                 self.rhythm.on_tick(tick, &mut |_, track| {
-                    sampler.trigger_named(
-                        track.sample.as_deref(),
-                        track.playback_rate(),
-                        1.0,
-                    );
+                    sampler.trigger_named(track.sample.as_deref(), track.playback_rate(), 1.0);
                 });
             }
             self.advance_sequencer(tick);

@@ -139,7 +139,9 @@ pub fn load_sample(path: &Path) -> Result<SampleData, SampleLoadError> {
     if mono.is_empty() || sample_rate == 0 {
         return Err(SampleLoadError::Empty(path.display().to_string()));
     }
-    let peak = mono.iter().fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+    let peak = mono
+        .iter()
+        .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
     if peak > 0.0 {
         let gain = 0.9 / peak;
         for sample in &mut mono {

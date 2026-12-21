@@ -213,13 +213,14 @@ mod tests {
                 self.samples_to_tick -= 1;
                 let starts = &mut self.starts;
                 let ends = &mut self.ends;
-                self.sequencer.process_tick(tick, &mut |activity| match activity {
-                    StepActivity::Onset {
-                        degree, velocity, ..
-                    } => starts.push((degree, velocity)),
-                    StepActivity::Release { degree, .. } => ends.push(degree),
-                    StepActivity::Step { .. } => {}
-                });
+                self.sequencer
+                    .process_tick(tick, &mut |activity| match activity {
+                        StepActivity::Onset {
+                            degree, velocity, ..
+                        } => starts.push((degree, velocity)),
+                        StepActivity::Release { degree, .. } => ends.push(degree),
+                        StepActivity::Step { .. } => {}
+                    });
             }
         }
     }

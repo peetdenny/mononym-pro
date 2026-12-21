@@ -3,8 +3,8 @@
 
 use mononym_core::euclid::EuclidTrack;
 
-use crate::command::{MAX_RHYTHM, RhythmUpdate};
 use crate::clock::DEFAULT_RHYTHM_TICKS_PER_STEP;
+use crate::command::{MAX_RHYTHM, RhythmUpdate};
 
 struct RhythmTrack {
     state: EuclidTrack,
@@ -89,11 +89,7 @@ impl Rhythm {
 
     /// Per-track gate (mute/solo) and level targets for the mixer.
     pub fn gains(&self) -> ([f32; MAX_RHYTHM], [f32; MAX_RHYTHM]) {
-        let any_solo = self
-            .tracks
-            .iter()
-            .flatten()
-            .any(|track| track.state.soloed);
+        let any_solo = self.tracks.iter().flatten().any(|track| track.state.soloed);
         let mut gates = [0.0; MAX_RHYTHM];
         let mut levels = [0.0; MAX_RHYTHM];
         for (index, slot) in self.tracks.iter().enumerate() {
@@ -133,13 +129,14 @@ impl Rhythm {
             return;
         }
         let global_step = tick / self.ticks_per_step as u64;
-        let any_solo = self
-            .tracks
-            .iter()
-            .flatten()
-            .any(|track| track.state.soloed);
+        let any_solo = self.tracks.iter().flatten().any(|track| track.state.soloed);
 
-        for (index, track) in self.tracks.iter_mut().enumerate().filter_map(|(i, t)| t.as_mut().map(|t| (i, t))) {
+        for (index, track) in self
+            .tracks
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(i, t)| t.as_mut().map(|t| (i, t)))
+        {
             let mut step = track.step_at(global_step);
 
             if track.pending.is_some() && step == Some(0) {

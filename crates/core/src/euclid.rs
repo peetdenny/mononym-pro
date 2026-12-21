@@ -74,11 +74,7 @@ impl EuclidTrack {
             return false;
         }
         match self.step_at(global_tick) {
-            Some(step) => self
-                .pattern()
-                .get(step as usize)
-                .copied()
-                .unwrap_or(false),
+            Some(step) => self.pattern().get(step as usize).copied().unwrap_or(false),
             None => false,
         }
     }
@@ -91,10 +87,13 @@ impl EuclidTrack {
 /// Least common multiple of the tracks' pattern lengths, or `None` if it
 /// exceeds `cap`.
 pub fn cycle_length(tracks: &[EuclidTrack], cap: u64) -> Option<u64> {
-    tracks.iter().map(|track| track.steps.max(1) as u64).try_fold(1, |lcm, steps| {
-        let next = lcm / gcd(lcm, steps) * steps;
-        (next <= cap).then_some(next)
-    })
+    tracks
+        .iter()
+        .map(|track| track.steps.max(1) as u64)
+        .try_fold(1, |lcm, steps| {
+            let next = lcm / gcd(lcm, steps) * steps;
+            (next <= cap).then_some(next)
+        })
 }
 
 /// The next tick at or after `from` on which every track is on its step 0

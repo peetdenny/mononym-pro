@@ -95,9 +95,7 @@ pub struct RhythmSettings {
 
 impl Default for RhythmSettings {
     fn default() -> Self {
-        Self {
-            ticks_per_step: 24,
-        }
+        Self { ticks_per_step: 24 }
     }
 }
 
@@ -226,8 +224,7 @@ impl Project {
     }
 
     pub fn from_ron(text: &str) -> Result<Self, ProjectError> {
-        let header: VersionHeader =
-            ron::from_str(text).map_err(|err| damaged(&err, text))?;
+        let header: VersionHeader = ron::from_str(text).map_err(|err| damaged(&err, text))?;
         if header.version > PROJECT_VERSION {
             return Err(ProjectError::NewerVersion {
                 found: header.version,
@@ -405,7 +402,10 @@ pub fn project_dir_from_choice(path: &Path) -> PathBuf {
     if path.extension().and_then(|extension| extension.to_str()) == Some(PROJECT_EXTENSION) {
         return path.to_path_buf();
     }
-    let mut name = path.file_name().map(|name| name.to_os_string()).unwrap_or_default();
+    let mut name = path
+        .file_name()
+        .map(|name| name.to_os_string())
+        .unwrap_or_default();
     name.push(format!(".{PROJECT_EXTENSION}"));
     path.with_file_name(name)
 }
@@ -457,8 +457,18 @@ mod tests {
                     steps: 16,
                     note_length: 3,
                     notes: vec![
-                        RollNote { start: 0, length: 2, degree: 4, velocity: 100 },
-                        RollNote { start: 4, length: 1, degree: 7, velocity: 80 },
+                        RollNote {
+                            start: 0,
+                            length: 2,
+                            degree: 4,
+                            velocity: 100,
+                        },
+                        RollNote {
+                            start: 4,
+                            length: 1,
+                            degree: 7,
+                            velocity: 80,
+                        },
                     ],
                 },
                 Roll {
@@ -467,7 +477,12 @@ mod tests {
                     voice: "triangle".to_string(),
                     steps: 12,
                     note_length: 1,
-                    notes: vec![RollNote { start: 2, length: 4, degree: -5, velocity: 90 }],
+                    notes: vec![RollNote {
+                        start: 2,
+                        length: 4,
+                        degree: -5,
+                        velocity: 90,
+                    }],
                 },
             ],
             view: ProjectView {
@@ -507,7 +522,10 @@ mod tests {
     fn refuses_a_newer_format() {
         let text = "(\n    version: 99,\n    tempo: 120.0,\n)";
         let error = Project::from_ron(text).unwrap_err();
-        assert!(matches!(error, ProjectError::NewerVersion { found: 99, .. }));
+        assert!(matches!(
+            error,
+            ProjectError::NewerVersion { found: 99, .. }
+        ));
     }
 
     #[test]

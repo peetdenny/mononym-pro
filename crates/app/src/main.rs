@@ -14,8 +14,8 @@ use egui_extras::{Column, Size, StripBuilder, TableBuilder};
 use mononym_core::euclid::{self, EuclidTrack, MAX_EUCLID_TRACKS};
 use mononym_core::tuning::{Cents, Ratio, TuningSystem};
 use mononym_engine::{
-    Engine, MAX_RHYTHM, MAX_STEPS, MAX_TRACKS, NoteEvent, RHYTHM_STEP_LENGTHS, RhythmUpdate,
-    Take, TrackNotes, Waveform, dbfs,
+    Engine, MAX_RHYTHM, MAX_STEPS, MAX_TRACKS, NoteEvent, RHYTHM_STEP_LENGTHS, RhythmUpdate, Take,
+    TrackNotes, Waveform, dbfs,
 };
 use project::{
     PROJECT_VERSION, Project, ProjectSample, ProjectTuning, ProjectView, RhythmSettings, Roll,
@@ -126,10 +126,9 @@ fn install_fonts(ctx: &egui::Context) {
         egui::FontFamily::Name("medium".into()),
         vec!["fira-medium".to_owned()],
     );
-    fonts.families.insert(
-        bold_family(),
-        vec!["fira-bold".to_owned()],
-    );
+    fonts
+        .families
+        .insert(bold_family(), vec!["fira-bold".to_owned()]);
     ctx.set_fonts(fonts);
 }
 
@@ -758,14 +757,13 @@ impl MononymApp {
             ui.separator();
             ui.label("Steps");
             if ui
-                .add(
-                    egui::DragValue::new(&mut self.rolls[track].steps)
-                        .range(1..=MAX_STEPS as u32),
-                )
+                .add(egui::DragValue::new(&mut self.rolls[track].steps).range(1..=MAX_STEPS as u32))
                 .changed()
             {
                 let steps = self.rolls[track].steps;
-                self.rolls[track].notes.retain(|note| (note.start as u32) < steps);
+                self.rolls[track]
+                    .notes
+                    .retain(|note| (note.start as u32) < steps);
                 for note in &mut self.rolls[track].notes {
                     let room = (steps - note.start as u32).max(1) as u8;
                     note.length = note.length.min(room);
@@ -793,14 +791,7 @@ impl MononymApp {
         )
     }
 
-    fn roll_band(
-        &mut self,
-        ui: &mut egui::Ui,
-        track: usize,
-        low: i32,
-        high: i32,
-        cell_width: f32,
-    ) {
+    fn roll_band(&mut self, ui: &mut egui::Ui, track: usize, low: i32, high: i32, cell_width: f32) {
         let tuning = self.tuning.tuning();
         let len = tuning.len().max(1) as i32;
         let rows = (high - low) as usize;
@@ -882,7 +873,11 @@ impl MononymApp {
                     ROW_HEIGHT - 2.0,
                 ),
             );
-            painter.rect_filled(note_rect, 2.0, color.gamma_multiply(0.45 + 0.55 * note.gain()));
+            painter.rect_filled(
+                note_rect,
+                2.0,
+                color.gamma_multiply(0.45 + 0.55 * note.gain()),
+            );
             painter.rect_filled(
                 egui::Rect::from_min_size(
                     egui::pos2(note_rect.right() - 3.0, note_rect.top()),
@@ -1003,7 +998,11 @@ impl MononymApp {
             });
 
         ui.add_space(8.0);
-        ui.label(RichText::new(self.tuning.info()).color(SECONDARY).size(12.0));
+        ui.label(
+            RichText::new(self.tuning.info())
+                .color(SECONDARY)
+                .size(12.0),
+        );
     }
 
     // ---------------------------------------------------------- samples
@@ -1072,11 +1071,8 @@ impl MononymApp {
 
     /// The bank shown in the UI: the browsed bank, or the project's own samples.
     fn bank_name(&self) -> Option<String> {
-        self.source_bank_name().or_else(|| {
-            self.project_path
-                .as_ref()
-                .map(|_| "Project".to_string())
-        })
+        self.source_bank_name()
+            .or_else(|| self.project_path.as_ref().map(|_| "Project".to_string()))
     }
 
     fn source_bank_name(&self) -> Option<String> {
@@ -1146,7 +1142,10 @@ impl MononymApp {
 
     fn rings_panel(&mut self, ui: &mut egui::Ui) {
         let controls_height = 30.0;
-        let size = egui::vec2(ui.available_width(), (ui.available_height() - controls_height).max(120.0));
+        let size = egui::vec2(
+            ui.available_width(),
+            (ui.available_height() - controls_height).max(120.0),
+        );
         let (response, painter) = ui.allocate_painter(size, egui::Sense::click());
         let rect = response.rect;
         let center = rect.center();
@@ -1168,8 +1167,7 @@ impl MononymApp {
             let steps = track.steps.max(1);
             let pattern = track.pattern();
             let angle_of = |step: u32| {
-                -std::f32::consts::FRAC_PI_2
-                    + std::f32::consts::TAU * step as f32 / steps as f32
+                -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * step as f32 / steps as f32
             };
             let position = |step: u32, radius: f32| {
                 center + egui::vec2(angle_of(step).cos(), angle_of(step).sin()) * radius
@@ -1363,13 +1361,9 @@ impl MononymApp {
         ui.horizontal(|ui| {
             ui.label(bold("Tracks", 15.0));
             ui.label(
-                RichText::new(format!(
-                    "{} of {}",
-                    self.rhythm.len(),
-                    MAX_EUCLID_TRACKS
-                ))
-                .color(SECONDARY)
-                .size(12.0),
+                RichText::new(format!("{} of {}", self.rhythm.len(), MAX_EUCLID_TRACKS))
+                    .color(SECONDARY)
+                    .size(12.0),
             );
         });
         ui.add_space(4.0);
@@ -1417,25 +1411,21 @@ impl MononymApp {
                         let color = track_color(self.rhythm[index].colour);
 
                         row.col(|ui| {
-                            let (rect, _) = ui.allocate_exact_size(
-                                egui::vec2(3.0, 34.0),
-                                egui::Sense::hover(),
-                            );
+                            let (rect, _) =
+                                ui.allocate_exact_size(egui::vec2(3.0, 34.0), egui::Sense::hover());
                             ui.painter().rect_filled(rect, 1.5, color);
                         });
                         row.col(|ui| {
-                            let (rect, _) = ui.allocate_exact_size(
-                                egui::vec2(24.0, 24.0),
-                                egui::Sense::hover(),
-                            );
+                            let (rect, _) = ui
+                                .allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::hover());
                             let painter = ui.painter_at(rect);
                             let pattern = self.rhythm[index].pattern();
                             let steps = self.rhythm[index].steps.max(1);
                             for step in 0..steps {
                                 let angle = -std::f32::consts::FRAC_PI_2
                                     + std::f32::consts::TAU * step as f32 / steps as f32;
-                                let pos = rect.center()
-                                    + egui::vec2(angle.cos(), angle.sin()) * 9.0;
+                                let pos =
+                                    rect.center() + egui::vec2(angle.cos(), angle.sin()) * 9.0;
                                 if pattern.get(step as usize).copied().unwrap_or(false) {
                                     painter.circle_filled(pos, 1.6, color);
                                 } else {
@@ -1473,8 +1463,7 @@ impl MononymApp {
                                     ui.label(
                                         RichText::new(format!(
                                             "{}/{}",
-                                            self.rhythm[index].pulses,
-                                            self.rhythm[index].steps
+                                            self.rhythm[index].pulses, self.rhythm[index].steps
                                         ))
                                         .color(SECONDARY)
                                         .size(11.0),
@@ -1501,7 +1490,9 @@ impl MononymApp {
                                     2 => 0..=31,
                                     _ => 0..=31,
                                 };
-                                if ui.add(egui::DragValue::new(value).range(range).speed(0.2)).changed()
+                                if ui
+                                    .add(egui::DragValue::new(value).range(range).speed(0.2))
+                                    .changed()
                                 {
                                     timing_changed = true;
                                 }
@@ -1579,9 +1570,11 @@ impl MononymApp {
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new("M")
-                                            .size(11.0)
-                                            .color(if track.muted { BG } else { TEXT }),
+                                        RichText::new("M").size(11.0).color(if track.muted {
+                                            BG
+                                        } else {
+                                            TEXT
+                                        }),
                                     )
                                     .fill(fill)
                                     .min_size(egui::vec2(20.0, 20.0)),
@@ -1598,9 +1591,11 @@ impl MononymApp {
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new("S")
-                                            .size(11.0)
-                                            .color(if track.soloed { BG } else { TEXT }),
+                                        RichText::new("S").size(11.0).color(if track.soloed {
+                                            BG
+                                        } else {
+                                            TEXT
+                                        }),
                                     )
                                     .fill(fill)
                                     .min_size(egui::vec2(20.0, 20.0)),
@@ -1658,7 +1653,11 @@ impl MononymApp {
             ui.painter().text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
-                format!("+ Add track   ({} of {})", self.rhythm.len(), MAX_EUCLID_TRACKS),
+                format!(
+                    "+ Add track   ({} of {})",
+                    self.rhythm.len(),
+                    MAX_EUCLID_TRACKS
+                ),
                 egui::FontId::proportional(13.0),
                 if response.hovered() { TEXT } else { SECONDARY },
             );
@@ -1700,11 +1699,7 @@ impl MononymApp {
                 return false;
             }
             let step = (global - track.offset as u64) % track.steps.max(1) as u64;
-            track
-                .pattern()
-                .get(step as usize)
-                .copied()
-                .unwrap_or(false)
+            track.pattern().get(step as usize).copied().unwrap_or(false)
         };
 
         // Coincidence highlights and bar lines behind the lanes.
@@ -1960,8 +1955,11 @@ impl MononymApp {
                 self.loaded_samples.clear();
                 self.sample_names.clear();
                 self.short_names.clear();
-                self.missing_samples =
-                    project.samples.iter().map(|sample| sample.name.clone()).collect();
+                self.missing_samples = project
+                    .samples
+                    .iter()
+                    .map(|sample| sample.name.clone())
+                    .collect();
                 if let Some(engine) = &mut self.engine {
                     let _ = engine.load_bank(Vec::new());
                 }
@@ -2161,7 +2159,12 @@ impl MononymApp {
             .map(|stem| stem.to_string_lossy().into_owned())
             .unwrap_or_else(|| "Untitled".to_string());
         let mut files: Vec<PathBuf> = std::fs::read_dir(&old_dir)
-            .map(|entries| entries.filter_map(Result::ok).map(|entry| entry.path()).collect())
+            .map(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .map(|entry| entry.path())
+                    .collect()
+            })
             .unwrap_or_default();
         files.sort();
         for file in files {
@@ -2170,8 +2173,17 @@ impl MononymApp {
             }
             let number = file
                 .file_name()
-                .and_then(|name| name.to_string_lossy().rsplit(" - take ").next().map(str::to_string))
-                .and_then(|rest| rest.split(['.', ' ']).next().and_then(|n| n.parse::<u32>().ok()))
+                .and_then(|name| {
+                    name.to_string_lossy()
+                        .rsplit(" - take ")
+                        .next()
+                        .map(str::to_string)
+                })
+                .and_then(|rest| {
+                    rest.split(['.', ' '])
+                        .next()
+                        .and_then(|n| n.parse::<u32>().ok())
+                })
                 .unwrap_or(1);
             let mut target = new_dir.join(format!("{title} - take {number}.wav"));
             let mut next = number;
@@ -2577,9 +2589,7 @@ impl MononymApp {
         let path = take.path.clone();
         let gaps = take.shared.dropped_blocks() > 0;
         self.takes = list_takes(&self.recordings_dir(), &self.take_names);
-        if gaps
-            && let Some(entry) = self.takes.iter_mut().find(|entry| entry.path == path)
-        {
+        if gaps && let Some(entry) = self.takes.iter_mut().find(|entry| entry.path == path) {
             entry.may_have_gaps = true;
         }
     }
@@ -2587,8 +2597,7 @@ impl MononymApp {
     fn record_controls(&mut self, ui: &mut egui::Ui) {
         let recording = self.capture.is_some();
         let red = Color32::from_rgb(0xE0, 0x5A, 0x5A);
-        let (rect, response) =
-            ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::click());
+        let (rect, response) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::click());
         let painter = ui.painter_at(rect);
         if recording {
             let pulse = 0.5 + 0.5 * (ui.input(|input| input.time) as f32 * 2.0).sin();
@@ -2633,8 +2642,7 @@ impl MononymApp {
             update_hold(&mut self.meter_hold[0], &mut self.meter_hold_at[0], left);
             update_hold(&mut self.meter_hold[1], &mut self.meter_hold_at[1], right);
         }
-        let (rect, _) =
-            ui.allocate_exact_size(egui::vec2(54.0, 13.0), egui::Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(54.0, 13.0), egui::Sense::hover());
         let painter = ui.painter_at(rect);
         for (channel, hold) in self.meter_hold.iter().enumerate() {
             let bar = egui::Rect::from_min_size(
@@ -2652,7 +2660,10 @@ impl MononymApp {
                 SECONDARY
             };
             painter.rect_filled(
-                egui::Rect::from_min_size(bar.min, egui::vec2(bar.width() * fraction, bar.height())),
+                egui::Rect::from_min_size(
+                    bar.min,
+                    egui::vec2(bar.width() * fraction, bar.height()),
+                ),
                 2.0,
                 color,
             );
@@ -2669,7 +2680,10 @@ impl MononymApp {
                 HINT
             },
         );
-        if clipped && dot_response.clicked() && let Some(meter) = &self.meter {
+        if clipped
+            && dot_response.clicked()
+            && let Some(meter) = &self.meter
+        {
             meter.clear_clip();
         }
 
@@ -2792,7 +2806,10 @@ impl MononymApp {
             }
         }
         if let Some(path) = reveal {
-            let _ = std::process::Command::new("open").arg("-R").arg(path).spawn();
+            let _ = std::process::Command::new("open")
+                .arg("-R")
+                .arg(path)
+                .spawn();
         }
         if let Some((index, path)) = delete {
             match trash::delete(&path) {
@@ -2945,7 +2962,9 @@ fn recover_parts(dir: &Path) -> Vec<String> {
     };
     for entry in entries.filter_map(Result::ok) {
         let path = entry.path();
-        let name = path.file_name().map(|name| name.to_string_lossy().into_owned());
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned());
         let Some(name) = name else { continue };
         let Some(stem) = name.strip_suffix(".wav.part") else {
             continue;
@@ -2959,10 +2978,7 @@ fn recover_parts(dir: &Path) -> Vec<String> {
             && {
                 let length = bytes.len() as u32;
                 bytes[4..8].copy_from_slice(&(length - 8).to_le_bytes());
-                if let Some(position) = bytes
-                    .windows(4)
-                    .position(|window| window == b"data")
-                {
+                if let Some(position) = bytes.windows(4).position(|window| window == b"data") {
                     let data_size = length - (position as u32 + 8);
                     bytes[position + 4..position + 8].copy_from_slice(&data_size.to_le_bytes());
                     true
@@ -3178,22 +3194,28 @@ impl eframe::App for MononymApp {
 
         egui::TopBottomPanel::top("bar")
             .exact_height(56.0)
-            .frame(egui::Frame::new().fill(TOP_BAR).inner_margin(egui::Margin::symmetric(14, 0)))
+            .frame(
+                egui::Frame::new()
+                    .fill(TOP_BAR)
+                    .inner_margin(egui::Margin::symmetric(14, 0)),
+            )
             .show(ctx, |ui| {
                 self.top_bar(ui);
             });
 
         if self.view == View::Rhythm {
             let default_height = 16.0 + 32.0 * self.rhythm.len().max(1) as f32 + 16.0;
-            let mut panel = egui::TopBottomPanel::bottom("lanes")
-                .frame(
-                    egui::Frame::new()
-                        .fill(PANEL)
-                        .inner_margin(egui::Margin::symmetric(8, 6)),
-                );
+            let mut panel = egui::TopBottomPanel::bottom("lanes").frame(
+                egui::Frame::new()
+                    .fill(PANEL)
+                    .inner_margin(egui::Margin::symmetric(8, 6)),
+            );
             panel = match self.lanes_height_override.take() {
                 Some(height) => panel.exact_height(height),
-                None => panel.resizable(true).min_height(70.0).default_height(default_height),
+                None => panel
+                    .resizable(true)
+                    .min_height(70.0)
+                    .default_height(default_height),
             };
             let response = panel.show(ctx, |ui| {
                 self.lanes_panel(ui);

@@ -251,13 +251,7 @@ impl Synth {
         self.note_on_with(source, pitch, velocity, Waveform::Sine);
     }
 
-    pub fn note_on_with(
-        &mut self,
-        source: u8,
-        pitch: Cents,
-        velocity: f32,
-        waveform: Waveform,
-    ) {
+    pub fn note_on_with(&mut self, source: u8, pitch: Cents, velocity: f32, waveform: Waveform) {
         if let Some(voice) = self
             .voices
             .iter_mut()

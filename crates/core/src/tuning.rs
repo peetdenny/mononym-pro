@@ -67,7 +67,10 @@ pub enum TuningSystem {
     /// Equal divisions of the octave, e.g. 19-EDO or 24-EDO.
     EqualTemperament { divisions: u32, reference_hz: f64 },
     /// Just intonation from ratios within one octave, starting at 1/1.
-    JustIntonation { ratios: Vec<Ratio>, reference_hz: f64 },
+    JustIntonation {
+        ratios: Vec<Ratio>,
+        reference_hz: f64,
+    },
 }
 
 impl Default for TuningSystem {

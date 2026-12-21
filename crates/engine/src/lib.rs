@@ -11,10 +11,12 @@ pub mod samples;
 pub mod sequencer;
 pub mod synth;
 
-pub use clock::{Clock, DEFAULT_RHYTHM_TICKS_PER_STEP, PPQ, RHYTHM_STEP_LENGTHS, ROLL_TICKS_PER_STEP};
+pub use clock::{
+    Clock, DEFAULT_RHYTHM_TICKS_PER_STEP, PPQ, RHYTHM_STEP_LENGTHS, ROLL_TICKS_PER_STEP,
+};
 pub use command::{
-    Command, MAX_RHYTHM, MAX_STEPS, MAX_TRACKS, MAX_VELOCITY, NoteEvent, RhythmUpdate,
-    TrackNotes, TrackUpdate,
+    Command, MAX_RHYTHM, MAX_STEPS, MAX_TRACKS, MAX_VELOCITY, NoteEvent, RhythmUpdate, TrackNotes,
+    TrackUpdate,
 };
 pub use engine::{Engine, EngineError};
 pub use master::{PeakMeter, dbfs};

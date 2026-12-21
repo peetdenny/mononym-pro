@@ -109,12 +109,22 @@ pub struct TrackUpdate {
 // touches the heap; the enum is intentionally larger than a note.
 #[allow(clippy::large_enum_variant)]
 pub enum Command {
-    NoteOn { pitch: Cents, velocity: f32 },
-    NoteOff { pitch: Cents },
-    SetTempo { bpm: f64 },
+    NoteOn {
+        pitch: Cents,
+        velocity: f32,
+    },
+    NoteOff {
+        pitch: Cents,
+    },
+    SetTempo {
+        bpm: f64,
+    },
     SetPlaying(bool),
     SetTrack(TrackUpdate),
-    SetTrackVoice { track: u8, waveform: Waveform },
+    SetTrackVoice {
+        track: u8,
+        waveform: Waveform,
+    },
     SetTuning(TuningSystem),
     SetRhythm(RhythmUpdate),
     ResetClock,
@@ -124,6 +134,10 @@ pub enum Command {
     SetMasterVolume(f32),
     PlayTake(Arc<SampleData>),
     StopTake,
-    Audition { sample: Option<String>, rate: f64, velocity: f32 },
+    Audition {
+        sample: Option<String>,
+        rate: f64,
+        velocity: f32,
+    },
     StopAll,
 }

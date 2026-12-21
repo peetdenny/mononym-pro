@@ -50,7 +50,10 @@ mod tests {
     use super::*;
 
     fn render(pattern: &[bool]) -> String {
-        pattern.iter().map(|&on| if on { 'x' } else { '.' }).collect()
+        pattern
+            .iter()
+            .map(|&on| if on { 'x' } else { '.' })
+            .collect()
     }
 
     #[test]
@@ -72,7 +75,11 @@ mod tests {
             (8, 8, "xxxxxxxx"),
         ];
         for (pulses, steps, expected) in cases {
-            assert_eq!(render(&euclidean(steps, pulses, 0)), expected, "E({pulses},{steps})");
+            assert_eq!(
+                render(&euclidean(steps, pulses, 0)),
+                expected,
+                "E({pulses},{steps})"
+            );
         }
     }
 

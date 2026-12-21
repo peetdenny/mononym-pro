@@ -105,7 +105,9 @@ impl Capture {
         }
         self.shared.frames.fetch_add(1, Ordering::Relaxed);
         let peak = left.abs().max(right.abs());
-        self.shared.peak.fetch_max(peak.to_bits(), Ordering::Relaxed);
+        self.shared
+            .peak
+            .fetch_max(peak.to_bits(), Ordering::Relaxed);
         false
     }
 
@@ -137,15 +139,22 @@ pub fn start_capture(
     // Fail early if the file can't be created.
     drop(std::fs::File::create(&part_path)?);
 
-    let (producer, consumer) =
-        RingBuffer::new(Capture::buffer_samples(sample_rate as f64));
+    let (producer, consumer) = RingBuffer::new(Capture::buffer_samples(sample_rate as f64));
     let shared = Arc::new(TakeShared::new());
     let writer_shared = Arc::clone(&shared);
     let writer_part = part_path.clone();
     let writer_final = final_path.to_path_buf();
     std::thread::Builder::new()
         .name("mononym-writer".to_string())
-        .spawn(move || write_take(writer_part, writer_final, sample_rate, consumer, writer_shared))?;
+        .spawn(move || {
+            write_take(
+                writer_part,
+                writer_final,
+                sample_rate,
+                consumer,
+                writer_shared,
+            )
+        })?;
 
     Ok((
         Capture {
