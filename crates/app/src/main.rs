@@ -73,6 +73,28 @@ fn bold_family() -> egui::FontFamily {
     egui::FontFamily::Name("bold".into())
 }
 
+/// Adds a number field in the monospace font, so digits keep a fixed width and
+/// don't shift as the value changes (egui can't switch on OpenType tnum).
+fn number_field(ui: &mut egui::Ui, drag: egui::DragValue<'_>) -> egui::Response {
+    ui.scope(|ui| {
+        ui.style_mut().override_font_id = Some(egui::FontId::monospace(13.0));
+        ui.add(drag)
+    })
+    .inner
+}
+
+/// Turns an engine error into a plain sentence that says what to do next.
+fn engine_error_message(err: &mononym_engine::EngineError) -> String {
+    use mononym_engine::EngineError;
+    match err {
+        EngineError::NoOutputDevice => "Mononym can’t reach a sound output. Check your speakers or headphones are connected, then restart Mononym.".to_string(),
+        EngineError::Backend(_) => "Mononym couldn’t use the sound output. Check your speakers or headphones are connected and not in use by another app, then restart Mononym.".to_string(),
+        EngineError::UnsupportedSampleFormat(_) => "Mononym can’t use this sound output. Try a different output device in your system settings, then restart Mononym.".to_string(),
+        EngineError::QueueFull => "Mononym is busy; try that again.".to_string(),
+        EngineError::TrackOutOfRange(_) => "That track isn’t available. Pick another track and try again.".to_string(),
+    }
+}
+
 fn bold(text: impl Into<String>, size: f32) -> RichText {
     RichText::new(text).font(egui::FontId::new(size, bold_family()))
 }
@@ -432,6 +454,10 @@ struct RecoveryPrompt {
 struct MononymApp {
     engine: Option<Engine>,
     status: Option<String>,
+    /// The status text seen last frame, and when it first appeared.
+    status_seen: Option<String>,
+    status_since: Option<Instant>,
+    device_lost_handled: bool,
     playing: bool,
     bpm: f64,
     tuning: TuningKind,
@@ -501,6 +527,9 @@ impl MononymApp {
         let mut app = Self {
             engine: None,
             status: None,
+            status_seen: None,
+            status_since: None,
+            device_lost_handled: false,
             playing: false,
             bpm: 120.0,
             tuning: TuningKind::Edo19,
@@ -592,7 +621,7 @@ impl MononymApp {
                     .set_tempo(app.bpm)
                     .and_then(|()| engine.set_tuning(&app.tuning.tuning()))
                 {
-                    app.status = Some(err.to_string());
+                    app.status = Some(engine_error_message(&err));
                 }
                 app.meter = Some(engine.meter());
                 app.rhythm_state = engine.rhythm_state();
@@ -600,7 +629,7 @@ impl MononymApp {
                 app.push_all_rolls();
                 app.push_rhythm();
             }
-            Err(err) => app.status = Some(err.to_string()),
+            Err(err) => app.status = Some(engine_error_message(&err)),
         }
         app
     }
@@ -628,7 +657,7 @@ impl MononymApp {
                 engine.stop()
             };
             if let Err(err) = result {
-                self.status = Some(err.to_string());
+                self.status = Some(engine_error_message(&err));
             }
         }
     }
@@ -642,12 +671,18 @@ impl MononymApp {
             if title.chars().count() > 22 {
                 title = title.chars().take(21).collect::<String>() + "…";
             }
-            let dirty = if self.is_dirty() { " ●" } else { "" };
             ui.label(
-                RichText::new(format!("· {title}{dirty}"))
+                RichText::new(format!("· {title}"))
                     .color(SECONDARY)
                     .size(13.0),
             );
+            if self.is_dirty() {
+                // Painted, because the bundled font has no ● glyph.
+                let (rect, response) =
+                    ui.allocate_exact_size(egui::vec2(10.0, 14.0), egui::Sense::hover());
+                ui.painter().circle_filled(rect.center(), 3.5, SECONDARY);
+                response.on_hover_text("Unsaved changes");
+            }
             ui.add_space(10.0);
 
             let pill = egui::Button::new(
@@ -667,18 +702,18 @@ impl MononymApp {
 
             ui.add_space(10.0);
             ui.label(RichText::new("Tempo").color(SECONDARY).size(13.0));
-            if ui
-                .add(
-                    egui::DragValue::new(&mut self.bpm)
-                        .range(20.0..=300.0)
-                        .speed(1.0)
-                        .suffix(" BPM"),
-                )
-                .changed()
+            if number_field(
+                ui,
+                egui::DragValue::new(&mut self.bpm)
+                    .range(20.0..=300.0)
+                    .speed(1.0)
+                    .suffix(" BPM"),
+            )
+            .changed()
                 && let Some(engine) = &mut self.engine
                 && let Err(err) = engine.set_tempo(self.bpm)
             {
-                self.status = Some(err.to_string());
+                self.status = Some(engine_error_message(&err));
             }
 
             ui.add_space(10.0);
@@ -747,7 +782,7 @@ impl MononymApp {
         if let Some(engine) = &mut self.engine
             && let Err(err) = engine.set_track(track, update)
         {
-            self.status = Some(err.to_string());
+            self.status = Some(engine_error_message(&err));
         }
     }
 
@@ -763,7 +798,7 @@ impl MononymApp {
         if let Some(engine) = &mut self.engine
             && let Err(err) = engine.set_track_voice(track, waveform)
         {
-            self.status = Some(err.to_string());
+            self.status = Some(engine_error_message(&err));
         }
     }
 
@@ -772,7 +807,7 @@ impl MononymApp {
         if let Some(engine) = &mut self.engine
             && let Err(err) = engine.set_tuning(&tuning)
         {
-            self.status = Some(err.to_string());
+            self.status = Some(engine_error_message(&err));
         }
     }
 
@@ -805,16 +840,21 @@ impl MononymApp {
             }
             ui.separator();
             ui.label("Steps");
-            if ui
-                .add(egui::DragValue::new(&mut self.rolls[track].steps).range(1..=MAX_STEPS as u32))
-                .changed()
+            if number_field(
+                ui,
+                egui::DragValue::new(&mut self.rolls[track].steps).range(1..=MAX_STEPS as u32),
+            )
+            .changed()
             {
                 // Notes past the end are kept (hidden and silent), so
                 // shrinking and growing back again loses nothing.
                 self.push_roll(track);
             }
             ui.label("New note length");
-            ui.add(egui::DragValue::new(&mut self.rolls[track].note_length).range(1..=16));
+            number_field(
+                ui,
+                egui::DragValue::new(&mut self.rolls[track].note_length).range(1..=16),
+            );
         });
     }
 
@@ -1125,7 +1165,7 @@ impl MononymApp {
             if let Some((id, data)) = registered.upload
                 && let Err(err) = engine.set_sample(id, Some(data))
             {
-                self.status = Some(err.to_string());
+                self.status = Some(engine_error_message(&err));
             }
         }
         Some(registered.name)
@@ -1203,7 +1243,7 @@ impl MononymApp {
         if let Some(engine) = &mut self.engine
             && let Err(err) = engine.set_rhythm(update)
         {
-            self.status = Some(err.to_string());
+            self.status = Some(engine_error_message(&err));
         }
     }
 
@@ -1259,7 +1299,7 @@ impl MononymApp {
     }
 
     fn rings_panel(&mut self, ui: &mut egui::Ui) {
-        let controls_height = 30.0;
+        let controls_height = 44.0;
         let size = egui::vec2(
             ui.available_width(),
             (ui.available_height() - controls_height).max(120.0),
@@ -1380,7 +1420,7 @@ impl MononymApp {
             center,
             egui::Align2::CENTER_CENTER,
             cycle_text,
-            egui::FontId::new(40.0, bold_family()),
+            egui::FontId::monospace(38.0),
             TEXT,
         );
         painter.text(
@@ -1481,7 +1521,7 @@ impl MononymApp {
                 && let Some(engine) = &mut self.engine
                 && let Err(err) = engine.reset_clock()
             {
-                self.status = Some(err.to_string());
+                self.status = Some(engine_error_message(&err));
             }
             ui.label(
                 RichText::new("scroll a ring to rotate it")
@@ -1642,9 +1682,11 @@ impl MononymApp {
                                     2 => 0..=31,
                                     _ => 0..=31,
                                 };
-                                if ui
-                                    .add(egui::DragValue::new(value).range(range).speed(0.2))
-                                    .changed()
+                                if number_field(
+                                    ui,
+                                    egui::DragValue::new(value).range(range).speed(0.2),
+                                )
+                                .changed()
                                 {
                                     timing_changed = true;
                                 }
@@ -1713,14 +1755,14 @@ impl MononymApp {
                         });
                         row.col(|ui| {
                             let track = &mut self.rhythm[index];
-                            changed |= ui
-                                .add(
-                                    egui::DragValue::new(&mut track.pitch)
-                                        .speed(0.1)
-                                        .range(-24.0..=24.0)
-                                        .suffix("st"),
-                                )
-                                .changed();
+                            changed |= number_field(
+                                ui,
+                                egui::DragValue::new(&mut track.pitch)
+                                    .speed(0.1)
+                                    .range(-24.0..=24.0)
+                                    .suffix("st"),
+                            )
+                            .changed();
                         });
                         row.col(|ui| {
                             let track = &mut self.rhythm[index];
@@ -1855,8 +1897,10 @@ impl MononymApp {
 
     fn lanes_panel(&mut self, ui: &mut egui::Ui) {
         let count = self.rhythm.len().max(1);
-        let lane_height = 32.0;
-        let header = 16.0;
+        let header = 24.0;
+        // Lanes shrink to fit when there are many tracks, so the panel never
+        // grows over the track table.
+        let lane_height = ((ui.available_height() - header) / count as f32).clamp(14.0, 32.0);
         let height = header + lane_height * count as f32;
         let step_width = 22.0;
         let history = 6i64;
@@ -1968,7 +2012,7 @@ impl MononymApp {
             Stroke::new(1.5_f32, Color32::WHITE),
         );
         painter.text(
-            egui::pos2(playhead_x + 3.0, rect.top() + 1.0),
+            egui::pos2(playhead_x + 3.0, rect.top() + 12.0),
             egui::Align2::LEFT_TOP,
             "now",
             egui::FontId::proportional(9.0),
@@ -2747,6 +2791,51 @@ impl MononymApp {
         }
     }
 
+    /// Shows the status message for about 8 seconds, then clears it.
+    fn track_status(&mut self, ctx: &egui::Context) {
+        const STATUS_SECONDS: f32 = 8.0;
+        if self.status != self.status_seen {
+            self.status_seen = self.status.clone();
+            self.status_since = self.status.as_ref().map(|_| Instant::now());
+        }
+        if let Some(since) = self.status_since {
+            let elapsed = since.elapsed().as_secs_f32();
+            if elapsed >= STATUS_SECONDS {
+                self.status = None;
+                self.status_seen = None;
+                self.status_since = None;
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_secs_f32(
+                    STATUS_SECONDS - elapsed,
+                ));
+            }
+        }
+    }
+
+    /// If the sound output has gone away, stops playback and closes any take.
+    fn check_device(&mut self, ctx: &egui::Context) {
+        let lost = self
+            .engine
+            .as_ref()
+            .is_some_and(|engine| engine.device_lost());
+        if !lost || self.device_lost_handled {
+            return;
+        }
+        self.device_lost_handled = true;
+        let was_recording = self.capture.is_some();
+        self.stop_recording();
+        self.playing = false;
+        self.armed = false;
+        self.playing_take = None;
+        self.status = Some(if was_recording {
+            "The sound output was disconnected. Your recording up to that point is saved. Reconnect it and restart Mononym to keep playing.".to_string()
+        } else {
+            "The sound output was disconnected. Reconnect it and restart Mononym to keep playing."
+                .to_string()
+        });
+        ctx.request_repaint();
+    }
+
     fn toggle_record(&mut self) {
         if self.capture.is_some() {
             self.stop_recording();
@@ -2877,14 +2966,14 @@ impl MononymApp {
         }
 
         ui.label(RichText::new("Master").color(SECONDARY).size(12.0));
-        if ui
-            .add(
-                egui::DragValue::new(&mut self.master_db)
-                    .range(-24.0..=6.0)
-                    .speed(0.5)
-                    .suffix(" dB"),
-            )
-            .changed()
+        if number_field(
+            ui,
+            egui::DragValue::new(&mut self.master_db)
+                .range(-24.0..=6.0)
+                .speed(0.5)
+                .suffix(" dB"),
+        )
+        .changed()
         {
             if let Some(engine) = &mut self.engine {
                 let _ = engine.set_master_volume(self.master_db);
@@ -3533,6 +3622,19 @@ fn short_sample_names(names: &[String]) -> Vec<String> {
             }
         }
     }
+    // Only cut at a word boundary, so "Snare 01" and "Snare 02" become "01"
+    // and "02", never "1" and "2".
+    let is_boundary = |c: char| matches!(c, ' ' | '-' | '_' | '.');
+    while !prefix.is_empty() {
+        let ends_on_boundary = prefix.ends_with(is_boundary);
+        let next_is_boundary = names
+            .iter()
+            .all(|name| name[prefix.len()..].chars().next().is_none_or(is_boundary));
+        if ends_on_boundary || next_is_boundary {
+            break;
+        }
+        prefix.pop();
+    }
     names
         .iter()
         .map(|name| {
@@ -3637,8 +3739,33 @@ impl eframe::App for MononymApp {
                 self.top_bar(ui);
             });
 
+        self.check_device(ctx);
+        self.track_status(ctx);
+        if let Some(status) = self.status.clone() {
+            egui::TopBottomPanel::bottom("status")
+                .frame(
+                    egui::Frame::new()
+                        .fill(TOP_BAR)
+                        .inner_margin(egui::Margin::symmetric(12, 4)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&status).color(ERROR).size(12.0));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(egui::Button::new(RichText::new("×").size(14.0)).frame(false))
+                                .on_hover_text("Dismiss")
+                                .clicked()
+                            {
+                                self.status = None;
+                            }
+                        });
+                    });
+                });
+        }
+
         if self.view == View::Rhythm {
-            let default_height = 16.0 + 32.0 * self.rhythm.len().max(1) as f32 + 16.0;
+            let default_height = 24.0 + 32.0 * self.rhythm.len().max(1) as f32 + 16.0;
             let mut panel = egui::TopBottomPanel::bottom("lanes").frame(
                 egui::Frame::new()
                     .fill(PANEL)
@@ -3649,6 +3776,7 @@ impl eframe::App for MononymApp {
                 None => panel
                     .resizable(true)
                     .min_height(70.0)
+                    .max_height((ctx.screen_rect().height() * 0.28).max(120.0))
                     .default_height(default_height),
             };
             let response = panel.show(ctx, |ui| {
@@ -3697,14 +3825,6 @@ impl eframe::App for MononymApp {
 
         self.prompts(ctx);
         self.takes_window(ctx);
-
-        if let Some(status) = &self.status {
-            egui::TopBottomPanel::bottom("status")
-                .frame(egui::Frame::new().fill(TOP_BAR))
-                .show(ctx, |ui| {
-                    ui.label(RichText::new(status).color(ERROR).size(12.0));
-                });
-        }
     }
 }
 
@@ -3720,6 +3840,40 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| Ok(Box::new(MononymApp::new(cc)))),
     )
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::*;
+
+    fn short(names: &[&str]) -> Vec<String> {
+        let names: Vec<String> = names.iter().map(|name| name.to_string()).collect();
+        short_sample_names(&names)
+    }
+
+    #[test]
+    fn only_cuts_at_word_boundaries() {
+        assert_eq!(short(&["Snare 01", "Snare 02"]), ["01", "02"]);
+        assert_eq!(short(&["Kick-a", "Kick-b"]), ["a", "b"]);
+        assert_eq!(short(&["Kick_one", "Kick_two"]), ["one", "two"]);
+        // No shared word: leave the names alone.
+        assert_eq!(short(&["Snare", "Snore"]), ["Snare", "Snore"]);
+        assert_eq!(short(&["Hat open", "Hat shut"]), ["open", "shut"]);
+        assert_eq!(short(&["Hat", "Hat 2"]), ["Hat", "2"]);
+    }
+
+    #[test]
+    fn long_shared_prefixes_and_single_names() {
+        assert_eq!(
+            short(&[
+                "30 Strings To Tape TOM 1501 F#0",
+                "30 Strings To Tape TOM 1501 G#0"
+            ]),
+            ["F#0", "G#0"]
+        );
+        assert_eq!(short(&["Clap"]), ["Clap"]);
+        assert!(short(&[]).is_empty());
+    }
 }
 
 #[cfg(test)]

@@ -8,7 +8,7 @@ use mononym_core::tuning::{Cents, TuningSystem};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use crate::clock::Clock;
 use crate::command::{
@@ -105,6 +105,7 @@ pub struct Engine {
     rhythm: Arc<RhythmShared>,
     garbage: Consumer<Garbage>,
     sample_rate: f64,
+    device_lost: Arc<AtomicBool>,
 }
 
 impl Engine {
@@ -144,7 +145,12 @@ impl Engine {
         );
         let rhythm = processor.rhythm.shared();
 
-        let err_fn = |err: cpal::Error| eprintln!("mononym audio error: {err}");
+        let device_lost = Arc::new(AtomicBool::new(false));
+        let lost_flag = Arc::clone(&device_lost);
+        let err_fn = move |err: cpal::Error| {
+            lost_flag.store(true, Ordering::Relaxed);
+            eprintln!("mononym audio error: {err}");
+        };
         let stream = match sample_format {
             SampleFormat::F32 => build_stream::<f32>(&device, config, processor, err_fn)?,
             SampleFormat::F64 => build_stream::<f64>(&device, config, processor, err_fn)?,
@@ -165,6 +171,7 @@ impl Engine {
             rhythm,
             garbage,
             sample_rate,
+            device_lost,
         })
     }
 
@@ -176,6 +183,12 @@ impl Engine {
     /// Drops whatever the audio thread has handed back. Call once a frame.
     pub fn collect_garbage(&mut self) {
         while self.garbage.pop().is_ok() {}
+    }
+
+    /// True once the audio backend has reported an error, such as the output
+    /// device being unplugged. It never goes back to false.
+    pub fn device_lost(&self) -> bool {
+        self.device_lost.load(Ordering::Relaxed)
     }
 
     pub fn sample_rate(&self) -> f64 {
