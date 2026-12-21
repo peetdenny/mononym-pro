@@ -9,7 +9,13 @@ Mononym is built for learning and play rather than production: a way to get a fe
 
 You can record what you hear to WAV, and save everything as a project that still opens if the original sample folders move.
 
-## Running it
+## Installing on a Mac
+
+Download the latest `.dmg` from [Releases](https://github.com/peetdenny/mononym-pro/releases), open it and drag **Mononym** onto **Applications**. It runs on Apple Silicon and Intel Macs with macOS 11 or later.
+
+Mononym isn't signed with an Apple Developer ID yet, so the first time you open it macOS says it "could not verify Mononym is free of malware". Click **Done**, then open **System Settings → Privacy & Security**, scroll to Security, and click **Open Anyway** next to Mononym. After that it opens normally. (On macOS 14 or earlier, right-click the app and choose **Open** instead.)
+
+## Running it from source
 
 You need a recent stable Rust toolchain (edition 2024, Rust 1.85 or later).
 
@@ -42,6 +48,25 @@ cargo test
 ```
 
 The rules that must not break, such as keeping the audio callback free of allocation, locks and disk access, are in [CLAUDE.md](CLAUDE.md).
+
+## Cutting a release
+
+Releases are built by GitHub Actions ([`.github/workflows/macos-release.yml`](.github/workflows/macos-release.yml)) when a version tag is pushed:
+
+1. Bump `version` under `[workspace.package]` in `Cargo.toml` (for example to `0.2.0`) and run `cargo build` so `Cargo.lock` picks it up (the release build uses `--locked`, so a stale lock file fails it). Commit and merge that to `main`.
+2. Tag the merged commit and push the tag:
+
+   ```sh
+   git checkout main && git pull
+   git tag v0.2.0
+   git push origin v0.2.0
+   ```
+
+3. The workflow builds a universal `.dmg`, creates the GitHub Release for the tag and attaches it, with install notes from [`.github/release-notes.md`](.github/release-notes.md) followed by the merged pull requests. It takes about 10 to 15 minutes.
+
+The tag has to match the version in `Cargo.toml`: if you tag `v0.2.0` while `Cargo.toml` says `0.1.0`, the run fails and nothing is published. Delete the tag (`git push origin :v0.2.0 && git tag -d v0.2.0`), fix the version and tag again. The app shows the same version in its corner, with the commit it was built from.
+
+To build the `.dmg` on your own Mac without releasing, run `scripts/package-macos.sh`; it lands in `dist/`.
 
 ## Licence
 

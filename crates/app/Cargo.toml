@@ -11,8 +11,8 @@ directories = "6.0.0"
 eframe = "0.32.3"
 egui_extras = "0.32.3"
 hound = "3.5.1"
-mononym-core = { version = "0.1.0", path = "../core" }
-mononym-engine = { version = "0.1.0", path = "../engine" }
+mononym-core = { path = "../core" }
+mononym-engine = { path = "../engine" }
 rfd = "0.17.2"
 ron = "0.12.3"
 serde = { version = "1.0.230", features = ["derive"] }

@@ -30,4 +30,6 @@ These were optional or "if cheap" in the specs. Check the code before treating t
 - **Count-in** before recording starts.
 - **"Reopen last project on launch"** setting.
 - **Project thumbnails** in Open Recent, showing the rings.
- 
+- **Signed Mac releases:** sign with an Apple Developer ID ($99 a year) and notarise in the release workflow, so the app opens with a double-click. Worth it once someone outside the family downloads it.
+- **Windows and Linux downloads** from the same release workflow.
+- **CI on pull requests:** run `cargo fmt --check`, `cargo clippy` and `cargo test` on every PR, not only locally.
