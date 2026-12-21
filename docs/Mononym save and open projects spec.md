@@ -31,7 +31,7 @@ The rule: anything that changes what you hear, plus the view you were looking at
 | Tuning | The selected tuning (e.g. 19-EDO): its identifier, its full definition (divisions or ratios) and its root frequency. On open, a valid definition wins over the identifier, so a piece reopens exactly as written even if the built-ins change or it was never one of them; a tuning that isn't a built-in shows in the Tuning menu as its own entry. An invalid definition (0 or more than 72 degrees, ratios outside 1/1 to 2/1 or without 1/1, a root outside 20–2000 Hz) falls back on the identifier, then on 19-EDO |
 | Rhythm panel | Step length |
 | Each Rhythm track | Name, colour, steps, hits, rotation, offset, sample, level, pitch, mute, solo, and order in the list |
-| Each piano roll | Name, colour, voice, steps, new note length, and every note: start step, length and pitch |
+| Each piano roll | Name, colour, voice (a waveform, or `sample`), the roll's sample and its root note (kept while a waveform plays, so switching back finds it), steps, new note length, and every note: start step, length and pitch |
 | Samples | A copy of every sample any track or roll uses (see Samples) |
 | View | Rhythm or Rolls tab, selected track, size of the lanes panel |
 
@@ -54,7 +54,7 @@ Robot Funk.mononym/
   recovery.ron         autosave copy, only while there are unsaved changes
 ```
 
-- **Format:** RON via `serde` and the `ron` crate, pretty-printed so it can be read and diffed. It starts with `version: 1`.
+- **Format:** RON via `serde` and the `ron` crate, pretty-printed so it can be read and diffed. It starts with `version: 2`. Version 2 added sampled roll voices (`sample` and `root_note` on each roll); `migrate_v1_to_v2` has nothing to change, because the defaults (no sample, root C4) describe a version 1 roll. The bump is there so an older Mononym refuses the file instead of playing sampled rolls as sine.
 - **Sample references** in `project.ron` are paths relative to the project folder (`samples/Snap Clean Vinyl 01.wav`), never absolute paths.
 - **Safe writes:** write `project.ron.tmp`, flush it, then rename it over `project.ron`. A crash mid-save must never leave a half-written project.
 - **Versioning:** when a later version of the format changes, bump `version` and add a `migrate_v1_to_v2` function. Opening an older file migrates it in memory; saving writes the current version. A file with a higher version than the app understands is refused with a message (see Errors), never half-loaded.

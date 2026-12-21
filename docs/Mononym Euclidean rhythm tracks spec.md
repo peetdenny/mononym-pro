@@ -179,7 +179,7 @@ The Rhythm panel replaces the sample grid at the bottom of the window. It uses t
    - Centre: `k/n` in 22 px bold; underneath, `r2 +1` in 11 px monospace, shown only when not zero.
    - Scrolling the mouse wheel over the ring changes rotation.
 4. Four `DragValue`s in a row labelled N, K, R, +O (9 px bold caps above each box).
-5. Sample row: ▶ audition button, then a combo showing the short sample name in bold and the bank name dimmed.
+5. Sample row: a combo showing the short sample name in bold and the bank name dimmed. As built, the audition ▶ sits on each entry inside the menu rather than beside the combo, so any sample can be heard before it's chosen (see the piano roll sampler spec, Audition).
 6. Bottom row: VEL as a thin bar in the track colour (drag to set) and PITCH as a `DragValue` in semitones (`-3.5`).
 
 A muted card draws its colours at 30% opacity and keeps its text readable.

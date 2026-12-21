@@ -11,7 +11,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-pub const PROJECT_VERSION: u32 = 1;
+/// Version 2 added sampled roll voices (`Roll::sample` and `root_note`).
+pub const PROJECT_VERSION: u32 = 2;
 pub const PROJECT_FILE: &str = "project.ron";
 pub const RECOVERY_FILE: &str = "recovery.ron";
 pub const SAMPLES_DIR: &str = "samples";
@@ -216,7 +217,13 @@ impl Default for RhythmTrack {
 pub struct Roll {
     pub name: String,
     pub colour: usize,
+    /// A waveform id such as "sine", or "sample" to play `sample`.
     pub voice: String,
+    /// The roll's sample, by name in `Project::samples`. Kept while the
+    /// roll plays a waveform, so switching back finds it again.
+    pub sample: Option<String>,
+    /// The pitch the sample was recorded at, as a MIDI note (60 = C4).
+    pub root_note: u8,
     pub steps: u32,
     pub note_length: u8,
     pub notes: Vec<RollNote>,
@@ -228,12 +235,19 @@ impl Default for Roll {
             name: "Roll".to_string(),
             colour: 0,
             voice: "sine".to_string(),
+            sample: None,
+            root_note: DEFAULT_ROOT_NOTE,
             steps: 16,
             note_length: 2,
             notes: Vec::new(),
         }
     }
 }
+
+/// C4, which is degree 0 of every built-in tuning.
+pub const DEFAULT_ROOT_NOTE: u8 = 60;
+/// Root notes run from C1 to C8.
+pub const ROOT_NOTE_RANGE: std::ops::RangeInclusive<u8> = 24..=108;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RollNote {
@@ -318,7 +332,9 @@ impl Project {
 
     /// Projects from before a format bump are migrated in memory.
     pub fn migrated(mut self) -> Self {
-        // version 1 is the current format; future migrations go here.
+        if self.version < 2 {
+            self = migrate_v1_to_v2(self);
+        }
         self.version = PROJECT_VERSION;
         self
     }
@@ -347,6 +363,9 @@ impl Project {
         for roll in &mut self.rolls {
             roll.steps = roll.steps.clamp(1, 64);
             roll.note_length = roll.note_length.clamp(1, 16);
+            roll.root_note = roll
+                .root_note
+                .clamp(*ROOT_NOTE_RANGE.start(), *ROOT_NOTE_RANGE.end());
             roll.notes.retain(|note| note.start < 64);
             for note in &mut roll.notes {
                 note.length = note.length.max(1);
@@ -367,6 +386,14 @@ impl Project {
         b.samples.clear();
         a == b
     }
+}
+
+/// Version 1 had no sampled roll voices. Its rolls only played waveforms,
+/// which the defaults for the new fields (no sample, root C4) already
+/// describe, so nothing changes; the bump stops an older Mononym from
+/// quietly playing a sampled roll as a sine.
+fn migrate_v1_to_v2(project: Project) -> Project {
+    project
 }
 
 /// Writes `contents` to `path` via a temporary file and a rename, so a crash
@@ -610,6 +637,8 @@ mod tests {
                     name: "Lead".to_string(),
                     colour: 1,
                     voice: "saw".to_string(),
+                    sample: None,
+                    root_note: DEFAULT_ROOT_NOTE,
                     steps: 16,
                     note_length: 3,
                     notes: vec![
@@ -630,7 +659,9 @@ mod tests {
                 Roll {
                     name: "Bass".to_string(),
                     colour: 2,
-                    voice: "triangle".to_string(),
+                    voice: "sample".to_string(),
+                    sample: Some("Pluck".to_string()),
+                    root_note: 57,
                     steps: 12,
                     note_length: 1,
                     notes: vec![RollNote {
@@ -672,6 +703,37 @@ mod tests {
         save_project(&mut project, &dir, &[], &[]).unwrap();
         assert_eq!(load_project(&dir).unwrap(), project);
         std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_version_1_project_opens_with_waveform_rolls() {
+        let text = "(version: 1, rolls: [(name: \"Lead\", voice: \"saw\")])";
+        let project = Project::from_ron(text).unwrap().migrated();
+        assert_eq!(project.version, PROJECT_VERSION);
+        let roll = &project.rolls[0];
+        assert_eq!(roll.voice, "saw");
+        assert_eq!(roll.sample, None);
+        assert_eq!(roll.root_note, DEFAULT_ROOT_NOTE);
+    }
+
+    #[test]
+    fn root_notes_are_clamped() {
+        let project = Project {
+            rolls: vec![
+                Roll {
+                    root_note: 0,
+                    ..Roll::default()
+                },
+                Roll {
+                    root_note: 200,
+                    ..Roll::default()
+                },
+            ],
+            ..Project::default()
+        }
+        .validated();
+        assert_eq!(project.rolls[0].root_note, *ROOT_NOTE_RANGE.start());
+        assert_eq!(project.rolls[1].root_note, *ROOT_NOTE_RANGE.end());
     }
 
     #[test]

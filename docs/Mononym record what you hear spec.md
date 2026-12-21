@@ -47,7 +47,7 @@ A Record button captures Mononym’s final stereo output to a WAV file while you
 
 Capture the final mix in the audio callback, hand it to a writer thread through a lock-free buffer, and write the WAV there. The audio thread never touches the disk, allocates memory or takes a lock.
 
-1. **Capture point:** in the output callback, after the master mix is complete and just before it’s handed to the device. Whatever comes out of the speakers is exactly what gets recorded.
+1. **Capture point:** in the output callback, after the master mix is complete and just before it’s handed to the device. Whatever comes out of the speakers is exactly what gets recorded, with one exception: sample auditions (▶ in a sample menu) are heard and metered but left out of the take, so picking a sound mid-performance doesn't end up in the recording.
 2. **Hand-off:** push the interleaved stereo `f32` samples into a single-producer, single-consumer ring buffer (`rtrb` crate), created when recording starts. Size it for 2 seconds of audio (about 192,000 samples at 48 kHz stereo).
 3. **Writer thread:** a dedicated thread drains the buffer every 20 ms or so and writes with the `hound` crate. It also measures the output level for the tail detection and the meter.
 4. **Overflow:** if the buffer is ever full, the callback drops that block rather than waiting, and increments an atomic counter. A take with any dropped blocks is marked “may have gaps” in the takes list. This should never happen in normal use.

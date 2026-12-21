@@ -9,17 +9,18 @@ mod tuning_choice;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 use egui::{Color32, RichText, Stroke};
 use egui_extras::{Column, Size, StripBuilder, TableBuilder};
 
 use mononym_core::euclid::{self, EuclidTrack, MAX_EUCLID_TRACKS};
-use mononym_core::tuning::TuningSystem;
+use mononym_core::tuning::{Cents, TuningSystem};
 use mononym_engine::{
     Engine, MAX_RHYTHM, MAX_STEPS, MAX_TRACKS, NoteEvent, PPQ, Phase, RHYTHM_STEP_LENGTHS,
-    RhythmShared, RhythmTrackParams, RhythmUpdate, SampleData, Take, TrackNotes, Waveform, dbfs,
+    RhythmShared, RhythmTrackParams, RhythmUpdate, SampleData, Take, TrackNotes, TrackVoice,
+    Waveform, dbfs,
 };
 use project::{
     PROJECT_VERSION, Project, ProjectView, RhythmSettings, Roll, RollNote, SampleToStore,
@@ -167,8 +168,88 @@ struct RollTrackState {
     colour: usize,
     notes: Vec<NoteEvent>,
     waveform: Waveform,
+    /// Plays `sample` instead of `waveform`. Both are kept, so switching
+    /// back and forth loses neither.
+    sampled: bool,
+    sample: Option<String>,
+    /// The pitch the sample was recorded at, as a MIDI note.
+    root_note: u8,
     steps: u32,
     note_length: u8,
+}
+
+impl RollTrackState {
+    fn new(name: &str, colour: usize, waveform: Waveform, note_length: u8) -> Self {
+        Self {
+            name: name.to_string(),
+            colour,
+            notes: Vec::new(),
+            waveform,
+            sampled: false,
+            sample: None,
+            root_note: project::DEFAULT_ROOT_NOTE,
+            steps: 16,
+            note_length,
+        }
+    }
+
+    fn voice(&self, registry: &SampleRegistry) -> TrackVoice {
+        if self.sampled {
+            TrackVoice::Sample {
+                id: self
+                    .sample
+                    .as_deref()
+                    .and_then(|name| registry.playable_id(name)),
+                root: Cents::from_midi_note(f64::from(self.root_note)),
+            }
+        } else {
+            TrackVoice::Synth(self.waveform)
+        }
+    }
+}
+
+/// Reads a note name such as "C4", "f#3", "Bb2" or "C♯4", or a MIDI number.
+fn parse_note_name(text: &str) -> Option<u8> {
+    let text = text.trim();
+    if let Ok(number) = text.parse::<u8>() {
+        return Some(number);
+    }
+    let mut chars = text.chars();
+    let letter = chars.next()?.to_ascii_uppercase();
+    let mut semitone: i32 = match letter {
+        'C' => 0,
+        'D' => 2,
+        'E' => 4,
+        'F' => 5,
+        'G' => 7,
+        'A' => 9,
+        'B' => 11,
+        _ => return None,
+    };
+    let rest = chars.as_str();
+    let rest = if let Some(rest) = rest.strip_prefix(['#', '♯']) {
+        semitone += 1;
+        rest
+    } else if let Some(rest) = rest.strip_prefix(['b', '♭']) {
+        semitone -= 1;
+        rest
+    } else {
+        rest
+    };
+    let octave: i32 = rest.trim().parse().ok()?;
+    u8::try_from((octave + 1) * 12 + semitone).ok()
+}
+
+/// The voice id a sampled roll saves as.
+const SAMPLE_VOICE_ID: &str = "sample";
+
+/// A MIDI note as a name, e.g. 60 is "C4" and 61 "C♯4".
+fn note_name(note: u8) -> String {
+    const NAMES: [&str; 12] = [
+        "C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B",
+    ];
+    let octave = i32::from(note) / 12 - 1;
+    format!("{}{octave}", NAMES[usize::from(note % 12)])
 }
 
 #[derive(Clone, Copy)]
@@ -287,10 +368,95 @@ impl EuclidTrackState {
 }
 
 /// A choice from a track's sample menu.
+#[derive(Clone, Debug, PartialEq)]
 enum SamplePick {
     None,
     Bank(usize),
     Project(String),
+}
+
+/// What every sample menu lists this frame.
+struct SampleMenuItems {
+    /// Short names of the browsed bank's samples.
+    bank: Vec<String>,
+    /// Project samples not in the browsed bank: (name, label).
+    project: Vec<(String, String)>,
+    /// Samples tracks use whose audio couldn't be found.
+    missing: Vec<String>,
+    /// The sample being auditioned, if one still is.
+    auditioning: Option<SamplePick>,
+}
+
+/// What the person did in a sample menu.
+#[derive(Default)]
+struct SampleMenuOutcome {
+    pick: Option<SamplePick>,
+    /// ▶ or ■ was clicked on this entry.
+    audition: Option<SamplePick>,
+    open: bool,
+}
+
+/// A sample menu: each entry has a ▶ that auditions it without closing the
+/// menu, and clicking the name chooses it. `current` is the chosen sample's
+/// name and `label` how it's shown.
+fn sample_menu(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    width: f32,
+    current: Option<&str>,
+    label: Option<&str>,
+    items: &SampleMenuItems,
+) -> SampleMenuOutcome {
+    let missing = current.is_some_and(|name| items.missing.iter().any(|m| m == name));
+    let selected_text = match label {
+        None => RichText::new("None").size(12.0),
+        Some(label) if missing => RichText::new(format!("{label} (missing)"))
+            .size(12.0)
+            .color(PLAYHEAD),
+        Some(label) => RichText::new(label).size(12.0),
+    };
+    let mut outcome = SampleMenuOutcome::default();
+    let response = egui::ComboBox::from_id_salt(id_salt)
+        .selected_text(selected_text)
+        .width(width)
+        .truncate()
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show_ui(ui, |ui| {
+            if ui.selectable_label(current.is_none(), "None").clicked() {
+                outcome.pick = Some(SamplePick::None);
+                ui.close();
+            }
+            let mut entry = |ui: &mut egui::Ui, pick: SamplePick, text: &str, chosen: bool| {
+                ui.horizontal(|ui| {
+                    let playing = items.auditioning.as_ref() == Some(&pick);
+                    if ui
+                        .small_button(if playing { "■" } else { "▶" })
+                        .on_hover_text(if playing { "Stop" } else { "Listen" })
+                        .clicked()
+                    {
+                        outcome.audition = Some(pick.clone());
+                    }
+                    if ui.selectable_label(chosen, text).clicked() {
+                        outcome.pick = Some(pick);
+                        ui.close();
+                    }
+                });
+            };
+            for (index, text) in items.bank.iter().enumerate() {
+                let chosen = current.is_some() && label == Some(text.as_str());
+                entry(ui, SamplePick::Bank(index), text, chosen);
+            }
+            if !items.project.is_empty() {
+                ui.separator();
+                ui.label(RichText::new("In this project").color(SECONDARY).size(11.0));
+                for (name, text) in &items.project {
+                    let chosen = current == Some(name.as_str());
+                    entry(ui, SamplePick::Project(name.clone()), text, chosen);
+                }
+            }
+        });
+    outcome.open = response.inner.is_some();
+    outcome
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -347,6 +513,11 @@ struct MononymApp {
     bank_samples: Vec<Arc<SampleData>>,
     bank_short_names: Vec<String>,
     registry: SampleRegistry,
+    /// The sample being auditioned and when it will have finished.
+    audition: Option<(SamplePick, Instant)>,
+    /// Whether a sample menu was open last frame; closing them all stops
+    /// the audition.
+    sample_menu_open: bool,
     rhythm_state: Arc<RhythmShared>,
     scroll_accum: f32,
 
@@ -408,22 +579,8 @@ impl MononymApp {
             bpm: 120.0,
             tuning: Tuning::default(),
             rolls: vec![
-                RollTrackState {
-                    name: "Roll 1".to_string(),
-                    colour: 0,
-                    notes: Vec::new(),
-                    waveform: Waveform::Sine,
-                    steps: 16,
-                    note_length: 2,
-                },
-                RollTrackState {
-                    name: "Roll 2".to_string(),
-                    colour: 1,
-                    notes: Vec::new(),
-                    waveform: Waveform::Triangle,
-                    steps: 16,
-                    note_length: 1,
-                },
+                RollTrackState::new("Roll 1", 0, Waveform::Sine, 2),
+                RollTrackState::new("Roll 2", 1, Waveform::Triangle, 1),
             ],
             current_step: [None; MAX_TRACKS],
             drag: None,
@@ -433,6 +590,8 @@ impl MononymApp {
             bank_samples: Vec::new(),
             bank_short_names: Vec::new(),
             registry: SampleRegistry::default(),
+            audition: None,
+            sample_menu_open: false,
             rhythm_state: Arc::new(RhythmShared::default()),
             scroll_accum: 0.0,
             rhythm: vec![
@@ -676,10 +835,20 @@ impl MononymApp {
         }
     }
 
+    /// Sends every roll's voice again, after a sample became playable or
+    /// went away.
+    fn push_all_voices(&mut self) {
+        for track in 0..self.rolls.len() {
+            self.push_voice(track);
+        }
+    }
+
     fn push_voice(&mut self, track: usize) {
-        let waveform = self.rolls[track].waveform;
+        let Some(voice) = self.rolls.get(track).map(|roll| roll.voice(&self.registry)) else {
+            return;
+        };
         if let Some(engine) = &mut self.engine
-            && let Err(err) = engine.set_track_voice(track, waveform)
+            && let Err(err) = engine.set_track_voice(track, voice)
         {
             self.status = Some(engine_error_message(&err));
         }
@@ -704,20 +873,32 @@ impl MononymApp {
             );
             ui.label("Voice");
             let mut changed = false;
+            let roll = &mut self.rolls[track];
             egui::ComboBox::from_id_salt(("voice", track))
-                .selected_text(self.rolls[track].waveform.label())
+                .selected_text(if roll.sampled {
+                    "Sample"
+                } else {
+                    roll.waveform.label()
+                })
                 .truncate()
                 .show_ui(ui, |ui| {
                     for waveform in Waveform::ALL {
-                        changed |= ui
-                            .selectable_value(
-                                &mut self.rolls[track].waveform,
-                                waveform,
-                                waveform.label(),
-                            )
-                            .changed();
+                        let chosen = !roll.sampled && roll.waveform == waveform;
+                        if ui.selectable_label(chosen, waveform.label()).clicked() {
+                            roll.waveform = waveform;
+                            roll.sampled = false;
+                            changed = true;
+                        }
+                    }
+                    ui.separator();
+                    if ui.selectable_label(roll.sampled, "Sample").clicked() && !roll.sampled {
+                        roll.sampled = true;
+                        changed = true;
                     }
                 });
+            if self.rolls[track].sampled {
+                changed |= self.roll_sample_controls(ui, track);
+            }
             if changed {
                 self.push_voice(track);
             }
@@ -739,6 +920,46 @@ impl MononymApp {
                 egui::DragValue::new(&mut self.rolls[track].note_length).range(1..=16),
             );
         });
+    }
+
+    /// The sample menu and root note of a sampled roll. Returns whether
+    /// the voice changed.
+    fn roll_sample_controls(&mut self, ui: &mut egui::Ui, track: usize) -> bool {
+        let menu_items = self.sample_menu_items();
+        let current = self.rolls[track].sample.clone();
+        let label = current.as_deref().map(|name| self.sample_label(name));
+        let outcome = sample_menu(
+            ui,
+            ("roll_sample", track),
+            120.0,
+            current.as_deref(),
+            label.as_deref(),
+            &menu_items,
+        );
+        self.sample_menu_open |= outcome.open;
+        if let Some(choice) = outcome.audition {
+            self.toggle_audition(choice);
+        }
+        let mut changed = false;
+        if let Some(choice) = outcome.pick
+            && let Some(name) = self.resolve_pick(choice)
+        {
+            self.rolls[track].sample = name;
+            changed = true;
+        }
+        ui.label("Root");
+        let root = &mut self.rolls[track].root_note;
+        changed |= number_field(
+            ui,
+            egui::DragValue::new(root)
+                .range(project::ROOT_NOTE_RANGE)
+                .speed(0.1)
+                .custom_formatter(|value, _| note_name(value as u8))
+                .custom_parser(|text| parse_note_name(text).map(f64::from)),
+        )
+        .on_hover_text("The note the sample plays at its own speed")
+        .changed();
+        changed
     }
 
     fn roll_range(&self) -> (i32, i32) {
@@ -1127,6 +1348,7 @@ impl MononymApp {
             .rhythm
             .iter()
             .filter_map(|track| track.sample.clone())
+            .chain(self.rolls.iter().filter_map(|roll| roll.sample.clone()))
             .collect();
         used.sort();
         used.dedup();
@@ -1164,6 +1386,91 @@ impl MononymApp {
             }
         }
         Some(registered.name)
+    }
+
+    /// What the sample menus list this frame.
+    fn sample_menu_items(&self) -> SampleMenuItems {
+        // Project samples not in the browsed bank, so a track can go back to one.
+        let project = self
+            .registry
+            .entries()
+            .iter()
+            .filter(|entry| entry.data.is_some())
+            .filter(|entry| {
+                !self
+                    .bank_samples
+                    .iter()
+                    .any(|sample| sample.source.is_some() && sample.source == entry.source)
+            })
+            .map(|entry| (entry.name.clone(), entry.name.clone()))
+            .collect();
+        SampleMenuItems {
+            bank: self.bank_short_names.clone(),
+            project,
+            missing: self.missing_samples(),
+            auditioning: self
+                .audition
+                .as_ref()
+                .filter(|(_, until)| Instant::now() < *until)
+                .map(|(pick, _)| pick.clone()),
+        }
+    }
+
+    /// Turns a menu choice into the sample name a track should use,
+    /// registering a bank sample on first use. `None` if it couldn't be
+    /// added (the reason is in the status bar).
+    fn resolve_pick(&mut self, choice: SamplePick) -> Option<Option<String>> {
+        match choice {
+            SamplePick::None => Some(None),
+            SamplePick::Project(name) => Some(Some(name)),
+            SamplePick::Bank(index) => self
+                .bank_samples
+                .get(index)
+                .cloned()
+                .and_then(|data| self.register_sample(data))
+                .map(Some),
+        }
+    }
+
+    fn pick_data(&self, pick: &SamplePick) -> Option<Arc<SampleData>> {
+        match pick {
+            SamplePick::None => None,
+            SamplePick::Bank(index) => self.bank_samples.get(*index).cloned(),
+            SamplePick::Project(name) => {
+                self.registry.get(name).and_then(|entry| entry.data.clone())
+            }
+        }
+    }
+
+    /// Plays a sample from a menu so it can be heard before it's chosen, or
+    /// stops it if it's the one already playing.
+    fn toggle_audition(&mut self, pick: SamplePick) {
+        let playing = self
+            .audition
+            .as_ref()
+            .is_some_and(|(current, until)| *current == pick && Instant::now() < *until);
+        if playing {
+            self.stop_audition();
+            return;
+        }
+        let Some(data) = self.pick_data(&pick) else {
+            return;
+        };
+        let until = Instant::now() + Duration::from_secs_f32(data.seconds().max(0.0));
+        if let Some(engine) = &mut self.engine {
+            match engine.preview(data) {
+                Ok(()) => self.audition = Some((pick, until)),
+                Err(err) => self.status = Some(engine_error_message(&err)),
+            }
+        }
+    }
+
+    fn stop_audition(&mut self) {
+        if self.audition.take().is_some()
+            && let Some(engine) = &mut self.engine
+        {
+            let _ = engine.stop_preview();
+        }
     }
 
     /// The short label for a registered sample: its name in the browsed
@@ -1540,22 +1847,9 @@ impl MononymApp {
         let mut changed = false;
         let mut delete_requested = None;
         let selected = self.selected_track;
-        let bank_names = self.bank_short_names.clone();
-        let missing_samples = self.missing_samples();
-        // Project samples not in the browsed bank, so a track can go back to one.
-        let project_samples: Vec<(String, String)> = self
-            .registry
-            .entries()
-            .iter()
-            .filter(|entry| entry.data.is_some())
-            .filter(|entry| {
-                !self
-                    .bank_samples
-                    .iter()
-                    .any(|sample| sample.source.is_some() && sample.source == entry.source)
-            })
-            .map(|entry| (entry.name.clone(), entry.name.clone()))
-            .collect();
+        let menu_items = self.sample_menu_items();
+        let mut audition = None;
+        let mut menu_open = false;
         let labels: Vec<Option<String>> = self
             .rhythm
             .iter()
@@ -1692,57 +1986,22 @@ impl MononymApp {
 
                         row.col(|ui| {
                             let track = &self.rhythm[index];
-                            let missing = track
-                                .sample
-                                .as_ref()
-                                .is_some_and(|name| missing_samples.contains(name));
                             let track_label = labels.get(index).cloned().flatten();
-                            let selected_text = match &track_label {
-                                None => RichText::new("None").size(12.0),
-                                Some(label) if missing => {
-                                    RichText::new(format!("{label} (missing)"))
-                                        .size(12.0)
-                                        .color(PLAYHEAD)
-                                }
-                                Some(label) => RichText::new(label).size(12.0),
-                            };
-                            egui::ComboBox::from_id_salt(("row_sample", index))
-                                .selected_text(selected_text)
-                                .width(140.0)
-                                .truncate()
-                                .show_ui(ui, |ui| {
-                                    if ui
-                                        .selectable_label(track.sample.is_none(), "None")
-                                        .clicked()
-                                    {
-                                        pick = Some((index, SamplePick::None));
-                                    }
-                                    for (bank_index, label) in bank_names.iter().enumerate() {
-                                        let current = track_label.as_deref()
-                                            == Some(label.as_str())
-                                            && track.sample.is_some();
-                                        if ui.selectable_label(current, label).clicked() {
-                                            pick = Some((index, SamplePick::Bank(bank_index)));
-                                        }
-                                    }
-                                    if !project_samples.is_empty() {
-                                        ui.separator();
-                                        ui.label(
-                                            RichText::new("In this project")
-                                                .color(SECONDARY)
-                                                .size(11.0),
-                                        );
-                                        for (name, label) in &project_samples {
-                                            let current = track.sample.as_ref() == Some(name);
-                                            if ui.selectable_label(current, label).clicked() {
-                                                pick = Some((
-                                                    index,
-                                                    SamplePick::Project(name.clone()),
-                                                ));
-                                            }
-                                        }
-                                    }
-                                });
+                            let outcome = sample_menu(
+                                ui,
+                                ("row_sample", index),
+                                140.0,
+                                track.sample.as_deref(),
+                                track_label.as_deref(),
+                                &menu_items,
+                            );
+                            if let Some(choice) = outcome.pick {
+                                pick = Some((index, choice));
+                            }
+                            if outcome.audition.is_some() {
+                                audition = outcome.audition;
+                            }
+                            menu_open |= outcome.open;
                         });
                         row.col(|ui| {
                             let track = &mut self.rhythm[index];
@@ -1826,18 +2085,12 @@ impl MononymApp {
                 }
             });
 
+        self.sample_menu_open |= menu_open;
+        if let Some(choice) = audition {
+            self.toggle_audition(choice);
+        }
         if let Some((index, choice)) = pick {
-            let name = match choice {
-                SamplePick::None => Some(None),
-                SamplePick::Project(name) => Some(Some(name)),
-                SamplePick::Bank(bank_index) => self
-                    .bank_samples
-                    .get(bank_index)
-                    .cloned()
-                    .and_then(|data| self.register_sample(data))
-                    .map(Some),
-            };
-            if let Some(name) = name
+            if let Some(name) = self.resolve_pick(choice)
                 && let Some(track) = self.rhythm.get_mut(index)
             {
                 track.sample = name;
@@ -2078,7 +2331,13 @@ impl MononymApp {
                 .map(|roll| Roll {
                     name: roll.name.clone(),
                     colour: roll.colour,
-                    voice: waveform_id(roll.waveform),
+                    voice: if roll.sampled {
+                        SAMPLE_VOICE_ID.to_string()
+                    } else {
+                        waveform_id(roll.waveform)
+                    },
+                    sample: roll.sample.clone(),
+                    root_note: roll.root_note,
                     steps: roll.steps,
                     note_length: roll.note_length,
                     notes: roll
@@ -2158,6 +2417,9 @@ impl MononymApp {
                     })
                     .collect(),
                 waveform: waveform_from_id(&roll.voice),
+                sampled: roll.voice == SAMPLE_VOICE_ID,
+                sample: roll.sample.clone(),
+                root_note: roll.root_note,
                 steps: roll.steps,
                 note_length: roll.note_length,
             })
@@ -2680,6 +2942,7 @@ impl MononymApp {
         if found > 0 {
             // Tracks that were silent can now play their sample.
             self.push_rhythm();
+            self.push_all_voices();
         }
         let still_missing = self.missing_samples().len();
         self.status = Some(match (found, still_missing) {
@@ -2712,7 +2975,7 @@ fn default_project() -> Project {
             voice: "sine".to_string(),
             steps: 16,
             note_length: 2,
-            notes: Vec::new(),
+            ..Roll::default()
         },
         Roll {
             name: "Roll 2".to_string(),
@@ -2720,7 +2983,7 @@ fn default_project() -> Project {
             voice: "triangle".to_string(),
             steps: 16,
             note_length: 1,
-            notes: Vec::new(),
+            ..Roll::default()
         },
     ];
     project
@@ -3677,6 +3940,13 @@ impl eframe::App for MononymApp {
             }
         }
         self.current_step = steps;
+        if !std::mem::take(&mut self.sample_menu_open) {
+            // Every sample menu has closed: the audition stops with it.
+            self.stop_audition();
+        }
+        if self.audition.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
         self.shortcuts(ctx);
         self.autosave_if_due();
         self.poll_capture();
@@ -3989,5 +4259,67 @@ mod take_tests {
             b"hello this is not a riff file at all"
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod roll_voice_tests {
+    use super::*;
+
+    #[test]
+    fn note_names_round_trip() {
+        assert_eq!(note_name(60), "C4");
+        assert_eq!(note_name(61), "C♯4");
+        assert_eq!(note_name(57), "A3");
+        assert_eq!(note_name(24), "C1");
+        for note in project::ROOT_NOTE_RANGE {
+            assert_eq!(parse_note_name(&note_name(note)), Some(note));
+        }
+    }
+
+    #[test]
+    fn typed_note_names_are_read() {
+        assert_eq!(parse_note_name("c4"), Some(60));
+        assert_eq!(parse_note_name("F#3"), Some(54));
+        assert_eq!(parse_note_name("Bb2"), Some(46));
+        assert_eq!(parse_note_name(" A4 "), Some(69));
+        assert_eq!(parse_note_name("72"), Some(72));
+        assert_eq!(parse_note_name("H2"), None);
+        assert_eq!(parse_note_name("C"), None);
+        assert_eq!(parse_note_name(""), None);
+    }
+
+    #[test]
+    fn a_sampled_roll_plays_its_registered_sample_at_its_root() {
+        let mut registry = SampleRegistry::default();
+        let data = Arc::new(SampleData {
+            name: "Pluck".to_string(),
+            samples: Arc::new(vec![0.5; 16]),
+            sample_rate: 48_000,
+            source: None,
+        });
+        let (registered, _) = registry.register(data, None, &[]).unwrap();
+        let mut roll = RollTrackState::new("Roll 1", 0, Waveform::Saw, 2);
+        assert_eq!(roll.voice(&registry), TrackVoice::Synth(Waveform::Saw));
+
+        roll.sampled = true;
+        roll.root_note = 57;
+        // No sample chosen yet: silent, not a sine.
+        assert!(matches!(
+            roll.voice(&registry),
+            TrackVoice::Sample { id: None, .. }
+        ));
+        roll.sample = Some(registered.name.clone());
+        let id = registry.playable_id(&registered.name);
+        assert_eq!(
+            roll.voice(&registry),
+            TrackVoice::Sample {
+                id,
+                root: Cents::from_midi_note(57.0),
+            }
+        );
+        // Switching back keeps the waveform it had.
+        roll.sampled = false;
+        assert_eq!(roll.voice(&registry), TrackVoice::Synth(Waveform::Saw));
     }
 }
