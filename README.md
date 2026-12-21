@@ -45,4 +45,4 @@ The rules that must not break, such as keeping the audio callback free of alloca
 
 ## Licence
 
-MIT
+Mononym is free software, released under the [GNU General Public License, version 3 or later](LICENSE) (`GPL-3.0-or-later`). You can use, study, change and share it, including commercially, but anyone who distributes a modified version must release its source under the same licence.
