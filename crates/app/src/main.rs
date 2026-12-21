@@ -21,11 +21,11 @@ use mononym_core::euclid::{self, EuclidTrack, MAX_EUCLID_TRACKS};
 use mononym_core::tuning::{Cents, TuningSystem};
 use mononym_engine::{
     Clip, Engine, LaneParams, MAX_CLIPS, MAX_RHYTHM, MAX_STEPS, MAX_TRACKS, NoteEvent, PPQ, Phase,
-    Queued, RHYTHM_STEP_LENGTHS, RhythmShared, RhythmUpdate, SampleData, Take, TrackNotes,
-    TrackVoice, Waveform, dbfs,
+    Queued, RHYTHM_STEP_LENGTHS, RhythmShared, RhythmUpdate, RollMix, RollShared, SampleData, Take,
+    TrackNotes, TrackVoice, Waveform, dbfs,
 };
 use project::{
-    PROJECT_VERSION, Project, ProjectView, RhythmSettings, Roll, RollNote, SampleToStore,
+    PROJECT_VERSION, Project, ProjectView, RhythmSettings, Roll, RollClip, RollNote, SampleToStore,
 };
 use registry::SampleRegistry;
 use timeline::Cycle;
@@ -175,10 +175,42 @@ fn install_fonts(ctx: &egui::Context) {
 
 // ------------------------------------------------------------------ rolls
 
+/// One roll clip: its length in 16th steps and its notes.
+#[derive(Clone, Debug, PartialEq)]
+struct RollClipState {
+    steps: u32,
+    notes: Vec<NoteEvent>,
+}
+
+impl Default for RollClipState {
+    fn default() -> Self {
+        Self {
+            steps: 16,
+            notes: Vec::new(),
+        }
+    }
+}
+
+impl RollClipState {
+    fn engine_notes(&self) -> TrackNotes {
+        TrackNotes::from_notes(self.steps as usize, &self.notes)
+    }
+}
+
 struct RollTrackState {
     name: String,
     colour: usize,
-    notes: Vec<NoteEvent>,
+    /// The roll's clips; the editor shows `selected`.
+    clips: [Option<RollClipState>; MAX_CLIPS],
+    clip_names: [Option<String>; MAX_CLIPS],
+    selected: usize,
+    /// The slot last launched: playing, or starting on the next bar.
+    launched: Option<usize>,
+    /// Entry n is this roll's choice in scene n: a clip slot, or `None`.
+    scene_clips: [Option<usize>; MAX_CLIPS],
+    level: f32,
+    muted: bool,
+    soloed: bool,
     waveform: Waveform,
     /// Plays `sample` instead of `waveform`. Both are kept, so switching
     /// back and forth loses neither.
@@ -186,22 +218,115 @@ struct RollTrackState {
     sample: Option<String>,
     /// The pitch the sample was recorded at, as a MIDI note.
     root_note: u8,
-    steps: u32,
     note_length: u8,
 }
 
 impl RollTrackState {
     fn new(name: &str, colour: usize, waveform: Waveform, note_length: u8) -> Self {
+        let mut clips: [Option<RollClipState>; MAX_CLIPS] = Default::default();
+        clips[0] = Some(RollClipState::default());
         Self {
             name: name.to_string(),
             colour,
-            notes: Vec::new(),
+            clips,
+            clip_names: Default::default(),
+            selected: 0,
+            launched: Some(0),
+            scene_clips: std::array::from_fn(|scene| (scene == 0).then_some(0)),
+            level: 1.0,
+            muted: false,
+            soloed: false,
             waveform,
             sampled: false,
             sample: None,
             root_note: project::DEFAULT_ROOT_NOTE,
-            steps: 16,
             note_length,
+        }
+    }
+
+    /// The clip the editor shows, if its slot holds one.
+    fn clip(&self) -> Option<&RollClipState> {
+        self.clips.get(self.selected)?.as_ref()
+    }
+
+    fn clip_mut(&mut self) -> Option<&mut RollClipState> {
+        self.clips.get_mut(self.selected)?.as_mut()
+    }
+
+    /// The selected clip's notes (none for an empty slot).
+    fn notes(&self) -> &[NoteEvent] {
+        self.clip().map_or(&[], |clip| clip.notes.as_slice())
+    }
+
+    /// The selected clip's notes, for editing. Only called once the editor
+    /// has checked the slot holds a clip; an empty slot gets one.
+    fn notes_mut(&mut self) -> &mut Vec<NoteEvent> {
+        &mut self.clips[self.selected]
+            .get_or_insert_with(RollClipState::default)
+            .notes
+    }
+
+    /// The selected clip's length in steps (16 for an empty slot).
+    fn steps(&self) -> u32 {
+        self.clip().map_or(16, |clip| clip.steps)
+    }
+
+    fn clip_name(&self, slot: usize) -> Option<&str> {
+        self.clip_names.get(slot)?.as_deref()
+    }
+
+    /// The clip this roll plays in `scene`, if that slot still holds one.
+    fn scene_pick(&self, scene: usize) -> Option<usize> {
+        self.scene_clips
+            .get(scene)
+            .copied()
+            .flatten()
+            .filter(|slot| self.clips.get(*slot).is_some_and(Option::is_some))
+    }
+
+    fn save_scene(&mut self, scene: usize) {
+        let playing = self
+            .launched
+            .filter(|slot| self.clips.get(*slot).is_some_and(Option::is_some));
+        if let Some(pick) = self.scene_clips.get_mut(scene) {
+            *pick = playing;
+        }
+    }
+
+    fn scenes_using(&self, slot: usize) -> Vec<usize> {
+        (0..self.scene_clips.len())
+            .filter(|scene| self.scene_pick(*scene) == Some(slot))
+            .collect()
+    }
+
+    /// Empties a slot. Scenes that played it stop this roll instead.
+    fn delete_clip(&mut self, slot: usize) {
+        self.clips[slot] = None;
+        self.clip_names[slot] = None;
+        if self.launched == Some(slot) {
+            self.launched = None;
+        }
+        for pick in &mut self.scene_clips {
+            if *pick == Some(slot) {
+                *pick = None;
+            }
+        }
+    }
+
+    fn mix(&self) -> RollMix {
+        RollMix {
+            level: self.level.clamp(0.0, 1.0),
+            muted: self.muted,
+            soloed: self.soloed,
+        }
+    }
+
+    /// How a roll clip shows in the grid: its name, or its length.
+    fn clip_label(&self, slot: usize) -> String {
+        match (self.clip_name(slot), self.clips[slot].as_ref()) {
+            (Some(name), _) => name.to_string(),
+            (None, Some(clip)) => format!("{} steps", clip.steps),
+            (None, None) => String::new(),
         }
     }
 
@@ -318,9 +443,9 @@ fn engine_clip(cycle: Cycle) -> Clip {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PerformAction {
     /// Start a lane's clip on the next bar (at once when stopped).
-    LaunchClip { lane: usize, slot: usize },
+    LaunchClip { lane: Lane, slot: usize },
     /// Silence a lane from the next bar.
-    StopLane(usize),
+    StopLane(Lane),
     /// Silence every lane from the next bar.
     StopAll,
     /// Every lane plays its clip in this row from the next bar; lanes with
@@ -328,10 +453,17 @@ enum PerformAction {
     LaunchScene(usize),
 }
 
+/// A column of the Perform grid: a Rhythm track or a roll, by index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lane {
+    Rhythm(usize),
+    Roll(usize),
+}
+
 /// What a rename box is renaming.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RenameTarget {
-    Clip { lane: usize, slot: usize },
+    Clip { lane: Lane, slot: usize },
     Scene(usize),
 }
 
@@ -426,6 +558,109 @@ fn copy_name(name: Option<&str>, taken: &[&str]) -> Option<String> {
 fn scene_lit(lanes: &[(Option<usize>, Option<usize>)]) -> bool {
     lanes.iter().any(|(_, pick)| pick.is_some())
         && lanes.iter().all(|(playing, pick)| playing == pick)
+}
+
+/// A clip's picture in the Perform grid.
+enum ClipIcon {
+    /// A Rhythm clip: its pattern as a ring.
+    Ring(Vec<bool>),
+    /// A roll clip: (start, length, degree) of each note.
+    Notes {
+        steps: usize,
+        notes: Vec<(usize, usize, i16)>,
+    },
+}
+
+/// One column of the Perform grid, read from a Rhythm track or a roll.
+struct PerformColumn {
+    lane: Lane,
+    name: String,
+    colour: usize,
+    muted: bool,
+    soloed: bool,
+    playing: Option<usize>,
+    queued: Option<Queued>,
+    /// Where the playing clip is: (step, steps), while playing.
+    position: Option<(usize, usize)>,
+    /// The clip this lane plays in each scene.
+    picks: [Option<usize>; MAX_CLIPS],
+    /// Each slot's label and picture.
+    clips: [Option<(String, ClipIcon)>; MAX_CLIPS],
+}
+
+/// Paints a clip's picture with its left edge at `left`, centred
+/// vertically on it, `radius` tall each way. Returns its right edge.
+fn paint_clip_icon(
+    painter: &egui::Painter,
+    icon: &ClipIcon,
+    left: egui::Pos2,
+    radius: f32,
+    ink: Color32,
+    faint: Color32,
+) -> f32 {
+    match icon {
+        ClipIcon::Ring(pattern) => {
+            let centre = left + egui::vec2(radius, 0.0);
+            let steps = pattern.len().max(1);
+            for (step, hit) in pattern.iter().enumerate() {
+                let angle = -std::f32::consts::FRAC_PI_2
+                    + std::f32::consts::TAU * step as f32 / steps as f32;
+                let dot = centre + egui::vec2(angle.cos(), angle.sin()) * radius;
+                if *hit {
+                    painter.circle_filled(dot, 1.8, ink);
+                } else {
+                    painter.circle_filled(dot, 0.9, faint);
+                }
+            }
+            centre.x + radius
+        }
+        ClipIcon::Notes { steps, notes } => {
+            // A tiny piano roll: time across, pitch up.
+            let rect = egui::Rect::from_min_size(
+                left - egui::vec2(0.0, radius),
+                egui::vec2(radius * 2.4, radius * 2.0),
+            );
+            painter.rect_stroke(
+                rect,
+                2.0,
+                Stroke::new(1.0_f32, faint),
+                egui::StrokeKind::Inside,
+            );
+            let low = notes
+                .iter()
+                .map(|note| i32::from(note.2))
+                .min()
+                .unwrap_or(0);
+            let high = notes
+                .iter()
+                .map(|note| i32::from(note.2))
+                .max()
+                .unwrap_or(0);
+            let span = (high - low).max(1) as f32;
+            let inner = rect.shrink(2.0);
+            let steps = (*steps).max(1) as f32;
+            for &(start, length, degree) in notes {
+                let x = inner.left() + inner.width() * start as f32 / steps;
+                let width = (inner.width() * length as f32 / steps).max(1.5);
+                let y = if high > low {
+                    inner.bottom()
+                        - 1.0
+                        - (inner.height() - 2.0) * (i32::from(degree) - low) as f32 / span
+                } else {
+                    inner.center().y
+                };
+                painter.rect_filled(
+                    egui::Rect::from_min_size(
+                        egui::pos2(x, y - 1.0),
+                        egui::vec2(width.min(inner.right() - x), 2.0),
+                    ),
+                    0.5,
+                    ink,
+                );
+            }
+            rect.right()
+        }
+    }
 }
 
 /// What was chosen in a scene button's menu.
@@ -612,6 +847,38 @@ enum ClipInput {
     Rename(usize),
 }
 
+/// What a clip strip shows for each slot: a label (`None` when empty) and
+/// the clip's length in steps, plus which slot the editor shows.
+struct StripSlots {
+    labels: [Option<String>; MAX_CLIPS],
+    steps: [u32; MAX_CLIPS],
+    selected: usize,
+}
+
+impl StripSlots {
+    fn rhythm(track: &EuclidTrackState) -> Self {
+        Self {
+            labels: std::array::from_fn(|slot| {
+                track.clips[slot].map(|clip| clip_label(track.clip_name(slot), clip))
+            }),
+            steps: std::array::from_fn(|slot| track.clips[slot].map_or(1, |clip| clip.steps)),
+            selected: track.selected,
+        }
+    }
+
+    fn roll(roll: &RollTrackState) -> Self {
+        Self {
+            labels: std::array::from_fn(|slot| {
+                roll.clips[slot].as_ref().map(|_| roll.clip_label(slot))
+            }),
+            steps: std::array::from_fn(|slot| {
+                roll.clips[slot].as_ref().map_or(1, |clip| clip.steps)
+            }),
+            selected: roll.selected,
+        }
+    }
+}
+
 /// A lane's 8 clip slots, then ▶ (launch the selected clip) and ■ (stop
 /// the lane). Clicking only selects, so choosing a clip to edit never
 /// changes what's heard; double-click or ▶ launches.
@@ -619,7 +886,7 @@ enum ClipInput {
 fn clip_strip(
     ui: &mut egui::Ui,
     index: usize,
-    track: &EuclidTrackState,
+    track: &StripSlots,
     color: Color32,
     playing: Option<usize>,
     queued: Option<Queued>,
@@ -630,7 +897,7 @@ fn clip_strip(
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
         for slot in 0..MAX_CLIPS {
-            let clip = track.clips[slot];
+            let clip = track.labels[slot].as_ref();
             let (rect, response) =
                 ui.allocate_exact_size(egui::vec2(11.0, 14.0), egui::Sense::click());
             let painter = ui.painter();
@@ -638,7 +905,7 @@ fn clip_strip(
             let is_queued = queued == Some(Queued::Clip(slot as u8));
             let stopping = is_playing && queued == Some(Queued::Stop);
             match clip {
-                Some(clip) => {
+                Some(_) => {
                     let lit = if is_queued || stopping {
                         beat_on != stopping
                     } else {
@@ -651,7 +918,7 @@ fn clip_strip(
                     };
                     painter.rect_filled(rect, 2.0, fill);
                     if is_playing && let Some(Phase::At(step)) = phase {
-                        let fraction = (step + 1) as f32 / clip.steps.max(1) as f32;
+                        let fraction = (step + 1) as f32 / track.steps[slot].max(1) as f32;
                         let bar = egui::Rect::from_min_size(
                             rect.left_bottom() - egui::vec2(0.0, 2.0),
                             egui::vec2(rect.width() * fraction.min(1.0), 2.0),
@@ -695,10 +962,9 @@ fn clip_strip(
                 );
             }
             let hover = match clip {
-                Some(clip) => format!(
-                    "Clip {}: {}. Double-click to play it from the next bar",
+                Some(label) => format!(
+                    "Clip {}: {label}. Double-click to play it from the next bar",
                     slot + 1,
-                    clip_label(track.clip_name(slot), clip),
                 ),
                 None => format!("Clip {}: empty. Click to make one", slot + 1),
             };
@@ -755,12 +1021,12 @@ fn clip_strip(
         if small(
             ui,
             "▶",
-            track.clip().is_some(),
+            track.labels[track.selected].is_some(),
             "Play the selected clip from the next bar",
         ) {
             input = Some((index, ClipInput::Launch(track.selected)));
         }
-        if small(ui, "■", true, "Stop this track on the next bar") {
+        if small(ui, "■", true, "Stop on the next bar") {
             input = Some((index, ClipInput::Stop));
         }
     });
@@ -1030,6 +1296,7 @@ struct MononymApp {
     /// the audition.
     sample_menu_open: bool,
     rhythm_state: Arc<RhythmShared>,
+    roll_state: Arc<RollShared>,
     scroll_accum: f32,
 
     rhythm: Vec<EuclidTrackState>,
@@ -1047,7 +1314,7 @@ struct MononymApp {
     confirm_scene_save: Option<usize>,
     /// A clip delete waiting for the user's OK because scenes use it:
     /// (track, slot).
-    confirm_clip_delete: Option<(usize, usize)>,
+    confirm_clip_delete: Option<(Lane, usize)>,
     delete_armed: Option<usize>,
 
     // Project state
@@ -1119,6 +1386,7 @@ impl MononymApp {
             audition: None,
             sample_menu_open: false,
             rhythm_state: Arc::new(RhythmShared::default()),
+            roll_state: Arc::new(RollShared::default()),
             scroll_accum: 0.0,
             rhythm: vec![
                 EuclidTrackState::new(0),
@@ -1191,6 +1459,7 @@ impl MononymApp {
                 }
                 app.meter = Some(engine.meter());
                 app.rhythm_state = engine.rhythm_state();
+                app.roll_state = engine.roll_state();
                 app.engine = Some(engine);
                 app.push_all_rolls();
                 app.push_rhythm_all();
@@ -1339,13 +1608,38 @@ impl MononymApp {
 
     // ---------------------------------------------------------- rolls
 
+    /// Sends the selected clip of a roll (the one the editor changes).
     fn push_roll(&mut self, track: usize) {
-        let Some(state) = self.rolls.get(track) else {
+        if let Some(slot) = self.rolls.get(track).map(|roll| roll.selected) {
+            self.push_roll_clip(track, slot);
+        }
+    }
+
+    fn push_roll_clip(&mut self, track: usize, slot: usize) {
+        let Some(notes) = self
+            .rolls
+            .get(track)
+            .and_then(|roll| roll.clips.get(slot))
+            .map(|clip| clip.as_ref().map(RollClipState::engine_notes))
+        else {
             return;
         };
-        let update = TrackNotes::from_notes(state.steps as usize, &state.notes);
         if let Some(engine) = &mut self.engine
-            && let Err(err) = engine.set_track(track, update)
+            && let Err(err) = engine.set_roll_clip(track, slot, notes)
+        {
+            self.status = Some(engine_error_message(&err));
+        }
+    }
+
+    /// Sends every roll's mix: level, mute and solo.
+    fn push_roll_mix(&mut self) {
+        let mut mix = [RollMix::default(); MAX_TRACKS];
+        for (entry, roll) in mix.iter_mut().zip(&self.rolls) {
+            *entry = roll.mix();
+        }
+        // Rolls that don't exist are silent, so they never count as soloed.
+        if let Some(engine) = &mut self.engine
+            && let Err(err) = engine.set_roll_mix(mix)
         {
             self.status = Some(engine_error_message(&err));
         }
@@ -1373,11 +1667,32 @@ impl MononymApp {
         }
     }
 
+    /// Sends every roll's clips, voice and mix, and starts each roll's
+    /// launched clip (rolls past the last stop).
     fn push_all_rolls(&mut self) {
-        for track in 0..self.rolls.len() {
-            self.push_roll(track);
-            self.push_voice(track);
+        for track in 0..MAX_TRACKS {
+            for slot in 0..MAX_CLIPS {
+                if track < self.rolls.len() {
+                    self.push_roll_clip(track, slot);
+                } else if let Some(engine) = &mut self.engine {
+                    let _ = engine.set_roll_clip(track, slot, None);
+                }
+            }
+            if track < self.rolls.len() {
+                self.push_voice(track);
+            }
+            let launched = self.rolls.get(track).and_then(|roll| roll.launched);
+            if let Some(engine) = &mut self.engine {
+                let result = match launched {
+                    Some(slot) => engine.launch_roll_clip(track, slot),
+                    None => engine.stop_roll(track),
+                };
+                if let Err(err) = result {
+                    self.status = Some(engine_error_message(&err));
+                }
+            }
         }
+        self.push_roll_mix();
     }
 
     /// Sends every roll's voice again, after a sample became playable or
@@ -1411,6 +1726,9 @@ impl MononymApp {
     fn roll_controls(&mut self, ui: &mut egui::Ui, track: usize) {
         let color = track_color(self.rolls[track].colour);
         let selected = self.selected_roll == Some(track);
+        let beat_on = !self.playing || self.engine_tick() / PPQ as u64 % 2 == 0;
+        let mut clip_input = None;
+        let mut mix_changed = false;
         ui.horizontal(|ui| {
             // The selected roll is where a browser double-click goes.
             let mut name = RichText::new(format!("Roll {}", track + 1))
@@ -1424,6 +1742,50 @@ impl MononymApp {
             } else {
                 "Click to select"
             });
+            let (playing, queued) = self.roll_lane_state(track);
+            let phase = self.current_step[track].map(|step| Phase::At(step as _));
+            clip_input = clip_strip(
+                ui,
+                track,
+                &StripSlots::roll(&self.rolls[track]),
+                color,
+                playing,
+                queued,
+                phase,
+                beat_on,
+            );
+            ui.separator();
+            ui.label("Level");
+            mix_changed |= velocity_bar(ui, &mut self.rolls[track].level, color);
+            for solo in [false, true] {
+                let roll = &mut self.rolls[track];
+                let on = if solo { roll.soloed } else { roll.muted };
+                let button = egui::Button::new(
+                    RichText::new(if solo { "S" } else { "M" })
+                        .size(11.0)
+                        .color(if on { BG } else { TEXT }),
+                )
+                .fill(if on { PLAYHEAD } else { INPUT })
+                .min_size(egui::vec2(20.0, 20.0));
+                if ui
+                    .add(button)
+                    .on_hover_text(if solo {
+                        "Solo: only soloed rolls and tracks play"
+                    } else {
+                        "Mute"
+                    })
+                    .clicked()
+                {
+                    if solo {
+                        roll.soloed = !roll.soloed;
+                    } else {
+                        roll.muted = !roll.muted;
+                    }
+                    mix_changed = true;
+                }
+            }
+        });
+        ui.horizontal(|ui| {
             ui.label("Voice");
             let mut changed = false;
             let roll = &mut self.rolls[track];
@@ -1457,12 +1819,18 @@ impl MononymApp {
             }
             ui.separator();
             ui.label("Steps");
-            if number_field(
-                ui,
-                egui::DragValue::new(&mut self.rolls[track].steps).range(1..=MAX_STEPS as u32),
-            )
-            .changed()
-            {
+            let steps_changed = match self.rolls[track].clip_mut() {
+                Some(clip) => number_field(
+                    ui,
+                    egui::DragValue::new(&mut clip.steps).range(1..=MAX_STEPS as u32),
+                )
+                .changed(),
+                None => {
+                    ui.label(RichText::new("–").color(HINT));
+                    false
+                }
+            };
+            if steps_changed {
                 // Notes past the end are kept (hidden and silent), so
                 // shrinking and growing back again loses nothing.
                 self.push_roll(track);
@@ -1473,6 +1841,13 @@ impl MononymApp {
                 egui::DragValue::new(&mut self.rolls[track].note_length).range(1..=16),
             );
         });
+        if mix_changed {
+            self.push_roll_mix();
+        }
+        if let Some((track, input)) = clip_input {
+            self.selected_roll = Some(track);
+            self.roll_clip_input(track, input);
+        }
     }
 
     /// The sample menu and root note of a sampled roll. Returns whether
@@ -1516,8 +1891,13 @@ impl MononymApp {
         let len = self.tuning.system.len().max(1) as i32;
         let mut min_degree = 0;
         let mut max_degree = len - 1;
-        for track in &self.rolls {
-            for note in &track.notes {
+        for note in self
+            .rolls
+            .iter()
+            .flat_map(|roll| roll.clips.iter().flatten())
+            .flat_map(|clip| clip.notes.iter())
+        {
+            {
                 min_degree = min_degree.min(note.degree as i32);
                 max_degree = max_degree.max(note.degree as i32);
             }
@@ -1529,10 +1909,20 @@ impl MononymApp {
     }
 
     fn roll_band(&mut self, ui: &mut egui::Ui, track: usize, low: i32, high: i32, cell_width: f32) {
+        if self.rolls[track].clip().is_none() {
+            let slot = self.rolls[track].selected;
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("Clip {} is empty.", slot + 1)).color(SECONDARY));
+                if ui.button("+ New clip").clicked() {
+                    self.roll_clip_input(track, ClipInput::Create(slot));
+                }
+            });
+            return;
+        }
         let tuning = self.tuning.system.clone();
         let len = tuning.len().max(1) as i32;
         let rows = (high - low) as usize;
-        let steps = self.rolls[track].steps as usize;
+        let steps = self.rolls[track].steps() as usize;
         let color = track_color(self.rolls[track].colour);
         let height = rows as f32 * ROW_HEIGHT;
         let width = KEY_WIDTH + steps as f32 * cell_width;
@@ -1624,7 +2014,7 @@ impl MononymApp {
         let hovered = if self.drag.is_none() && !shift {
             response
                 .hover_pos()
-                .and_then(|pos| grip_under(&self.rolls[track].notes, pos))
+                .and_then(|pos| grip_under(self.rolls[track].notes(), pos))
         } else {
             None
         };
@@ -1643,7 +2033,7 @@ impl MononymApp {
         }
 
         for (index, note) in self.rolls[track]
-            .notes
+            .notes()
             .iter()
             .enumerate()
             .filter(|(_, note)| (note.start as usize) < steps)
@@ -1736,11 +2126,11 @@ impl MononymApp {
         {
             let mode = if shift {
                 cell(origin).map(|_| DragMode::Erase)
-            } else if let Some((index, grip)) = grip_under(&self.rolls[track].notes, origin) {
+            } else if let Some((index, grip)) = grip_under(self.rolls[track].notes(), origin) {
                 Some(DragMode::Edit {
                     index,
                     grip,
-                    original: self.rolls[track].notes[index],
+                    original: self.rolls[track].notes()[index],
                     anchor_steps: to_steps(origin),
                     anchor_degree: row_degree(origin),
                 })
@@ -1749,10 +2139,10 @@ impl MononymApp {
                 // then follows the pointer like a resize, so one drag makes
                 // one long note.
                 let note = NoteEvent::new(step, 1, degree, 100);
-                self.rolls[track].notes.push(note);
+                self.rolls[track].notes_mut().push(note);
                 self.push_roll(track);
                 Some(DragMode::Edit {
-                    index: self.rolls[track].notes.len() - 1,
+                    index: self.rolls[track].notes().len() - 1,
                     grip: roll_edit::Grip::End,
                     original: note,
                     // Half a step in, so the end covers the cell under the
@@ -1773,7 +2163,7 @@ impl MononymApp {
             && drag.track == track
             && let Some(pos) = response.interact_pointer_pos()
         {
-            let notes = &mut self.rolls[track].notes;
+            let notes = self.rolls[track].notes_mut();
             let changed = match (drag.mode, cell(pos)) {
                 (DragMode::Erase, Some((step, degree))) => {
                     let before = notes.len();
@@ -1821,7 +2211,7 @@ impl MononymApp {
             && let Some((step, degree)) = cell(pos)
         {
             let length = self.rolls[track].note_length as usize;
-            let notes = &mut self.rolls[track].notes;
+            let notes = self.rolls[track].notes_mut();
             if let Some(index) = notes
                 .iter()
                 .position(|note| note.degree == degree && note.contains(step))
@@ -1840,7 +2230,12 @@ impl MononymApp {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 let (low, high) = self.roll_range();
-                let max_steps = self.rolls.iter().map(|roll| roll.steps).max().unwrap_or(16);
+                let max_steps = self
+                    .rolls
+                    .iter()
+                    .map(RollTrackState::steps)
+                    .max()
+                    .unwrap_or(16);
                 let cell_width =
                     ((ui.available_width() - KEY_WIDTH) / max_steps as f32).clamp(8.0, 36.0);
                 for track in 0..self.rolls.len() {
@@ -2441,7 +2836,32 @@ impl MononymApp {
 
     fn perform(&mut self, action: PerformAction) {
         let result = match action {
-            PerformAction::LaunchClip { lane, slot } => {
+            PerformAction::LaunchClip {
+                lane: Lane::Roll(track),
+                slot,
+            } => {
+                let Some(roll) = self.rolls.get_mut(track) else {
+                    return;
+                };
+                if roll.clips.get(slot).is_none_or(Option::is_none) {
+                    return;
+                }
+                roll.launched = Some(slot);
+                self.engine
+                    .as_mut()
+                    .map(|engine| engine.launch_roll_clip(track, slot))
+            }
+            PerformAction::StopLane(Lane::Roll(track)) => {
+                let Some(roll) = self.rolls.get_mut(track) else {
+                    return;
+                };
+                roll.launched = None;
+                self.engine.as_mut().map(|engine| engine.stop_roll(track))
+            }
+            PerformAction::LaunchClip {
+                lane: Lane::Rhythm(lane),
+                slot,
+            } => {
                 let Some(track) = self.rhythm.get_mut(lane) else {
                     return;
                 };
@@ -2454,7 +2874,7 @@ impl MononymApp {
                     .as_mut()
                     .map(|engine| engine.launch_clip(lane, slot))
             }
-            PerformAction::StopLane(lane) => {
+            PerformAction::StopLane(Lane::Rhythm(lane)) => {
                 let Some(track) = self.rhythm.get_mut(lane) else {
                     return;
                 };
@@ -2465,6 +2885,9 @@ impl MononymApp {
             PerformAction::StopAll => {
                 for track in &mut self.rhythm {
                     track.launched = None;
+                }
+                for roll in &mut self.rolls {
+                    roll.launched = None;
                 }
                 self.engine.as_mut().map(|engine| engine.stop_all_clips())
             }
@@ -2483,13 +2906,88 @@ impl MononymApp {
                         *entry = pick;
                     }
                 }
+                let mut roll_picks = [None; MAX_TRACKS];
+                for (roll, entry) in self.rolls.iter_mut().zip(roll_picks.iter_mut()) {
+                    let pick = roll.scene_pick(scene);
+                    roll.launched = pick;
+                    if let Some(slot) = pick {
+                        roll.selected = slot;
+                    }
+                    *entry = pick;
+                }
                 self.engine
                     .as_mut()
-                    .map(|engine| engine.launch_scene(picks))
+                    .map(|engine| engine.launch_scene(picks, roll_picks))
             }
         };
         if let Some(Err(err)) = result {
             self.status = Some(engine_error_message(&err));
+        }
+    }
+
+    /// The clip slot a roll is playing (as the engine reports it while
+    /// playing) and what happens on the next bar.
+    fn roll_lane_state(&self, track: usize) -> (Option<usize>, Option<Queued>) {
+        if self.playing {
+            let view = self.roll_state.roll(track);
+            return (view.playing.map(usize::from), view.queued);
+        }
+        (self.rolls.get(track).and_then(|roll| roll.launched), None)
+    }
+
+    /// What was done to a roll's clip strip (or its cell in the Perform
+    /// grid).
+    fn roll_clip_input(&mut self, track: usize, input: ClipInput) {
+        let Some(roll) = self.rolls.get_mut(track) else {
+            return;
+        };
+        match input {
+            ClipInput::Select(slot) => roll.selected = slot,
+            ClipInput::Create(slot) => {
+                // A copy of the playing clip, or an empty 16-step one.
+                let source = roll
+                    .launched
+                    .filter(|playing| roll.clips[*playing].is_some());
+                let copy = source
+                    .and_then(|playing| roll.clips[playing].clone())
+                    .unwrap_or_default();
+                let taken: Vec<&str> = roll
+                    .clip_names
+                    .iter()
+                    .flatten()
+                    .map(String::as_str)
+                    .collect();
+                let name = copy_name(source.and_then(|playing| roll.clip_name(playing)), &taken);
+                roll.clips[slot] = Some(copy);
+                roll.clip_names[slot] = name;
+                roll.selected = slot;
+                self.push_roll_clip(track, slot);
+            }
+            ClipInput::Rename(slot) => {
+                let current = roll.clip_name(slot).unwrap_or_default().to_string();
+                self.start_rename(
+                    RenameTarget::Clip {
+                        lane: Lane::Roll(track),
+                        slot,
+                    },
+                    current,
+                );
+            }
+            ClipInput::Launch(slot) => {
+                roll.selected = slot;
+                self.perform(PerformAction::LaunchClip {
+                    lane: Lane::Roll(track),
+                    slot,
+                });
+            }
+            ClipInput::Stop => self.perform(PerformAction::StopLane(Lane::Roll(track))),
+            ClipInput::Delete(slot) => {
+                if !roll.scenes_using(slot).is_empty() {
+                    self.confirm_clip_delete = Some((Lane::Roll(track), slot));
+                    return;
+                }
+                self.delete_lane_clip(Lane::Roll(track), slot);
+            }
         }
     }
 
@@ -2565,26 +3063,104 @@ impl MononymApp {
             }
             ClipInput::Rename(slot) => {
                 let current = track.clip_name(slot).unwrap_or_default().to_string();
-                self.start_rename(RenameTarget::Clip { lane: index, slot }, current);
+                self.start_rename(
+                    RenameTarget::Clip {
+                        lane: Lane::Rhythm(index),
+                        slot,
+                    },
+                    current,
+                );
             }
             ClipInput::Launch(slot) => {
                 track.selected = slot;
-                self.perform(PerformAction::LaunchClip { lane: index, slot });
+                self.perform(PerformAction::LaunchClip {
+                    lane: Lane::Rhythm(index),
+                    slot,
+                });
             }
-            ClipInput::Stop => self.perform(PerformAction::StopLane(index)),
+            ClipInput::Stop => self.perform(PerformAction::StopLane(Lane::Rhythm(index))),
             ClipInput::Delete(slot) => {
                 if !track.scenes_using(slot).is_empty() {
-                    self.confirm_clip_delete = Some((index, slot));
+                    self.confirm_clip_delete = Some((Lane::Rhythm(index), slot));
                     return;
                 }
-                self.delete_clip(index, slot);
+                self.delete_lane_clip(Lane::Rhythm(index), slot);
             }
         }
     }
 
+    /// What a Perform cell or clip strip did, on whichever kind of lane.
+    fn lane_clip_input(&mut self, lane: Lane, input: ClipInput) {
+        match lane {
+            Lane::Rhythm(index) => self.clip_input(index, input),
+            Lane::Roll(track) => self.roll_clip_input(track, input),
+        }
+    }
+
+    /// The lane's column in the Perform grid: Rhythm tracks, then rolls.
+    fn column_of(&self, lane: Lane) -> usize {
+        match lane {
+            Lane::Rhythm(index) => index,
+            Lane::Roll(track) => self.rhythm.len() + track,
+        }
+    }
+
+    fn lane_name(&self, lane: Lane) -> String {
+        match lane {
+            Lane::Rhythm(index) => self.rhythm.get(index).map(|track| track.name.clone()),
+            Lane::Roll(track) => self.rolls.get(track).map(|_| format!("Roll {}", track + 1)),
+        }
+        .unwrap_or_default()
+    }
+
+    fn lane_clip_name(&self, lane: Lane, slot: usize) -> Option<String> {
+        match lane {
+            Lane::Rhythm(index) => self.rhythm.get(index)?.clip_name(slot).map(str::to_string),
+            Lane::Roll(track) => self.rolls.get(track)?.clip_name(slot).map(str::to_string),
+        }
+    }
+
+    fn lane_clip_names_mut(&mut self, lane: Lane) -> Option<&mut [Option<String>; MAX_CLIPS]> {
+        match lane {
+            Lane::Rhythm(index) => self
+                .rhythm
+                .get_mut(index)
+                .map(|track| &mut track.clip_names),
+            Lane::Roll(track) => self.rolls.get_mut(track).map(|roll| &mut roll.clip_names),
+        }
+    }
+
+    fn lane_scenes_using(&self, lane: Lane, slot: usize) -> Vec<usize> {
+        match lane {
+            Lane::Rhythm(index) => self.rhythm.get(index).map(|track| track.scenes_using(slot)),
+            Lane::Roll(track) => self.rolls.get(track).map(|roll| roll.scenes_using(slot)),
+        }
+        .unwrap_or_default()
+    }
+
+    fn lane_scene_clips_mut(&mut self, lane: Lane) -> Option<&mut [Option<usize>; MAX_CLIPS]> {
+        match lane {
+            Lane::Rhythm(index) => self
+                .rhythm
+                .get_mut(index)
+                .map(|track| &mut track.scene_clips),
+            Lane::Roll(track) => self.rolls.get_mut(track).map(|roll| &mut roll.scene_clips),
+        }
+    }
+
     /// Empties a clip slot, in the UI and the engine. Scenes that used it
-    /// stop this track instead.
-    fn delete_clip(&mut self, index: usize, slot: usize) {
+    /// stop this lane instead.
+    fn delete_lane_clip(&mut self, lane: Lane, slot: usize) {
+        let index = match lane {
+            Lane::Rhythm(index) => index,
+            Lane::Roll(track) => {
+                if let Some(roll) = self.rolls.get_mut(track) {
+                    roll.delete_clip(slot);
+                    self.push_roll_clip(track, slot);
+                }
+                return;
+            }
+        };
         let Some(track) = self.rhythm.get_mut(index) else {
             return;
         };
@@ -2609,7 +3185,9 @@ impl MononymApp {
 
     /// Tracks audible right now (mute and solo applied).
     fn audible(&self, index: usize) -> bool {
-        let any_solo = self.rhythm.iter().any(|track| track.soloed);
+        // Solo is one group across Rhythm tracks and rolls.
+        let any_solo = self.rhythm.iter().any(|track| track.soloed)
+            || self.rolls.iter().any(|roll| roll.soloed);
         let track = &self.rhythm[index];
         !track.muted && (!any_solo || track.soloed)
     }
@@ -3016,7 +3594,7 @@ impl MononymApp {
                                     let strip = clip_strip(
                                         ui,
                                         index,
-                                        &self.rhythm[index],
+                                        &StripSlots::rhythm(&self.rhythm[index]),
                                         color,
                                         playing,
                                         queued,
@@ -3403,13 +3981,9 @@ impl MononymApp {
             return;
         };
         let title = match target {
-            RenameTarget::Clip { lane, slot } => format!(
-                "Name clip {} on {}",
-                slot + 1,
-                self.rhythm
-                    .get(lane)
-                    .map_or("", |track| track.name.as_str())
-            ),
+            RenameTarget::Clip { lane, slot } => {
+                format!("Name clip {} on {}", slot + 1, self.lane_name(lane))
+            }
             RenameTarget::Scene(scene) => format!("Name scene {}", scene + 1),
         };
         let mut done = None;
@@ -3449,9 +4023,8 @@ impl MononymApp {
                 match target {
                     RenameTarget::Clip { lane, slot } => {
                         if let Some(entry) = self
-                            .rhythm
-                            .get_mut(lane)
-                            .and_then(|track| track.clip_names.get_mut(slot))
+                            .lane_clip_names_mut(lane)
+                            .and_then(|names| names.get_mut(slot))
                         {
                             *entry = name;
                         }
@@ -3468,78 +4041,154 @@ impl MononymApp {
         }
     }
 
-    /// The clip grid: a column per track holding its clips 1 to 8, and the
-    /// scene list beside it. Here a click launches.
+    /// The Perform grid's columns: every Rhythm track, then every roll.
+    fn perform_columns(&self) -> Vec<PerformColumn> {
+        let mut columns = Vec::new();
+        for (index, track) in self.rhythm.iter().enumerate() {
+            let (playing, queued) = self.lane_state(index);
+            let position = match self.track_now(index) {
+                Some((cycle, Phase::At(step))) if self.playing => {
+                    Some((step as usize, cycle.steps.max(1) as usize))
+                }
+                _ => None,
+            };
+            columns.push(PerformColumn {
+                lane: Lane::Rhythm(index),
+                name: track.name.clone(),
+                colour: track.colour,
+                muted: track.muted,
+                soloed: track.soloed,
+                playing,
+                queued,
+                position,
+                picks: std::array::from_fn(|scene| track.scene_pick(scene)),
+                clips: std::array::from_fn(|slot| {
+                    track.clips[slot].map(|clip| {
+                        (
+                            clip_label(track.clip_name(slot), clip),
+                            ClipIcon::Ring(clip.pattern()),
+                        )
+                    })
+                }),
+            });
+        }
+        for (track, roll) in self.rolls.iter().enumerate() {
+            let (playing, queued) = self.roll_lane_state(track);
+            let position = match (self.playing, self.current_step[track], playing) {
+                (true, Some(step), Some(slot)) => roll.clips[slot]
+                    .as_ref()
+                    .map(|clip| (step, clip.steps.max(1) as usize)),
+                _ => None,
+            };
+            columns.push(PerformColumn {
+                lane: Lane::Roll(track),
+                name: format!("Roll {}", track + 1),
+                colour: roll.colour,
+                muted: roll.muted,
+                soloed: roll.soloed,
+                playing,
+                queued,
+                position,
+                picks: std::array::from_fn(|scene| roll.scene_pick(scene)),
+                clips: std::array::from_fn(|slot| {
+                    roll.clips[slot].as_ref().map(|clip| {
+                        (
+                            roll.clip_label(slot),
+                            ClipIcon::Notes {
+                                steps: clip.steps.max(1) as usize,
+                                notes: clip
+                                    .notes
+                                    .iter()
+                                    .filter(|note| (note.start as u32) < clip.steps)
+                                    .map(|note| {
+                                        (note.start as usize, note.length as usize, note.degree)
+                                    })
+                                    .collect(),
+                            },
+                        )
+                    })
+                }),
+            });
+        }
+        columns
+    }
+
+    /// The clip grid: a column per Rhythm track and roll, a row per scene,
+    /// and the scene buttons beside it. Here a click launches.
     fn perform_view(&mut self, ui: &mut egui::Ui) {
-        let lanes = self.rhythm.len();
-        let label_width = 0.0;
+        let columns = self.perform_columns();
+        let count = columns.len();
+        let rhythm_count = self.rhythm.len();
+        // A little more room between the Rhythm tracks and the rolls.
+        let group_gap = if self.rolls.is_empty() || rhythm_count == 0 {
+            0.0
+        } else {
+            10.0
+        };
         let scene_width = 150.0;
         let scene_gap = 18.0;
         let header = 46.0;
         let footer = 34.0;
         let gap = 6.0;
         let available = ui.available_size();
-        let column = ((available.x - label_width - scene_gap - scene_width) / lanes.max(1) as f32
+        let column = ((available.x - group_gap - scene_gap - scene_width) / count.max(1) as f32
             - gap)
-            .clamp(60.0, 125.0);
+            .clamp(48.0, 125.0);
         let row = ((available.y - header - footer) / MAX_CLIPS as f32 - gap).clamp(30.0, 62.0);
-        let width = label_width + lanes as f32 * (column + gap) + scene_gap + scene_width;
+        let width = count as f32 * (column + gap) + group_gap + scene_gap + scene_width;
         let height = header + MAX_CLIPS as f32 * (row + gap) + footer;
         let (area, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
-        let left = area.left() + label_width;
+        let left = area.left();
         let top = area.top();
-        let scenes_left = left + lanes as f32 * (column + gap) + scene_gap;
+        let column_x = |index: usize| {
+            left + index as f32 * (column + gap)
+                + if index >= rhythm_count {
+                    group_gap
+                } else {
+                    0.0
+                }
+        };
+        let scenes_left = left + count as f32 * (column + gap) + group_gap + scene_gap;
         let beat_on = !self.playing || self.engine_tick() / PPQ as u64 % 2 == 0;
-        let states: Vec<(Option<usize>, Option<Queued>)> =
-            (0..lanes).map(|index| self.lane_state(index)).collect();
-        let phases: Vec<Option<Phase>> = (0..lanes)
-            .map(|index| self.track_now(index).map(|(_, phase)| phase))
-            .collect();
         let scene_rect = |scene: usize| {
             egui::Rect::from_min_size(
                 egui::pos2(scenes_left, top + header + scene as f32 * (row + gap)),
                 egui::vec2(scene_width, row),
             )
         };
-        // Hovering a scene outlines what it plays.
+        // Hovering a scene outlines its row and the ■ of what it stops.
         let hovered_scene =
             (0..MAX_CLIPS).find(|scene| ui.rect_contains_pointer(scene_rect(*scene)));
-        let hovered_picks: Option<Vec<Option<usize>>> = hovered_scene.map(|scene| {
-            self.rhythm
-                .iter()
-                .map(|track| track.scene_pick(scene))
-                .collect()
-        });
 
         let mut action = None;
-        let mut clip_input: Option<(usize, ClipInput)> = None;
-        let mut edit: Option<(usize, usize)> = None;
-        // (track, scene, clip or stop) for a cell's menu.
-        let mut set_pick: Option<(usize, usize, Option<usize>)> = None;
-        // (track, scene): make a clip and put it in that cell.
-        let mut new_clip_in_scene: Option<(usize, usize)> = None;
+        let mut clip_input: Option<(Lane, ClipInput)> = None;
+        let mut edit: Option<(Lane, usize)> = None;
+        // (lane, scene, clip or stop) for a cell's menu.
+        let mut set_pick: Option<(Lane, usize, Option<usize>)> = None;
+        // (lane, scene): make a clip and put it in that cell.
+        let mut new_clip_in_scene: Option<(Lane, usize)> = None;
         let mut scene_menu: Option<(usize, SceneMenu)> = None;
-        let mut mix_changed = false;
+        // (lane, solo?) toggled in a header.
+        let mut mix_toggle: Option<(Lane, bool)> = None;
 
-        // Track headers: name, then mute and solo. "Scenes" over the scenes.
-        for index in 0..lanes {
-            let x = left + index as f32 * (column + gap);
-            let color = track_color(self.rhythm[index].colour);
+        // Headers: name, then mute and solo. "Scenes" over the scenes.
+        for (index, col) in columns.iter().enumerate() {
+            let x = column_x(index);
+            let color = track_color(col.colour);
             let name_rect = egui::Rect::from_min_size(egui::pos2(x, top), egui::vec2(column, 18.0));
             ui.painter().rect_filled(
                 egui::Rect::from_min_size(egui::pos2(x, top + 19.0), egui::vec2(column, 2.0)),
                 1.0,
                 color,
             );
-            let galley = one_line(ui, &self.rhythm[index].name, 13.0, TEXT, column);
+            let galley = one_line(ui, &col.name, 13.0, TEXT, column);
             ui.painter().galley(name_rect.left_top(), galley, TEXT);
             for (offset, solo) in [(0.0, false), (26.0, true)] {
                 let rect = egui::Rect::from_min_size(
                     egui::pos2(x + offset, top + 24.0),
                     egui::vec2(22.0, 18.0),
                 );
-                let track = &mut self.rhythm[index];
-                let on = if solo { track.soloed } else { track.muted };
+                let on = if solo { col.soloed } else { col.muted };
                 let button = egui::Button::new(
                     RichText::new(if solo { "S" } else { "M" })
                         .size(11.0)
@@ -3547,12 +4196,7 @@ impl MononymApp {
                 )
                 .fill(if on { PLAYHEAD } else { INPUT });
                 if ui.put(rect, button).clicked() {
-                    if solo {
-                        track.soloed = !track.soloed;
-                    } else {
-                        track.muted = !track.muted;
-                    }
-                    mix_changed = true;
+                    mix_toggle = Some((col.lane, solo));
                 }
             }
         }
@@ -3572,48 +4216,44 @@ impl MononymApp {
         );
 
         // The grid: row n is scene n, and each cell shows the clip that
-        // track plays in it (a reference: one clip can be in many rows).
+        // lane plays in it (a reference: one clip can be in many rows).
         for scene in 0..MAX_CLIPS {
             let y = top + header + scene as f32 * (row + gap);
-            for (index, &(playing, queued)) in states.iter().enumerate() {
-                let x = left + index as f32 * (column + gap);
+            for (index, col) in columns.iter().enumerate() {
+                let lane = col.lane;
+                let x = column_x(index);
                 let rect = egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(column, row));
-                let track = &self.rhythm[index];
-                let color = track_color(track.colour);
+                let color = track_color(col.colour);
                 let response = ui.interact(
                     rect,
                     ui.id().with(("perform_cell", index, scene)),
                     egui::Sense::click(),
                 );
                 let in_hovered_scene = hovered_scene == Some(scene);
-                let pick = track.scene_pick(scene);
-                // The track's clips, for the "Play clip" menu.
+                let pick = col.picks[scene];
+                // The lane's clips, for the "Play clip" menu.
                 let choices: Vec<(usize, String)> = (0..MAX_CLIPS)
                     .filter_map(|slot| {
-                        let clip = track.clips[slot]?;
-                        let label = format!(
-                            "{}  {}",
-                            clip_address(index, slot),
-                            clip_label(track.clip_name(slot), clip)
-                        );
-                        Some((slot, label))
+                        let (label, _) = col.clips[slot].as_ref()?;
+                        Some((slot, format!("{}  {label}", clip_address(index, slot))))
                     })
                     .collect();
-                let has_free_slot = track.clips.iter().any(Option::is_none);
+                let has_free_slot = col.clips.iter().any(Option::is_none);
                 let play_clip_menu =
-                    |ui: &mut egui::Ui, set: &mut Option<(usize, usize, Option<usize>)>| {
+                    |ui: &mut egui::Ui, set: &mut Option<(Lane, usize, Option<usize>)>| {
                         ui.menu_button("Play clip", |ui| {
                             for (slot, label) in &choices {
                                 let current = pick == Some(*slot);
                                 if ui.add_enabled(!current, egui::Button::new(label)).clicked() {
-                                    *set = Some((index, scene, Some(*slot)));
+                                    *set = Some((lane, scene, Some(*slot)));
                                     ui.close();
                                 }
                             }
                         });
                     };
                 let painter = ui.painter();
-                let Some((slot, clip)) = pick.and_then(|slot| Some((slot, track.clips[slot]?)))
+                let Some((slot, (label, icon))) =
+                    pick.and_then(|slot| Some((slot, col.clips[slot].as_ref()?)))
                 else {
                     painter.rect_stroke(
                         rect,
@@ -3637,7 +4277,7 @@ impl MononymApp {
                         "Stops this track in this scene. Double-click to make a new clip here, or right-click to pick one",
                     );
                     if response.double_clicked() && has_free_slot {
-                        new_clip_in_scene = Some((index, scene));
+                        new_clip_in_scene = Some((lane, scene));
                     }
                     response.context_menu(|ui| {
                         if !choices.is_empty() {
@@ -3645,19 +4285,19 @@ impl MononymApp {
                         }
                         if ui
                             .add_enabled(has_free_slot, egui::Button::new("New clip"))
-                            .on_disabled_hover_text("This track's 8 clips are all used")
+                            .on_disabled_hover_text("All 8 clip slots are used")
                             .clicked()
                         {
-                            new_clip_in_scene = Some((index, scene));
+                            new_clip_in_scene = Some((lane, scene));
                             ui.close();
                         }
                     });
                     continue;
                 };
                 let address = clip_address(index, slot);
-                let is_playing = playing == Some(slot);
-                let is_queued = queued == Some(Queued::Clip(slot as u8));
-                let stopping = is_playing && queued == Some(Queued::Stop);
+                let is_playing = col.playing == Some(slot);
+                let is_queued = col.queued == Some(Queued::Clip(slot as u8));
+                let stopping = is_playing && col.queued == Some(Queued::Stop);
                 let lit = if is_queued || stopping {
                     beat_on != stopping
                 } else {
@@ -3687,23 +4327,19 @@ impl MononymApp {
                         egui::StrokeKind::Inside,
                     );
                 }
-                // A mini ring of the pattern, then the name.
+                // A mini picture of the clip, then its name.
                 let ink = if lit { BG } else { TEXT };
                 let radius = (row / 2.0 - 7.0).clamp(5.0, 11.0);
-                let centre = egui::pos2(rect.left() + 8.0 + radius, rect.center().y);
-                let pattern = clip.pattern();
-                let steps = pattern.len().max(1);
-                for (step, hit) in pattern.iter().enumerate() {
-                    let angle = -std::f32::consts::FRAC_PI_2
-                        + std::f32::consts::TAU * step as f32 / steps as f32;
-                    let dot = centre + egui::vec2(angle.cos(), angle.sin()) * radius;
-                    if *hit {
-                        painter.circle_filled(dot, 1.8, if lit { BG } else { color });
-                    } else {
-                        painter.circle_filled(dot, 0.9, if lit { BG } else { HINT });
-                    }
-                }
-                let text_left = centre.x + radius + 8.0;
+                let icon_left = rect.left() + 8.0;
+                let icon_right = paint_clip_icon(
+                    painter,
+                    icon,
+                    egui::pos2(icon_left, rect.center().y),
+                    radius,
+                    if lit { BG } else { color },
+                    if lit { BG } else { HINT },
+                );
+                let text_left = icon_right + 8.0;
                 let address_galley = one_line_font(
                     ui,
                     &address,
@@ -3720,20 +4356,14 @@ impl MononymApp {
                     address_galley,
                     ink,
                 );
-                let galley = one_line(
-                    ui,
-                    &clip_label(track.clip_name(slot), clip),
-                    12.0,
-                    ink,
-                    rect.right() - text_left - 12.0 - address_width,
-                );
-                let text_pos = egui::pos2(text_left, rect.center().y - galley.size().y / 2.0);
-                ui.painter().galley(text_pos, galley, ink);
-                if is_playing
-                    && self.playing
-                    && let Some(Some(Phase::At(step))) = phases.get(index)
-                {
-                    let fraction = (*step + 1) as f32 / clip.steps.max(1) as f32;
+                let label_width = rect.right() - text_left - 12.0 - address_width;
+                if label_width >= 24.0 {
+                    let galley = one_line(ui, label, 12.0, ink, label_width);
+                    let text_pos = egui::pos2(text_left, rect.center().y - galley.size().y / 2.0);
+                    ui.painter().galley(text_pos, galley, ink);
+                }
+                if is_playing && let Some((step, steps)) = col.position {
+                    let fraction = (step + 1) as f32 / steps as f32;
                     ui.painter().rect_filled(
                         egui::Rect::from_min_size(
                             rect.left_bottom() - egui::vec2(0.0, 3.0),
@@ -3743,16 +4373,17 @@ impl MononymApp {
                         if lit { BG.gamma_multiply(0.6) } else { color },
                     );
                 }
+                let response = response.on_hover_text(format!("{address}  {label}"));
                 if response.clicked() {
-                    action = Some(PerformAction::LaunchClip { lane: index, slot });
+                    action = Some(PerformAction::LaunchClip { lane, slot });
                 }
                 response.context_menu(|ui| {
                     if ui.button("Rename clip").clicked() {
-                        clip_input = Some((index, ClipInput::Rename(slot)));
+                        clip_input = Some((lane, ClipInput::Rename(slot)));
                         ui.close();
                     }
                     if ui.button("Edit clip").clicked() {
-                        edit = Some((index, slot));
+                        edit = Some((lane, slot));
                         ui.close();
                     }
                     if choices.len() > 1 {
@@ -3760,20 +4391,21 @@ impl MononymApp {
                     }
                     // No delete here: the Perform view can't destroy
                     // anything. Clearing a cell keeps the clip; this scene
-                    // stops the track instead.
+                    // stops the lane instead.
                     if ui.button("Remove from scene").clicked() {
-                        set_pick = Some((index, scene, None));
+                        set_pick = Some((lane, scene, None));
                         ui.close();
                     }
                 });
             }
         }
 
-        // The scene list.
+        // The scene buttons.
         for scene in 0..MAX_CLIPS {
             let rect = scene_rect(scene);
-            let lanes_now: Vec<(Option<usize>, Option<usize>)> = (0..lanes)
-                .map(|index| (states[index].0, self.rhythm[index].scene_pick(scene)))
+            let lanes_now: Vec<(Option<usize>, Option<usize>)> = columns
+                .iter()
+                .map(|col| (col.playing, col.picks[scene]))
                 .collect();
             let empty = lanes_now.iter().all(|(_, pick)| pick.is_none());
             let lit = scene_lit(&lanes_now);
@@ -3833,7 +4465,11 @@ impl MononymApp {
             let response = response.on_hover_text(if empty {
                 "Empty. Right-click to save what's playing".to_string()
             } else {
-                format!("Play this scene from the next bar (key {})", scene + 1)
+                format!(
+                    "{}. Play this scene from the next bar (key {})",
+                    scene_summary(&picks),
+                    scene + 1
+                )
             });
             if response.clicked() && !empty {
                 action = Some(PerformAction::LaunchScene(scene));
@@ -3854,15 +4490,13 @@ impl MononymApp {
             });
         }
 
-        // Stop buttons under each track, and Stop all under the scenes. A
-        // hovered scene marks the tracks it stops.
+        // Stop buttons under each column, and Stop all under the scenes. A
+        // hovered scene marks the lanes it stops.
         let y = top + header + MAX_CLIPS as f32 * (row + gap);
-        for index in 0..lanes {
-            let x = left + index as f32 * (column + gap);
-            let rect = egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(column, 24.0));
-            let stopped_by_scene = hovered_picks
-                .as_ref()
-                .is_some_and(|picks| picks.get(index).copied().flatten().is_none());
+        for (index, col) in columns.iter().enumerate() {
+            let rect =
+                egui::Rect::from_min_size(egui::pos2(column_x(index), y), egui::vec2(column, 24.0));
+            let stopped_by_scene = hovered_scene.is_some_and(|scene| col.picks[scene].is_none());
             let mut button =
                 egui::Button::new(RichText::new("■").size(11.0).color(TEXT)).fill(INPUT);
             if stopped_by_scene {
@@ -3870,10 +4504,10 @@ impl MononymApp {
             }
             if ui
                 .put(rect, button)
-                .on_hover_text("Stop this track on the next bar")
+                .on_hover_text("Stop on the next bar")
                 .clicked()
             {
-                action = Some(PerformAction::StopLane(index));
+                action = Some(PerformAction::StopLane(col.lane));
             }
         }
         let rect =
@@ -3884,44 +4518,62 @@ impl MononymApp {
                 egui::Button::new(RichText::new("■  Stop all clips").size(12.0).color(TEXT))
                     .fill(INPUT),
             )
-            .on_hover_text("Every track goes quiet on the next bar (key 0)")
+            .on_hover_text("Everything goes quiet on the next bar (key 0)")
             .clicked()
         {
             action = Some(PerformAction::StopAll);
         }
 
-        if mix_changed {
-            self.push_rhythm();
+        if let Some((lane, solo)) = mix_toggle {
+            self.toggle_mix(lane, solo);
         }
         if let Some(action) = action {
             self.perform(action);
         }
-        if let Some((index, input)) = clip_input {
-            self.clip_input(index, input);
+        if let Some((lane, input)) = clip_input {
+            self.lane_clip_input(lane, input);
         }
-        if let Some((index, scene, choice)) = set_pick
+        if let Some((lane, scene, choice)) = set_pick
             && let Some(pick) = self
-                .rhythm
-                .get_mut(index)
-                .and_then(|track| track.scene_clips.get_mut(scene))
+                .lane_scene_clips_mut(lane)
+                .and_then(|picks| picks.get_mut(scene))
         {
             *pick = choice;
         }
-        if let Some((index, scene)) = new_clip_in_scene
-            && let Some(free) = self
-                .rhythm
-                .get(index)
-                .and_then(|track| track.clips.iter().position(Option::is_none))
-        {
-            self.clip_input(index, ClipInput::Create(free));
-            self.rhythm[index].scene_clips[scene] = Some(free);
-        }
-        if let Some((index, slot)) = edit {
-            self.selected_track = Some(index);
-            if let Some(track) = self.rhythm.get_mut(index) {
-                track.selected = slot;
+        if let Some((lane, scene)) = new_clip_in_scene {
+            let free = match lane {
+                Lane::Rhythm(index) => self
+                    .rhythm
+                    .get(index)
+                    .and_then(|track| track.clips.iter().position(Option::is_none)),
+                Lane::Roll(track) => self
+                    .rolls
+                    .get(track)
+                    .and_then(|roll| roll.clips.iter().position(Option::is_none)),
+            };
+            if let Some(free) = free {
+                self.lane_clip_input(lane, ClipInput::Create(free));
+                if let Some(picks) = self.lane_scene_clips_mut(lane) {
+                    picks[scene] = Some(free);
+                }
             }
-            self.view = View::Rhythm;
+        }
+        match edit {
+            Some((Lane::Rhythm(index), slot)) => {
+                self.selected_track = Some(index);
+                if let Some(track) = self.rhythm.get_mut(index) {
+                    track.selected = slot;
+                }
+                self.view = View::Rhythm;
+            }
+            Some((Lane::Roll(track), slot)) => {
+                self.selected_roll = Some(track);
+                if let Some(roll) = self.rolls.get_mut(track) {
+                    roll.selected = slot;
+                }
+                self.view = View::Rolls;
+            }
+            None => {}
         }
         match scene_menu {
             Some((scene, SceneMenu::Rename)) => {
@@ -3929,11 +4581,7 @@ impl MononymApp {
                 self.start_rename(RenameTarget::Scene(scene), current);
             }
             Some((scene, SceneMenu::Save)) => {
-                if self
-                    .rhythm
-                    .iter()
-                    .any(|track| track.scene_pick(scene).is_some())
-                {
+                if columns.iter().any(|col| col.picks[scene].is_some()) {
                     self.confirm_scene_save = Some(scene);
                 } else {
                     self.save_scene(scene);
@@ -3943,30 +4591,58 @@ impl MononymApp {
                 for track in &mut self.rhythm {
                     track.scene_clips[scene] = None;
                 }
+                for roll in &mut self.rolls {
+                    roll.scene_clips[scene] = None;
+                }
             }
             None => {}
         }
     }
 
-    /// Each track's playing clip (or the one starting on the next bar)
-    /// becomes its choice in `scene`; silent tracks stop.
+    /// Mute or solo on a Rhythm track or a roll.
+    fn toggle_mix(&mut self, lane: Lane, solo: bool) {
+        match lane {
+            Lane::Rhythm(index) => {
+                if let Some(track) = self.rhythm.get_mut(index) {
+                    if solo {
+                        track.soloed = !track.soloed;
+                    } else {
+                        track.muted = !track.muted;
+                    }
+                    self.push_rhythm();
+                }
+            }
+            Lane::Roll(track) => {
+                if let Some(roll) = self.rolls.get_mut(track) {
+                    if solo {
+                        roll.soloed = !roll.soloed;
+                    } else {
+                        roll.muted = !roll.muted;
+                    }
+                    self.push_roll_mix();
+                }
+            }
+        }
+    }
+
+    /// Each lane's playing clip (or the one starting on the next bar)
+    /// becomes its choice in `scene`; silent lanes stop.
     fn save_scene(&mut self, scene: usize) {
         for track in &mut self.rhythm {
             track.save_scene(scene);
+        }
+        for roll in &mut self.rolls {
+            roll.save_scene(scene);
         }
     }
 
     /// Asks before deleting a clip that scenes play.
     fn clip_delete_window(&mut self, ctx: &egui::Context) {
-        let Some((index, slot)) = self.confirm_clip_delete else {
+        let Some((lane, slot)) = self.confirm_clip_delete else {
             return;
         };
-        let Some(track) = self.rhythm.get(index) else {
-            self.confirm_clip_delete = None;
-            return;
-        };
-        let scenes: Vec<String> = track
-            .scenes_using(slot)
+        let scenes: Vec<String> = self
+            .lane_scenes_using(lane, slot)
             .into_iter()
             .map(|scene| {
                 self.scene_names[scene]
@@ -3975,10 +4651,10 @@ impl MononymApp {
             })
             .collect();
         let message = clip_delete_message(
-            &clip_address(index, slot),
-            track.clip_name(slot),
+            &clip_address(self.column_of(lane), slot),
+            self.lane_clip_name(lane, slot).as_deref(),
             &scenes,
-            &track.name,
+            &self.lane_name(lane),
         );
         let mut done = None;
         egui::Window::new("Delete clip")
@@ -4000,7 +4676,7 @@ impl MononymApp {
             });
         if let Some(delete) = done {
             if delete {
-                self.delete_clip(index, slot);
+                self.delete_lane_clip(lane, slot);
             }
             self.confirm_clip_delete = None;
         }
@@ -4132,18 +4808,34 @@ impl MononymApp {
                     },
                     sample: roll.sample.clone(),
                     root_note: roll.root_note,
-                    steps: roll.steps,
                     note_length: roll.note_length,
-                    notes: roll
-                        .notes
+                    clips: roll
+                        .clips
                         .iter()
-                        .map(|note| RollNote {
-                            start: note.start,
-                            length: note.length,
-                            degree: note.degree,
-                            velocity: note.velocity,
+                        .zip(&roll.clip_names)
+                        .map(|(clip, name)| {
+                            clip.as_ref().map(|clip| RollClip {
+                                name: name.clone(),
+                                steps: clip.steps,
+                                notes: clip
+                                    .notes
+                                    .iter()
+                                    .map(|note| RollNote {
+                                        start: note.start,
+                                        length: note.length,
+                                        degree: note.degree,
+                                        velocity: note.velocity,
+                                    })
+                                    .collect(),
+                            })
                         })
                         .collect(),
+                    playing: roll.launched,
+                    scene_clips: roll.scene_clips.to_vec(),
+                    level: roll.level,
+                    muted: roll.muted,
+                    soloed: roll.soloed,
+                    ..Roll::default()
                 })
                 .collect(),
             samples: self.registry.to_project(&self.samples_in_use()),
@@ -4224,27 +4916,53 @@ impl MononymApp {
         self.rolls = project
             .rolls
             .iter()
-            .map(|roll| RollTrackState {
-                name: roll.name.clone(),
-                colour: roll.colour,
-                notes: roll
-                    .notes
-                    .iter()
-                    .map(|note| {
-                        NoteEvent::new(
-                            note.start as usize,
-                            note.length as usize,
-                            note.degree,
-                            note.velocity,
+            .map(|roll| {
+                let clip = |slot: usize| {
+                    roll.clips.get(slot).cloned().flatten().map(|clip| {
+                        (
+                            clip.name,
+                            RollClipState {
+                                steps: clip.steps,
+                                notes: clip
+                                    .notes
+                                    .iter()
+                                    .map(|note| {
+                                        NoteEvent::new(
+                                            note.start as usize,
+                                            note.length as usize,
+                                            note.degree,
+                                            note.velocity,
+                                        )
+                                    })
+                                    .collect(),
+                            },
                         )
                     })
-                    .collect(),
-                waveform: waveform_from_id(&roll.voice),
-                sampled: roll.voice == SAMPLE_VOICE_ID,
-                sample: roll.sample.clone(),
-                root_note: roll.root_note,
-                steps: roll.steps,
-                note_length: roll.note_length,
+                };
+                let loaded: [Option<(Option<String>, RollClipState)>; MAX_CLIPS] =
+                    std::array::from_fn(clip);
+                let launched = roll.playing;
+                RollTrackState {
+                    name: roll.name.clone(),
+                    colour: roll.colour,
+                    clip_names: std::array::from_fn(|slot| {
+                        loaded[slot].as_ref().and_then(|(name, _)| name.clone())
+                    }),
+                    clips: loaded.map(|entry| entry.map(|(_, clip)| clip)),
+                    selected: launched.unwrap_or(0),
+                    launched,
+                    scene_clips: std::array::from_fn(|scene| {
+                        roll.scene_clips.get(scene).copied().flatten()
+                    }),
+                    level: roll.level,
+                    muted: roll.muted,
+                    soloed: roll.soloed,
+                    waveform: waveform_from_id(&roll.voice),
+                    sampled: roll.voice == SAMPLE_VOICE_ID,
+                    sample: roll.sample.clone(),
+                    root_note: roll.root_note,
+                    note_length: roll.note_length,
+                }
             })
             .collect();
         self.view = match project.view.view.as_str() {
@@ -5974,6 +6692,45 @@ fn main() -> eframe::Result {
 #[cfg(test)]
 mod perform_tests {
     use super::*;
+
+    #[test]
+    fn roll_clips_save_into_scenes_and_deleting_stops_them() {
+        let mut roll = RollTrackState::new("Roll 1", 0, Waveform::Sine, 2);
+        assert_eq!(roll.clip_label(0), "16 steps");
+        roll.clips[3] = Some(RollClipState {
+            steps: 12,
+            notes: vec![NoteEvent::new(0, 2, 4, 100)],
+        });
+        roll.clip_names[3] = Some("Bass line".to_string());
+        assert_eq!(roll.clip_label(3), "Bass line");
+        roll.launched = Some(3);
+        roll.save_scene(2);
+        roll.save_scene(5);
+        assert_eq!(roll.scene_pick(2), Some(3));
+        assert_eq!(roll.scenes_using(3), vec![2, 5]);
+        roll.selected = 3;
+        assert_eq!(roll.steps(), 12);
+        roll.delete_clip(3);
+        assert_eq!(roll.scene_pick(2), None);
+        assert_eq!(roll.launched, None);
+        assert!(roll.notes().is_empty(), "an empty slot has no notes");
+        assert_eq!(roll.steps(), 16);
+    }
+
+    #[test]
+    fn a_roll_mix_carries_level_mute_and_solo() {
+        let mut roll = RollTrackState::new("Roll 1", 0, Waveform::Sine, 2);
+        roll.level = 1.7;
+        roll.soloed = true;
+        assert_eq!(
+            roll.mix(),
+            RollMix {
+                level: 1.0,
+                muted: false,
+                soloed: true,
+            }
+        );
+    }
 
     #[test]
     fn deleting_a_clip_in_scenes_names_them() {

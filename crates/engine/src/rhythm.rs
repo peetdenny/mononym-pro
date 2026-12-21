@@ -441,12 +441,19 @@ impl Rhythm {
     }
 
     /// Per-slot gate (mute/solo) and level targets for the mixer.
-    pub fn gains(&self) -> ([f32; MAX_RHYTHM], [f32; MAX_RHYTHM]) {
-        let any_solo = self
-            .tracks
+    /// True when any lane is soloed.
+    pub fn any_solo(&self) -> bool {
+        self.tracks
             .iter()
             .flatten()
-            .any(|track| track.current.soloed);
+            .any(|track| track.current.soloed)
+    }
+
+    /// Each lane's gate (mute and solo) and level. `other_solo` is true when
+    /// something outside the Rhythm tracks (a roll) is soloed: solo is one
+    /// group across rolls and Rhythm tracks.
+    pub fn gains(&self, other_solo: bool) -> ([f32; MAX_RHYTHM], [f32; MAX_RHYTHM]) {
+        let any_solo = self.any_solo() || other_solo;
         let mut gates = [0.0; MAX_RHYTHM];
         let mut levels = [0.0; MAX_RHYTHM];
         for (index, slot) in self.tracks.iter().enumerate() {
@@ -768,7 +775,7 @@ mod tests {
         muted.muted = true;
         send(&mut rhythm, &[(0, muted)], 24);
         assert!(run(&mut rhythm, 7).is_empty(), "the mute lands at once");
-        assert_eq!(rhythm.gains().0[0], 0.0);
+        assert_eq!(rhythm.gains(false).0[0], 0.0);
     }
 
     #[test]
@@ -833,7 +840,10 @@ mod tests {
         send(&mut rhythm, &[(0, track(4, 4)), (2, track(6, 6))], 24);
         let hits = run(&mut rhythm, 1);
         assert_eq!(hits, vec![(0, 0), (0, 2)]);
-        assert_eq!(rhythm.gains().0, [1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(
+            rhythm.gains(false).0,
+            [1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        );
     }
 
     /// 16th steps in a bar.
@@ -971,7 +981,7 @@ mod tests {
         let hits = run(&mut rhythm, 2 * BAR);
         assert_eq!(steps_hit(&hits, 1).len() as u64, BAR - 2);
         assert_eq!(rhythm.shared().slot(1).unwrap().playing, None);
-        assert_eq!(rhythm.gains().0[1], 1.0, "the lane's mix is untouched");
+        assert_eq!(rhythm.gains(false).0[1], 1.0, "the lane's mix is untouched");
     }
 
     #[test]

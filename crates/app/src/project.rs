@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 /// Version 2 added sampled roll voices (`Roll::sample` and `root_note`).
-pub const PROJECT_VERSION: u32 = 5;
+pub const PROJECT_VERSION: u32 = 6;
 pub const PROJECT_FILE: &str = "project.ron";
 pub const RECOVERY_FILE: &str = "recovery.ron";
 pub const SAMPLES_DIR: &str = "samples";
@@ -309,23 +309,78 @@ pub struct Roll {
     pub sample: Option<String>,
     /// The pitch the sample was recorded at, as a MIDI note (60 = C4).
     pub root_note: u8,
-    pub steps: u32,
+    /// The length new notes get in the editor, in steps.
     pub note_length: u8,
+    /// [`CLIP_SLOTS`] slots, each empty or holding a clip.
+    pub clips: Vec<Option<RollClip>>,
+    /// The slot playing, or `None` for a silent roll.
+    pub playing: Option<usize>,
+    /// Entry n is this roll's choice in scene n: a clip slot, or `None` to
+    /// stop.
+    pub scene_clips: Vec<Option<usize>>,
+    pub level: f32,
+    pub muted: bool,
+    pub soloed: bool,
+    /// Format 5 kept one set of notes per roll. Read only, to migrate it
+    /// into clip 1.
+    #[serde(skip_serializing)]
+    pub steps: u32,
+    #[serde(skip_serializing)]
     pub notes: Vec<RollNote>,
 }
 
 impl Default for Roll {
     fn default() -> Self {
+        let mut clips = vec![None; CLIP_SLOTS];
+        clips[0] = Some(RollClip::default());
         Self {
             name: "Roll".to_string(),
             colour: 0,
             voice: "sine".to_string(),
             sample: None,
             root_note: DEFAULT_ROOT_NOTE,
-            steps: 16,
             note_length: 2,
+            clips,
+            playing: Some(0),
+            scene_clips: default_scene_clips(),
+            level: 1.0,
+            muted: false,
+            soloed: false,
+            steps: 16,
             notes: Vec::new(),
         }
+    }
+}
+
+/// A roll's notes: one clip in its column of the Perform grid.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RollClip {
+    pub name: Option<String>,
+    pub steps: u32,
+    pub notes: Vec<RollNote>,
+}
+
+impl Default for RollClip {
+    fn default() -> Self {
+        Self {
+            name: None,
+            steps: 16,
+            notes: Vec::new(),
+        }
+    }
+}
+
+impl RollClip {
+    fn clamped(mut self) -> Self {
+        self.name = self.name.as_deref().and_then(clean_name);
+        self.steps = self.steps.clamp(1, 64);
+        self.notes.retain(|note| note.start < 64);
+        self.notes.truncate(64);
+        for note in &mut self.notes {
+            note.length = note.length.max(1);
+        }
+        self
     }
 }
 
@@ -429,6 +484,9 @@ impl Project {
         if self.version < 5 {
             self = migrate_v4_to_v5(self);
         }
+        if self.version < 6 {
+            self = migrate_v5_to_v6(self);
+        }
         self.version = PROJECT_VERSION;
         self
     }
@@ -467,15 +525,23 @@ impl Project {
         }
         self.rolls.truncate(8);
         for roll in &mut self.rolls {
-            roll.steps = roll.steps.clamp(1, 64);
             roll.note_length = roll.note_length.clamp(1, 16);
             roll.root_note = roll
                 .root_note
                 .clamp(*ROOT_NOTE_RANGE.start(), *ROOT_NOTE_RANGE.end());
-            roll.notes.retain(|note| note.start < 64);
-            for note in &mut roll.notes {
-                note.length = note.length.max(1);
+            roll.clips.resize(CLIP_SLOTS, None);
+            for clip in roll.clips.iter_mut().flatten() {
+                *clip = clip.clone().clamped();
             }
+            roll.playing = roll
+                .playing
+                .filter(|slot| roll.clips.get(*slot).is_some_and(Option::is_some));
+            roll.scene_clips.resize(CLIP_SLOTS, None);
+            let clips = &roll.clips;
+            for pick in &mut roll.scene_clips {
+                *pick = pick.filter(|slot| clips.get(*slot).is_some_and(Option::is_some));
+            }
+            roll.level = (finite(f64::from(roll.level), 1.0) as f32).clamp(0.0, 1.0);
         }
         self.view.lanes_height =
             finite(f64::from(self.view.lanes_height), 200.0).clamp(70.0, 600.0) as f32;
@@ -541,6 +607,27 @@ fn migrate_v4_to_v5(mut project: Project) -> Project {
                     .then_some(scene)
             })
             .collect();
+    }
+    project
+}
+
+/// Version 6 gave rolls clips, scenes and a mix. A version 5 roll's notes
+/// become its clip 1, playing, and every scene plays it, because rolls used
+/// to play whatever scene was launched: old projects sound the same.
+fn migrate_v5_to_v6(mut project: Project) -> Project {
+    for roll in &mut project.rolls {
+        let mut clips = vec![None; CLIP_SLOTS];
+        clips[0] = Some(RollClip {
+            name: None,
+            steps: roll.steps,
+            notes: std::mem::take(&mut roll.notes),
+        });
+        roll.clips = clips;
+        roll.playing = Some(0);
+        roll.scene_clips = vec![Some(0); CLIP_SLOTS];
+        // The legacy fields are spent; reset them so a migrated project
+        // equals the same project loaded back from version 6.
+        roll.steps = Roll::default().steps;
     }
     project
 }
@@ -797,22 +884,41 @@ mod tests {
                     voice: "saw".to_string(),
                     sample: None,
                     root_note: DEFAULT_ROOT_NOTE,
-                    steps: 16,
                     note_length: 3,
-                    notes: vec![
-                        RollNote {
-                            start: 0,
-                            length: 2,
-                            degree: 4,
-                            velocity: 100,
-                        },
-                        RollNote {
-                            start: 4,
-                            length: 1,
-                            degree: 7,
-                            velocity: 80,
-                        },
+                    clips: vec![
+                        Some(RollClip {
+                            name: Some("Hook".to_string()),
+                            steps: 16,
+                            notes: vec![
+                                RollNote {
+                                    start: 0,
+                                    length: 2,
+                                    degree: 4,
+                                    velocity: 100,
+                                },
+                                RollNote {
+                                    start: 4,
+                                    length: 1,
+                                    degree: 7,
+                                    velocity: 80,
+                                },
+                            ],
+                        }),
+                        None,
+                        Some(RollClip::default()),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
                     ],
+                    playing: Some(2),
+                    scene_clips: vec![Some(0), Some(2), None, None, None, None, None, None],
+                    level: 0.7,
+                    muted: true,
+                    soloed: true,
+                    steps: 16,
+                    notes: Vec::new(),
                 },
                 Roll {
                     name: "Bass".to_string(),
@@ -820,14 +926,22 @@ mod tests {
                     voice: "sample".to_string(),
                     sample: Some("Pluck".to_string()),
                     root_note: 57,
-                    steps: 12,
                     note_length: 1,
-                    notes: vec![RollNote {
-                        start: 2,
-                        length: 4,
-                        degree: -5,
-                        velocity: 90,
-                    }],
+                    clips: {
+                        let mut clips = vec![None; CLIP_SLOTS];
+                        clips[0] = Some(RollClip {
+                            name: None,
+                            steps: 12,
+                            notes: vec![RollNote {
+                                start: 2,
+                                length: 4,
+                                degree: -5,
+                                velocity: 90,
+                            }],
+                        });
+                        clips
+                    },
+                    ..Roll::default()
                 },
             ],
             view: ProjectView {
@@ -872,6 +986,35 @@ mod tests {
         assert_eq!(roll.voice, "saw");
         assert_eq!(roll.sample, None);
         assert_eq!(roll.root_note, DEFAULT_ROOT_NOTE);
+    }
+
+    #[test]
+    fn a_version_5_roll_becomes_clip_1_in_every_scene() {
+        let text = "(version: 5, rolls: [(name: \"Bass\", steps: 12, notes: [(start: 2, length: 3, degree: -4, velocity: 90)])])";
+        let project = Project::from_ron(text).unwrap().migrated().validated();
+        assert_eq!(project.version, PROJECT_VERSION);
+        let roll = &project.rolls[0];
+        assert_eq!(
+            roll.clips[0],
+            Some(RollClip {
+                name: None,
+                steps: 12,
+                notes: vec![RollNote {
+                    start: 2,
+                    length: 3,
+                    degree: -4,
+                    velocity: 90,
+                }],
+            })
+        );
+        assert!(roll.clips[1..].iter().all(Option::is_none));
+        assert_eq!(roll.playing, Some(0));
+        assert_eq!(roll.scene_clips, vec![Some(0); CLIP_SLOTS]);
+        assert_eq!((roll.level, roll.muted, roll.soloed), (1.0, false, false));
+        // Saved as version 6, the old fields are gone and it loads the same.
+        let text = project.to_ron();
+        let again = Project::from_ron(&text).unwrap().migrated().validated();
+        assert_eq!(again, project);
     }
 
     #[test]
@@ -1160,22 +1303,28 @@ mod tests {
             ],
             rolls: vec![
                 Roll {
-                    steps: 0,
                     note_length: 99,
-                    notes: vec![
-                        RollNote {
-                            start: 70,
-                            length: 1,
-                            degree: 0,
-                            velocity: 1
-                        },
-                        RollNote {
-                            start: 3,
-                            length: 0,
-                            degree: 0,
-                            velocity: 1
-                        },
-                    ],
+                    level: f32::NAN,
+                    playing: Some(4),
+                    scene_clips: vec![Some(0), Some(5)],
+                    clips: vec![Some(RollClip {
+                        name: None,
+                        steps: 0,
+                        notes: vec![
+                            RollNote {
+                                start: 70,
+                                length: 1,
+                                degree: 0,
+                                velocity: 1
+                            },
+                            RollNote {
+                                start: 3,
+                                length: 0,
+                                degree: 0,
+                                velocity: 1
+                            },
+                        ],
+                    })],
                     ..Roll::default()
                 };
                 9
@@ -1204,9 +1353,15 @@ mod tests {
         assert_eq!((track.level, track.pitch), (1.0, 0.0));
         assert_eq!(project.rolls.len(), 8);
         let roll = &project.rolls[0];
-        assert_eq!((roll.steps, roll.note_length), (1, 16));
-        assert_eq!(roll.notes.len(), 1);
-        assert_eq!(roll.notes[0].length, 1);
+        let clip = roll.clips[0].as_ref().unwrap();
+        assert_eq!((clip.steps, roll.note_length), (1, 16));
+        assert_eq!(clip.notes.len(), 1);
+        assert_eq!(clip.notes[0].length, 1);
+        assert_eq!(roll.clips.len(), CLIP_SLOTS);
+        assert_eq!(roll.playing, None, "slot 4 is empty");
+        assert_eq!(roll.scene_clips.len(), CLIP_SLOTS);
+        assert_eq!(&roll.scene_clips[..2], &[Some(0), None]);
+        assert_eq!(roll.level, 1.0);
         assert_eq!(project.view.lanes_height, 200.0);
 
         let mut low = Project {
