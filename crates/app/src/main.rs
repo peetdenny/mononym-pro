@@ -179,7 +179,6 @@ struct Drag {
 
 #[derive(Clone, Copy)]
 enum DragMode {
-    Paint,
     Erase,
     /// Moving an edge of a note, or the whole note. `original` is the note
     /// as it was when the drag began, and the anchors are where the pointer
@@ -974,8 +973,24 @@ impl MononymApp {
                     anchor_steps: to_steps(origin),
                     anchor_degree: row_degree(origin),
                 })
+            } else if let Some((step, degree)) = cell(origin) {
+                // Painting: a one-step note where the drag began, whose end
+                // then follows the pointer like a resize, so one drag makes
+                // one long note.
+                let note = NoteEvent::new(step, 1, degree, 100);
+                self.rolls[track].notes.push(note);
+                self.push_roll(track);
+                Some(DragMode::Edit {
+                    index: self.rolls[track].notes.len() - 1,
+                    grip: roll_edit::Grip::End,
+                    original: note,
+                    // Half a step in, so the end covers the cell under the
+                    // pointer rather than waiting for its middle.
+                    anchor_steps: step as f32 + 0.5,
+                    anchor_degree: i32::from(degree),
+                })
             } else {
-                cell(origin).map(|_| DragMode::Paint)
+                None
             };
             self.drag = mode.map(|mode| Drag { track, mode });
         }
@@ -987,20 +1002,8 @@ impl MononymApp {
             && drag.track == track
             && let Some(pos) = response.interact_pointer_pos()
         {
-            let new_length = self.rolls[track].note_length as usize;
             let notes = &mut self.rolls[track].notes;
             let changed = match (drag.mode, cell(pos)) {
-                (DragMode::Paint, Some((step, degree))) => {
-                    if notes
-                        .iter()
-                        .any(|note| note.degree == degree && note.contains(step))
-                    {
-                        false
-                    } else {
-                        notes.push(NoteEvent::new(step, new_length, degree, 100));
-                        true
-                    }
-                }
                 (DragMode::Erase, Some((step, degree))) => {
                     let before = notes.len();
                     notes.retain(|note| !(note.degree == degree && note.contains(step)));
