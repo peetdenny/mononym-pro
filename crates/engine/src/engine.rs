@@ -282,8 +282,12 @@ impl Engine {
         self.send(Command::StopAllClips)
     }
 
-    pub fn launch_scene(&mut self, scene: usize) -> Result<(), EngineError> {
-        self.send(Command::LaunchScene { scene: scene as u8 })
+    /// Launches a scene: lane slot i plays clip `picks[i]`, or stops for
+    /// `None`.
+    pub fn launch_scene(&mut self, picks: [Option<usize>; MAX_RHYTHM]) -> Result<(), EngineError> {
+        self.send(Command::LaunchScene {
+            picks: picks.map(|pick| pick.map_or(crate::command::SCENE_STOP, |slot| slot as u8)),
+        })
     }
 
     pub fn reset_clock(&mut self) -> Result<(), EngineError> {
@@ -477,7 +481,9 @@ impl AudioProcessor {
             Command::LaunchClip { lane, slot } => self.rhythm.launch(lane as usize, slot as usize),
             Command::StopLane { lane } => self.rhythm.stop_lane(lane as usize),
             Command::StopAllClips => self.rhythm.stop_all(),
-            Command::LaunchScene { scene } => self.rhythm.launch_scene(scene as usize),
+            Command::LaunchScene { picks } => self.rhythm.launch_scene(
+                picks.map(|pick| (pick != crate::command::SCENE_STOP).then_some(pick)),
+            ),
             Command::ResetClock => {
                 self.rhythm.request_reset();
                 if !self.clock.is_playing() {
@@ -949,7 +955,9 @@ mod tests {
         edited.pulses = 3;
         harness.send_all(rhythm(&[(0, every_step(0, 1.0)), (1, edited)]));
         harness.send_all(rhythm(&[(1, edited)])); // delete track 1
-        harness.send(Command::LaunchScene { scene: 0 });
+        harness.send(Command::LaunchScene {
+            picks: [0, 1, 255, 255, 255, 255, 255, 255],
+        });
         harness.send(Command::StopAllClips);
         harness.send(Command::SetSample {
             id: 0,
