@@ -14,7 +14,6 @@ These were optional or "if cheap" in the specs. Check the code before treating t
 
 - **Undo** for clip, scene and track edits, so a stray delete during a jam is one keypress away from fixed.
 - **"Leave it playing"** as a scene choice, so a scene can change the drums without touching the bass. Wait until the kids ask for it.
-- **Clip grid, step 3: roll clips,** with a level, mute and ramp (a bus) for each roll.
 - **Launchpad Mini:** MIDI input (`midir`) into the same `PerformAction`s, LEDs from the engine's published state.
  
 - **Export for sharing:** convert a take to 16-bit WAV or MP3 so it's easy to send to family.
