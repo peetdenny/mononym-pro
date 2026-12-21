@@ -3,7 +3,9 @@
 
 mod project;
 mod registry;
+mod roll_edit;
 mod timeline;
+mod tuning_choice;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -14,17 +16,17 @@ use egui::{Color32, RichText, Stroke};
 use egui_extras::{Column, Size, StripBuilder, TableBuilder};
 
 use mononym_core::euclid::{self, EuclidTrack, MAX_EUCLID_TRACKS};
-use mononym_core::tuning::{Cents, Ratio, TuningSystem};
+use mononym_core::tuning::TuningSystem;
 use mononym_engine::{
     Engine, MAX_RHYTHM, MAX_STEPS, MAX_TRACKS, NoteEvent, PPQ, Phase, RHYTHM_STEP_LENGTHS,
     RhythmShared, RhythmTrackParams, RhythmUpdate, SampleData, Take, TrackNotes, Waveform, dbfs,
 };
 use project::{
-    PROJECT_VERSION, Project, ProjectTuning, ProjectView, RhythmSettings, Roll, RollNote,
-    SampleToStore,
+    PROJECT_VERSION, Project, ProjectView, RhythmSettings, Roll, RollNote, SampleToStore,
 };
 use registry::SampleRegistry;
 use timeline::Cycle;
+use tuning_choice::{Tuning, TuningKind};
 
 // ------------------------------------------------------------------ palette
 
@@ -158,142 +160,6 @@ fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-// ------------------------------------------------------------------ tuning
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum TuningKind {
-    Edo12,
-    Edo19,
-    Edo24,
-    Edo31,
-    JustMajor,
-}
-
-impl TuningKind {
-    const ALL: [Self; 5] = [
-        Self::Edo12,
-        Self::Edo19,
-        Self::Edo24,
-        Self::Edo31,
-        Self::JustMajor,
-    ];
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Edo12 => "12-EDO",
-            Self::Edo19 => "19-EDO",
-            Self::Edo24 => "24-EDO",
-            Self::Edo31 => "31-EDO",
-            Self::JustMajor => "Just major",
-        }
-    }
-
-    fn tuning(self) -> TuningSystem {
-        let reference_hz = Cents::C4.hz();
-        match self {
-            Self::JustMajor => TuningSystem::JustIntonation {
-                ratios: vec![
-                    Ratio::new(1, 1),
-                    Ratio::new(9, 8),
-                    Ratio::new(5, 4),
-                    Ratio::new(4, 3),
-                    Ratio::new(3, 2),
-                    Ratio::new(5, 3),
-                    Ratio::new(15, 8),
-                ],
-                reference_hz,
-            },
-            other => {
-                let divisions = match other {
-                    Self::Edo12 => 12,
-                    Self::Edo19 => 19,
-                    Self::Edo24 => 24,
-                    Self::Edo31 => 31,
-                    Self::JustMajor => unreachable!(),
-                };
-                TuningSystem::EqualTemperament {
-                    divisions,
-                    reference_hz,
-                }
-            }
-        }
-    }
-
-    fn id(self) -> &'static str {
-        match self {
-            Self::Edo12 => "edo12",
-            Self::Edo19 => "edo19",
-            Self::Edo24 => "edo24",
-            Self::Edo31 => "edo31",
-            Self::JustMajor => "just-major",
-        }
-    }
-
-    fn to_project(self) -> ProjectTuning {
-        match self.tuning() {
-            TuningSystem::EqualTemperament {
-                divisions,
-                reference_hz,
-            } => ProjectTuning {
-                id: self.id().to_string(),
-                divisions: Some(divisions),
-                ratios: None,
-                reference_hz,
-            },
-            TuningSystem::JustIntonation {
-                ratios,
-                reference_hz,
-            } => ProjectTuning {
-                id: self.id().to_string(),
-                divisions: None,
-                ratios: Some(ratios.iter().map(|ratio| (ratio.num, ratio.den)).collect()),
-                reference_hz,
-            },
-        }
-    }
-
-    fn from_project(project: &ProjectTuning) -> Self {
-        match project.id.as_str() {
-            "edo12" => Self::Edo12,
-            "edo19" => Self::Edo19,
-            "edo24" => Self::Edo24,
-            "edo31" => Self::Edo31,
-            "just-major" => Self::JustMajor,
-            _ => {
-                // A tuning this build doesn't know: fall back on its definition.
-                if project.ratios.is_some() {
-                    Self::JustMajor
-                } else {
-                    match project.divisions.unwrap_or(19) {
-                        12 => Self::Edo12,
-                        24 => Self::Edo24,
-                        31 => Self::Edo31,
-                        _ => Self::Edo19,
-                    }
-                }
-            }
-        }
-    }
-
-    fn info(self) -> String {
-        match self.tuning() {
-            TuningSystem::EqualTemperament { divisions, .. } => {
-                format!(
-                    "{divisions} equal steps per octave · {:.2}¢ per step",
-                    1200.0 / divisions as f64
-                )
-            }
-            TuningSystem::JustIntonation { ratios, .. } => {
-                let span = ratios.last().map(|ratio| ratio.cents()).unwrap_or(0.0);
-                format!(
-                    "{} just ratios within an octave · {span:.1}¢ span",
-                    ratios.len()
-                )
-            }
-        }
-    }
-}
-
 // ------------------------------------------------------------------ rolls
 
 struct RollTrackState {
@@ -313,9 +179,17 @@ struct Drag {
 
 #[derive(Clone, Copy)]
 enum DragMode {
-    Paint,
     Erase,
-    Resize { index: usize },
+    /// Moving an edge of a note, or the whole note. `original` is the note
+    /// as it was when the drag began, and the anchors are where the pointer
+    /// was then, in steps and degrees.
+    Edit {
+        index: usize,
+        grip: roll_edit::Grip,
+        original: NoteEvent,
+        anchor_steps: f32,
+        anchor_degree: i32,
+    },
 }
 
 // ------------------------------------------------------------------ rhythm state
@@ -460,7 +334,7 @@ struct MononymApp {
     device_lost_handled: bool,
     playing: bool,
     bpm: f64,
-    tuning: TuningKind,
+    tuning: Tuning,
     rolls: Vec<RollTrackState>,
     current_step: [Option<usize>; MAX_TRACKS],
     drag: Option<Drag>,
@@ -532,7 +406,7 @@ impl MononymApp {
             device_lost_handled: false,
             playing: false,
             bpm: 120.0,
-            tuning: TuningKind::Edo19,
+            tuning: Tuning::default(),
             rolls: vec![
                 RollTrackState {
                     name: "Roll 1".to_string(),
@@ -619,7 +493,7 @@ impl MononymApp {
             Ok(mut engine) => {
                 if let Err(err) = engine
                     .set_tempo(app.bpm)
-                    .and_then(|()| engine.set_tuning(&app.tuning.tuning()))
+                    .and_then(|()| engine.set_tuning(&app.tuning.system.clone()))
                 {
                     app.status = Some(engine_error_message(&err));
                 }
@@ -723,10 +597,19 @@ impl MononymApp {
                 .selected_text(self.tuning.label())
                 .width(96.0)
                 .show_ui(ui, |ui| {
+                    if self.tuning.builtin.is_none() {
+                        // A tuning from the open project's file.
+                        let _ = ui.selectable_label(true, self.tuning.label());
+                    }
                     for kind in TuningKind::ALL {
-                        tuning_changed |= ui
-                            .selectable_value(&mut self.tuning, kind, kind.label())
-                            .changed();
+                        if ui
+                            .selectable_label(self.tuning.builtin == Some(kind), kind.label())
+                            .clicked()
+                            && self.tuning.builtin != Some(kind)
+                        {
+                            self.tuning = Tuning::builtin(kind);
+                            tuning_changed = true;
+                        }
                     }
                 });
             if tuning_changed {
@@ -803,7 +686,7 @@ impl MononymApp {
     }
 
     fn send_tuning(&mut self) {
-        let tuning = self.tuning.tuning();
+        let tuning = self.tuning.system.clone();
         if let Some(engine) = &mut self.engine
             && let Err(err) = engine.set_tuning(&tuning)
         {
@@ -859,7 +742,7 @@ impl MononymApp {
     }
 
     fn roll_range(&self) -> (i32, i32) {
-        let len = self.tuning.tuning().len().max(1) as i32;
+        let len = self.tuning.system.len().max(1) as i32;
         let mut min_degree = 0;
         let mut max_degree = len - 1;
         for track in &self.rolls {
@@ -875,7 +758,7 @@ impl MononymApp {
     }
 
     fn roll_band(&mut self, ui: &mut egui::Ui, track: usize, low: i32, high: i32, cell_width: f32) {
-        let tuning = self.tuning.tuning();
+        let tuning = self.tuning.system.clone();
         let len = tuning.len().max(1) as i32;
         let rows = (high - low) as usize;
         let steps = self.rolls[track].steps as usize;
@@ -940,10 +823,59 @@ impl MononymApp {
             );
         }
 
-        for note in self.rolls[track]
+        // Pointer position in steps (with fractions) and in degrees, also
+        // outside the grid, so a drag past the edge keeps working.
+        let to_steps = |pos: egui::Pos2| (pos.x - rect.left() - KEY_WIDTH) / cell_width;
+        let row_degree =
+            |pos: egui::Pos2| high - 1 - ((pos.y - rect.top()) / ROW_HEIGHT).floor() as i32;
+        let in_grid = |pos: egui::Pos2| {
+            rect.contains(pos) && pos.x >= rect.left() + KEY_WIDTH && row_degree(pos) >= low
+        };
+        let grip_under = |notes: &[NoteEvent], pos: egui::Pos2| {
+            if !in_grid(pos) {
+                return None;
+            }
+            let degree = row_degree(pos) as i16;
+            roll_edit::grip_at(notes, degree, to_steps(pos), cell_width)
+                .filter(|&(index, _)| (notes[index].start as usize) < steps)
+        };
+
+        // The note being edited on this roll, or else the one under the
+        // pointer, and which part of it.
+        let editing = match self.drag {
+            Some(Drag {
+                track: drag_track,
+                mode: DragMode::Edit { index, grip, .. },
+            }) if drag_track == track => Some((index, grip)),
+            _ => None,
+        };
+        let shift = ui.input(|input| input.modifiers.shift);
+        let hovered = if self.drag.is_none() && !shift {
+            response
+                .hover_pos()
+                .and_then(|pos| grip_under(&self.rolls[track].notes, pos))
+        } else {
+            None
+        };
+        let focus = editing.or(hovered);
+        match (focus, editing.is_some()) {
+            (Some((_, roll_edit::Grip::Start | roll_edit::Grip::End)), _) => {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+            }
+            (Some((_, roll_edit::Grip::Body)), true) => {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            }
+            (Some((_, roll_edit::Grip::Body)), false) => {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+            }
+            (None, _) => {}
+        }
+
+        for (index, note) in self.rolls[track]
             .notes
             .iter()
-            .filter(|note| (note.start as usize) < steps)
+            .enumerate()
+            .filter(|(_, note)| (note.start as usize) < steps)
         {
             let row = (high - 1 - note.degree as i32) as usize;
             if row >= rows {
@@ -960,19 +892,57 @@ impl MononymApp {
                     ROW_HEIGHT - 2.0,
                 ),
             );
-            painter.rect_filled(
-                note_rect,
-                2.0,
-                color.gamma_multiply(0.45 + 0.55 * note.gain()),
+            let focused = focus.filter(|&(focus_index, _)| focus_index == index);
+            let fill = color.gamma_multiply(0.45 + 0.55 * note.gain());
+            painter.rect_filled(note_rect, 2.0, fill);
+            if focused.is_some() {
+                painter.rect_stroke(
+                    note_rect,
+                    2.0,
+                    Stroke::new(1.0_f32, TEXT),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            // Edge handles: always a faint one at the end, and both edges on
+            // the note under the pointer, the grabbed one brightest.
+            let handle_width = roll_edit::HANDLE_POINTS
+                .min(note_rect.width() / 3.0)
+                .max(2.0);
+            let handle = |left: f32, alpha: u8| {
+                painter.rect_filled(
+                    egui::Rect::from_min_size(
+                        egui::pos2(left, note_rect.top()),
+                        egui::vec2(handle_width, note_rect.height()),
+                    ),
+                    1.0,
+                    Color32::from_white_alpha(alpha),
+                );
+            };
+            let alpha = |edge: roll_edit::Grip| match focused {
+                Some((_, grip)) if grip == edge => 170,
+                Some(_) => 70,
+                None => 0,
+            };
+            if focused.is_some() {
+                handle(note_rect.left(), alpha(roll_edit::Grip::Start));
+            }
+            handle(
+                note_rect.right() - handle_width,
+                alpha(roll_edit::Grip::End).max(50),
             );
-            painter.rect_filled(
-                egui::Rect::from_min_size(
-                    egui::pos2(note_rect.right() - 3.0, note_rect.top()),
-                    egui::vec2(3.0, note_rect.height()),
-                ),
-                1.0,
-                Color32::from_white_alpha(60),
-            );
+            // While an edge is dragged, say how long the note is.
+            if let Some((_, roll_edit::Grip::Start | roll_edit::Grip::End)) =
+                editing.filter(|&(edit_index, _)| edit_index == index)
+            {
+                let length = note.length;
+                painter.text(
+                    egui::pos2(note_rect.right() + 5.0, note_rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    format!("{length} {}", if length == 1 { "step" } else { "steps" }),
+                    egui::FontId::monospace(10.0),
+                    TEXT,
+                );
+            }
         }
 
         let cell = |pos: egui::Pos2| -> Option<(usize, i16)> {
@@ -989,21 +959,40 @@ impl MononymApp {
         };
 
         if response.drag_started()
-            && let Some(pos) = response.interact_pointer_pos()
-            && let Some((step, degree)) = cell(pos)
+            && let Some(origin) = ui
+                .input(|input| input.pointer.press_origin())
+                .or_else(|| response.interact_pointer_pos())
         {
-            let erase = ui.input(|input| input.modifiers.shift);
-            let existing = self.rolls[track]
-                .notes
-                .iter()
-                .position(|note| note.degree == degree && note.contains(step));
-            let mode = match existing {
-                Some(index) if !erase => DragMode::Resize { index },
-                Some(_) => DragMode::Erase,
-                None if erase => DragMode::Erase,
-                None => DragMode::Paint,
+            let mode = if shift {
+                cell(origin).map(|_| DragMode::Erase)
+            } else if let Some((index, grip)) = grip_under(&self.rolls[track].notes, origin) {
+                Some(DragMode::Edit {
+                    index,
+                    grip,
+                    original: self.rolls[track].notes[index],
+                    anchor_steps: to_steps(origin),
+                    anchor_degree: row_degree(origin),
+                })
+            } else if let Some((step, degree)) = cell(origin) {
+                // Painting: a one-step note where the drag began, whose end
+                // then follows the pointer like a resize, so one drag makes
+                // one long note.
+                let note = NoteEvent::new(step, 1, degree, 100);
+                self.rolls[track].notes.push(note);
+                self.push_roll(track);
+                Some(DragMode::Edit {
+                    index: self.rolls[track].notes.len() - 1,
+                    grip: roll_edit::Grip::End,
+                    original: note,
+                    // Half a step in, so the end covers the cell under the
+                    // pointer rather than waiting for its middle.
+                    anchor_steps: step as f32 + 0.5,
+                    anchor_degree: i32::from(degree),
+                })
+            } else {
+                None
             };
-            self.drag = Some(Drag { track, mode });
+            self.drag = mode.map(|mode| Drag { track, mode });
         }
         if response.drag_stopped() {
             self.drag = None;
@@ -1012,39 +1001,45 @@ impl MononymApp {
             && let Some(drag) = self.drag
             && drag.track == track
             && let Some(pos) = response.interact_pointer_pos()
-            && let Some((step, degree)) = cell(pos)
         {
-            let new_length = self.rolls[track].note_length as usize;
             let notes = &mut self.rolls[track].notes;
-            let changed = match drag.mode {
-                DragMode::Paint => {
-                    if notes
-                        .iter()
-                        .any(|note| note.start as usize == step && note.degree == degree)
-                    {
-                        false
-                    } else {
-                        notes.push(NoteEvent::new(step, new_length, degree, 100));
-                        true
-                    }
-                }
-                DragMode::Erase => {
+            let changed = match (drag.mode, cell(pos)) {
+                (DragMode::Erase, Some((step, degree))) => {
                     let before = notes.len();
                     notes.retain(|note| !(note.degree == degree && note.contains(step)));
                     notes.len() != before
                 }
-                DragMode::Resize { index } => match notes.get_mut(index) {
-                    Some(note) => {
-                        let length = (step as i32 - note.start as i32 + 1).max(1) as u8;
-                        if note.length != length {
-                            note.length = length;
+                (
+                    DragMode::Edit {
+                        index,
+                        grip,
+                        original,
+                        anchor_steps,
+                        anchor_degree,
+                    },
+                    _,
+                ) => {
+                    // Keep a moved note on the rows the roll shows.
+                    let target = (i32::from(original.degree) + row_degree(pos) - anchor_degree)
+                        .clamp(low, high - 1);
+                    let edited = roll_edit::drag(
+                        notes,
+                        index,
+                        original,
+                        grip,
+                        to_steps(pos) - anchor_steps,
+                        target - i32::from(original.degree),
+                        steps,
+                    );
+                    match (edited, notes.get_mut(index)) {
+                        (Some(edited), Some(note)) if *note != edited => {
+                            *note = edited;
                             true
-                        } else {
-                            false
                         }
+                        _ => false,
                     }
-                    None => false,
-                },
+                }
+                _ => false,
             };
             if changed {
                 self.push_roll(track);
@@ -2118,7 +2113,7 @@ impl MononymApp {
         self.bpm = project.tempo;
         self.master_db = project.master_db;
         self.take_names = project.take_names.clone();
-        self.tuning = TuningKind::from_project(&project.tuning);
+        self.tuning = Tuning::from_project(&project.tuning);
         self.rhythm_ticks_per_step = project.rhythm.ticks_per_step;
         self.rhythm = project
             .rhythm_tracks
@@ -2189,7 +2184,7 @@ impl MononymApp {
 
         if let Some(engine) = &mut self.engine {
             let _ = engine.set_tempo(self.bpm);
-            let _ = engine.set_tuning(&self.tuning.tuning());
+            let _ = engine.set_tuning(&self.tuning.system);
             let _ = engine.set_master_volume(self.master_db);
         }
         self.push_all_rolls();
