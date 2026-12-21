@@ -106,7 +106,7 @@ pub const MAX_SAMPLES: usize = 512;
 /// A scene pick that stops the lane.
 pub const SCENE_STOP: u8 = u8::MAX;
 
-/// Clip slots per Rhythm lane (the cells down its column in the Perform grid).
+/// Clip slots per Rhythm lane or roll.
 pub const MAX_CLIPS: usize = 8;
 
 /// A Rhythm clip: one Euclidean pattern. Plain data, so it crosses the
@@ -328,11 +328,23 @@ pub enum Garbage {
     Capture(Capture),
 }
 
-/// A fixed-capacity edit of one track, precomputed by the UI.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TrackUpdate {
-    pub track: u8,
-    pub notes: TrackNotes,
+/// A roll's mix: level, mute and solo. Solo is shared with the Rhythm
+/// tracks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RollMix {
+    pub level: f32,
+    pub muted: bool,
+    pub soloed: bool,
+}
+
+impl Default for RollMix {
+    fn default() -> Self {
+        Self {
+            level: 1.0,
+            muted: false,
+            soloed: false,
+        }
+    }
 }
 
 // Commands carry fixed-size track data by value so the audio callback never
@@ -350,7 +362,25 @@ pub enum Command {
         bpm: f64,
     },
     SetPlaying(bool),
-    SetTrack(TrackUpdate),
+    /// Stores a roll clip in a slot, or empties it. Editing the playing
+    /// clip is heard from the next time its steps come round; emptying the
+    /// playing slot stops the roll on the next bar.
+    SetRollClip {
+        track: u8,
+        slot: u8,
+        notes: Option<TrackNotes>,
+    },
+    /// Starts a roll's clip from its step 0 on the next bar (at once when
+    /// stopped).
+    LaunchRollClip {
+        track: u8,
+        slot: u8,
+    },
+    /// Silences a roll from the next bar, releasing its notes.
+    StopRoll {
+        track: u8,
+    },
+    SetRollMix([RollMix; MAX_TRACKS]),
     SetTrackVoice {
         track: u8,
         voice: TrackVoice,
@@ -376,13 +406,15 @@ pub enum Command {
     StopLane {
         lane: u8,
     },
-    /// Silences every lane from the next bar; the clock keeps running.
+    /// Silences every lane and roll from the next bar; the clock keeps
+    /// running.
     StopAllClips,
-    /// Lane i plays clip slot `picks[i]` from the next bar, or stops for
-    /// [`SCENE_STOP`] (or an empty slot). One command, so no lane can miss
-    /// the bar.
+    /// Lane i plays clip slot `picks[i]` from the next bar, and roll i plays
+    /// `roll_picks[i]`; [`SCENE_STOP`] (or an empty slot) stops it. One
+    /// command, so nothing can miss the bar.
     LaunchScene {
         picks: [u8; MAX_RHYTHM],
+        roll_picks: [u8; MAX_TRACKS],
     },
     /// Restarts every Rhythm track and roll from step 0: on the next Rhythm
     /// step when playing, at once when stopped.

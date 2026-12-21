@@ -19,7 +19,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .enumerate()
         .map(|(ordinal, (step, _))| NoteEvent::new(step, 1, ordinal as i16, 100))
         .collect();
-    engine.set_track(0, TrackNotes::from_notes(16, &notes))?;
+    engine.set_roll_clip(0, 0, Some(TrackNotes::from_notes(16, &notes)))?;
+    engine.launch_roll_clip(0, 0)?;
     engine.set_tempo(100.0)?;
     engine.play()?;
     sleep(Duration::from_secs(4));

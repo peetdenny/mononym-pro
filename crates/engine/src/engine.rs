@@ -12,15 +12,15 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use crate::clock::Clock;
 use crate::command::{
-    Command, Garbage, MAX_RHYTHM, MAX_TRACKS, RhythmUpdate, TrackNotes, TrackUpdate, TrackVoice,
-    TuningTable,
+    Command, Garbage, MAX_RHYTHM, MAX_TRACKS, RhythmUpdate, RollMix, SCENE_STOP, TrackNotes,
+    TrackVoice, TuningTable,
 };
 use crate::master::PeakMeter;
 use crate::recorder::{self, Capture, Take};
 use crate::rhythm::{Rhythm, RhythmShared};
 use crate::sampler::{Sampler, pitch_rate};
 use crate::samples::SampleData;
-use crate::sequencer::{Sequencer, StepActivity};
+use crate::sequencer::{RollShared, Sequencer, StepActivity};
 use crate::synth::Synth;
 
 const NO_STEP: usize = usize::MAX;
@@ -104,6 +104,7 @@ pub struct Engine {
     tick: Arc<AtomicU64>,
     meter: Arc<PeakMeter>,
     rhythm: Arc<RhythmShared>,
+    rolls: Arc<RollShared>,
     garbage: Consumer<Garbage>,
     sample_rate: f64,
     device_lost: Arc<AtomicBool>,
@@ -145,6 +146,7 @@ impl Engine {
             Arc::clone(&meter),
         );
         let rhythm = processor.rhythm.shared();
+        let rolls = processor.sequencer.shared();
 
         let device_lost = Arc::new(AtomicBool::new(false));
         let lost_flag = Arc::clone(&device_lost);
@@ -170,6 +172,7 @@ impl Engine {
             tick,
             meter,
             rhythm,
+            rolls,
             garbage,
             sample_rate,
             device_lost,
@@ -179,6 +182,11 @@ impl Engine {
     /// What the Rhythm tracks are playing, as the audio thread last saw it.
     pub fn rhythm_state(&self) -> Arc<RhythmShared> {
         Arc::clone(&self.rhythm)
+    }
+
+    /// What the rolls are playing, as the audio thread last saw it.
+    pub fn roll_state(&self) -> Arc<RollShared> {
+        Arc::clone(&self.rolls)
     }
 
     /// Drops whatever the audio thread has handed back. Call once a frame.
@@ -230,14 +238,42 @@ impl Engine {
         self.send(Command::SetTempo { bpm })
     }
 
-    pub fn set_track(&mut self, track: usize, notes: TrackNotes) -> Result<(), EngineError> {
+    /// Stores a roll clip (or empties the slot).
+    pub fn set_roll_clip(
+        &mut self,
+        track: usize,
+        slot: usize,
+        notes: Option<TrackNotes>,
+    ) -> Result<(), EngineError> {
         if track >= MAX_TRACKS {
             return Err(EngineError::TrackOutOfRange(track));
         }
-        self.send(Command::SetTrack(TrackUpdate {
+        self.send(Command::SetRollClip {
             track: track as u8,
+            slot: slot as u8,
             notes,
-        }))
+        })
+    }
+
+    pub fn launch_roll_clip(&mut self, track: usize, slot: usize) -> Result<(), EngineError> {
+        if track >= MAX_TRACKS {
+            return Err(EngineError::TrackOutOfRange(track));
+        }
+        self.send(Command::LaunchRollClip {
+            track: track as u8,
+            slot: slot as u8,
+        })
+    }
+
+    pub fn stop_roll(&mut self, track: usize) -> Result<(), EngineError> {
+        if track >= MAX_TRACKS {
+            return Err(EngineError::TrackOutOfRange(track));
+        }
+        self.send(Command::StopRoll { track: track as u8 })
+    }
+
+    pub fn set_roll_mix(&mut self, mix: [RollMix; MAX_TRACKS]) -> Result<(), EngineError> {
+        self.send(Command::SetRollMix(mix))
     }
 
     pub fn set_track_voice(&mut self, track: usize, voice: TrackVoice) -> Result<(), EngineError> {
@@ -282,11 +318,17 @@ impl Engine {
         self.send(Command::StopAllClips)
     }
 
-    /// Launches a scene: lane slot i plays clip `picks[i]`, or stops for
-    /// `None`.
-    pub fn launch_scene(&mut self, picks: [Option<usize>; MAX_RHYTHM]) -> Result<(), EngineError> {
+    /// Launches a scene: lane slot i plays clip `picks[i]` and roll i plays
+    /// `roll_picks[i]`, or stops for `None`.
+    pub fn launch_scene(
+        &mut self,
+        picks: [Option<usize>; MAX_RHYTHM],
+        roll_picks: [Option<usize>; MAX_TRACKS],
+    ) -> Result<(), EngineError> {
+        let encode = |pick: Option<usize>| pick.map_or(SCENE_STOP, |slot| slot as u8);
         self.send(Command::LaunchScene {
-            picks: picks.map(|pick| pick.map_or(crate::command::SCENE_STOP, |slot| slot as u8)),
+            picks: picks.map(encode),
+            roll_picks: roll_picks.map(encode),
         })
     }
 
@@ -389,6 +431,10 @@ struct AudioProcessor {
     bus_level: [Ramp; MAX_TRACKS],
     bus_gains: [f32; MAX_TRACKS],
     gate_killed: [bool; MAX_TRACKS],
+    roll_mix: [RollMix; MAX_TRACKS],
+    roll_gate: [Ramp; MAX_TRACKS],
+    roll_level: [Ramp; MAX_TRACKS],
+    roll_gains: [f32; MAX_TRACKS],
     master: Ramp,
     capture: Option<Capture>,
     take: Option<Arc<SampleData>>,
@@ -433,6 +479,10 @@ impl AudioProcessor {
             bus_level: [Ramp::new(0.0); MAX_TRACKS],
             bus_gains: [0.0; MAX_TRACKS],
             gate_killed: [true; MAX_TRACKS],
+            roll_mix: [RollMix::default(); MAX_TRACKS],
+            roll_gate: [Ramp::new(1.0); MAX_TRACKS],
+            roll_level: [Ramp::new(1.0); MAX_TRACKS],
+            roll_gains: [1.0; MAX_TRACKS],
             master: Ramp::new(1.0),
             capture: None,
             take: None,
@@ -462,9 +512,18 @@ impl AudioProcessor {
                 self.sequencer.set_playing(playing);
                 self.update_bus_targets();
             }
-            Command::SetTrack(update) => self
-                .sequencer
-                .set_track(update.track as usize, update.notes),
+            Command::SetRollClip { track, slot, notes } => {
+                self.sequencer
+                    .set_clip(track as usize, slot as usize, notes)
+            }
+            Command::LaunchRollClip { track, slot } => {
+                self.sequencer.launch(track as usize, slot as usize)
+            }
+            Command::StopRoll { track } => self.sequencer.stop(track as usize),
+            Command::SetRollMix(mix) => {
+                self.roll_mix = mix;
+                self.update_bus_targets();
+            }
             Command::SetTrackVoice { track, voice } => {
                 // Notes already sounding finish on the voice they started on.
                 if let Some(slot) = self.voices.get_mut(track as usize) {
@@ -480,10 +539,15 @@ impl AudioProcessor {
             }
             Command::LaunchClip { lane, slot } => self.rhythm.launch(lane as usize, slot as usize),
             Command::StopLane { lane } => self.rhythm.stop_lane(lane as usize),
-            Command::StopAllClips => self.rhythm.stop_all(),
-            Command::LaunchScene { picks } => self.rhythm.launch_scene(
-                picks.map(|pick| (pick != crate::command::SCENE_STOP).then_some(pick)),
-            ),
+            Command::StopAllClips => {
+                self.rhythm.stop_all();
+                self.sequencer.stop_all();
+            }
+            Command::LaunchScene { picks, roll_picks } => {
+                let decode = |pick: u8| (pick != SCENE_STOP).then_some(pick);
+                self.rhythm.launch_scene(picks.map(decode));
+                self.sequencer.launch_scene(roll_picks.map(decode));
+            }
             Command::ResetClock => {
                 self.rhythm.request_reset();
                 if !self.clock.is_playing() {
@@ -554,7 +618,21 @@ impl AudioProcessor {
     }
 
     fn update_bus_targets(&mut self) {
-        let (gates, levels) = self.rhythm.gains();
+        // Solo is one group across rolls and Rhythm tracks.
+        let roll_solo = self.roll_mix.iter().any(|mix| mix.soloed);
+        let any_solo = roll_solo || self.rhythm.any_solo();
+        for (index, mix) in self.roll_mix.iter().enumerate() {
+            let audible = !mix.muted && (!any_solo || mix.soloed);
+            self.roll_gate[index].set_target(
+                if audible { 1.0 } else { 0.0 },
+                MUTE_RAMP_SECS * self.sample_rate as f32,
+            );
+            self.roll_level[index].set_target(
+                mix.level.clamp(0.0, 1.0),
+                LEVEL_RAMP_SECS * self.sample_rate as f32,
+            );
+        }
+        let (gates, levels) = self.rhythm.gains(roll_solo);
         for index in 0..MAX_RHYTHM.min(MAX_TRACKS) {
             self.bus_gate[index].set_target(gates[index], MUTE_RAMP_SECS * self.sample_rate as f32);
             self.bus_level[index]
@@ -686,11 +764,18 @@ impl AudioProcessor {
                 }
             }
 
-            let synth = self.synth.render_sample();
+            for index in 0..MAX_TRACKS {
+                self.roll_gains[index] =
+                    self.roll_gate[index].next() * self.roll_level[index].next();
+            }
+
+            let synth = self.synth.render_sample_with(&self.roll_gains);
             let garbage = &mut self.garbage;
-            let samples = self.sampler.render_frame(&self.bus_gains, &mut |old| {
-                retire(garbage, Garbage::Sample(old))
-            });
+            let samples =
+                self.sampler
+                    .render_frame(&self.bus_gains, &self.roll_gains, &mut |old| {
+                        retire(garbage, Garbage::Sample(old))
+                    });
             let take = self.render_take();
             let gain = self.master.next();
             // Auditions are heard and metered but left out of recordings.
@@ -851,6 +936,18 @@ mod tests {
         commands
     }
 
+    /// A roll with `notes` in clip slot 0, launched.
+    fn roll(track: u8, notes: TrackNotes) -> Vec<Command> {
+        vec![
+            Command::SetRollClip {
+                track,
+                slot: 0,
+                notes: Some(notes),
+            },
+            Command::LaunchRollClip { track, slot: 0 },
+        ]
+    }
+
     fn every_step(sample: u16, level: f32) -> RhythmTrackParams {
         RhythmTrackParams {
             steps: 4,
@@ -937,13 +1034,13 @@ mod tests {
             id: 1,
             data: Some(sample(0.2)),
         });
-        harness.send(Command::SetTrack(TrackUpdate {
-            track: 0,
-            notes: TrackNotes::from_notes(
+        harness.send_all(roll(
+            0,
+            TrackNotes::from_notes(
                 16,
                 &[NoteEvent::new(0, 2, 3, 100), NoteEvent::new(4, 1, 7, 90)],
             ),
-        }));
+        ));
         harness.send_all(rhythm(&[(0, every_step(0, 1.0)), (1, every_step(1, 0.5))]));
         harness.send(Command::SetPlaying(true));
         // Warm up outside the measurement (first-use lazies in std, if any).
@@ -957,6 +1054,21 @@ mod tests {
         harness.send_all(rhythm(&[(1, edited)])); // delete track 1
         harness.send(Command::LaunchScene {
             picks: [0, 1, 255, 255, 255, 255, 255, 255],
+            roll_picks: [0, 255, 255, 255, 255, 255, 255, 255],
+        });
+        harness.send(Command::SetRollMix(
+            [RollMix {
+                level: 0.5,
+                muted: false,
+                soloed: true,
+            }; MAX_TRACKS],
+        ));
+        harness.send(Command::StopRoll { track: 0 });
+        harness.send(Command::LaunchRollClip { track: 0, slot: 0 });
+        harness.send(Command::SetRollClip {
+            track: 0,
+            slot: 1,
+            notes: Some(TrackNotes::from_notes(8, &[NoteEvent::new(0, 1, 2, 100)])),
         });
         harness.send(Command::StopAllClips);
         harness.send(Command::SetSample {
@@ -1001,10 +1113,7 @@ mod tests {
     #[test]
     fn reset_restarts_rolls_with_the_rhythm_on_a_step() {
         let mut harness = Harness::new();
-        harness.send(Command::SetTrack(TrackUpdate {
-            track: 0,
-            notes: TrackNotes::from_notes(16, &[]),
-        }));
+        harness.send_all(roll(0, TrackNotes::from_notes(16, &[])));
         harness.send_all(rhythm(&[(0, every_step(0, 1.0))]));
         harness.send(Command::SetPlaying(true));
         // 120 BPM at 48 kHz: 250 samples a tick, 6000 a 16th step.
@@ -1026,10 +1135,7 @@ mod tests {
             NoteEvent::new(0, 8, 6, 100),
             NoteEvent::new(0, 8, 11, 100),
         ];
-        harness.send(Command::SetTrack(TrackUpdate {
-            track: 0,
-            notes: TrackNotes::from_notes(16, &chord),
-        }));
+        harness.send_all(roll(0, TrackNotes::from_notes(16, &chord)));
         harness.send(Command::SetPlaying(true));
         // Into step 1 of the chord's 8.
         harness.peak(6000 + 1000);
@@ -1048,10 +1154,7 @@ mod tests {
                 root: Cents::C4,
             },
         });
-        harness.send(Command::SetTrack(TrackUpdate {
-            track: 0,
-            notes: TrackNotes::from_notes(16, notes),
-        }));
+        harness.send_all(roll(0, TrackNotes::from_notes(16, notes)));
     }
 
     #[test]
@@ -1085,10 +1188,10 @@ mod tests {
                 root: Cents::C4,
             },
         });
-        harness.send(Command::SetTrack(TrackUpdate {
-            track: 0,
-            notes: TrackNotes::from_notes(16, &[NoteEvent::new(0, 4, 0, 127)]),
-        }));
+        harness.send_all(roll(
+            0,
+            TrackNotes::from_notes(16, &[NoteEvent::new(0, 4, 0, 127)]),
+        ));
         harness.send(Command::SetPlaying(true));
         assert_eq!(harness.peak(12_000), 0.0);
     }
@@ -1107,10 +1210,10 @@ mod tests {
     #[test]
     fn an_audition_plays_over_the_music_without_stopping_it() {
         let mut harness = Harness::new();
-        harness.send(Command::SetTrack(TrackUpdate {
-            track: 0,
-            notes: TrackNotes::from_notes(16, &[NoteEvent::new(0, 16, 0, 127)]),
-        }));
+        harness.send_all(roll(
+            0,
+            TrackNotes::from_notes(16, &[NoteEvent::new(0, 16, 0, 127)]),
+        ));
         harness.send(Command::SetPlaying(true));
         harness.peak(1024);
         harness.send(Command::Preview(sample(0.25)));
@@ -1122,5 +1225,88 @@ mod tests {
         // 5 ms audition fade and the synth's release, then silence.
         harness.peak(48_000);
         assert_eq!(harness.peak(1024), 0.0);
+    }
+
+    #[test]
+    fn solo_is_shared_by_rolls_and_rhythm_tracks() {
+        let mut harness = Harness::new();
+        harness.send_all(rhythm(&[(0, every_step(0, 1.0))]));
+        harness.send_all(roll(0, TrackNotes::from_notes(16, &[])));
+        let soloed = |soloed: bool| RollMix {
+            soloed,
+            ..RollMix::default()
+        };
+        let mut mix = [RollMix::default(); MAX_TRACKS];
+        mix[0] = soloed(true);
+        harness.send(Command::SetRollMix(mix));
+        harness.peak(1024);
+        assert_eq!(
+            harness.processor.bus_gains[0], 0.0,
+            "a soloed roll silences drums"
+        );
+        assert_eq!(harness.processor.roll_gains[0], 1.0);
+        assert_eq!(harness.processor.roll_gains[1], 0.0, "and other rolls");
+
+        mix[0] = soloed(false);
+        harness.send(Command::SetRollMix(mix));
+        let mut drums = every_step(0, 1.0);
+        drums.soloed = true;
+        harness.send_all(rhythm(&[(0, drums)]));
+        harness.peak(1024);
+        assert_eq!(harness.processor.bus_gains[0], 1.0);
+        assert_eq!(
+            harness.processor.roll_gains[0], 0.0,
+            "soloed drums silence rolls"
+        );
+    }
+
+    #[test]
+    fn a_roll_level_and_mute_ramp() {
+        let mut harness = Harness::new();
+        let mut mix = [RollMix::default(); MAX_TRACKS];
+        mix[0].level = 0.5;
+        harness.send(Command::SetRollMix(mix));
+        harness.peak(1024);
+        assert!((harness.processor.roll_gains[0] - 0.5).abs() < 1e-6);
+        mix[0].muted = true;
+        harness.send(Command::SetRollMix(mix));
+        // One sample in, the 5 ms ramp has only just begun.
+        let mut one = [0.0f32; 1];
+        harness.processor.process(&mut one);
+        assert!(harness.processor.roll_gains[0] > 0.4);
+        harness.peak(1024);
+        assert_eq!(harness.processor.roll_gains[0], 0.0);
+    }
+
+    #[test]
+    fn a_scene_switches_rolls_and_rhythm_on_the_same_bar() {
+        let mut harness = Harness::new();
+        harness.send_all(rhythm(&[(0, every_step(0, 1.0))]));
+        harness.send(Command::SetClip {
+            lane: 0,
+            slot: 1,
+            clip: Some(every_step(0, 1.0).clip()),
+        });
+        harness.send_all(roll(0, TrackNotes::from_notes(16, &[])));
+        harness.send(Command::SetRollClip {
+            track: 0,
+            slot: 2,
+            notes: Some(TrackNotes::from_notes(16, &[])),
+        });
+        harness.send(Command::SetPlaying(true));
+        harness.peak(6000 * 5);
+        harness.send(Command::LaunchScene {
+            picks: [1, 255, 255, 255, 255, 255, 255, 255],
+            roll_picks: [2, 255, 255, 255, 255, 255, 255, 255],
+        });
+        let rhythm = harness.processor.rhythm.shared();
+        let rolls = harness.processor.sequencer.shared();
+        // Just short of the bar (96 000 samples), nothing has switched.
+        harness.peak(6000 * 10);
+        assert_eq!(rhythm.slot(0).and_then(|view| view.playing), Some(0));
+        assert_eq!(rolls.roll(0).playing, Some(0));
+        harness.peak(6000);
+        assert_eq!(rhythm.slot(0).and_then(|view| view.playing), Some(1));
+        assert_eq!(rolls.roll(0).playing, Some(2));
     }
 }
