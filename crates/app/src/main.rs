@@ -3514,6 +3514,7 @@ impl MononymApp {
         let mut action = None;
         let mut clip_input: Option<(usize, ClipInput)> = None;
         let mut edit: Option<(usize, usize)> = None;
+        let mut remove_from_scene: Option<(usize, usize)> = None;
         let mut scene_menu: Option<(usize, SceneMenu)> = None;
         let mut mix_changed = false;
 
@@ -3711,6 +3712,16 @@ impl MononymApp {
                 if response.clicked() {
                     action = Some(PerformAction::LaunchClip { lane: index, slot });
                 }
+                let in_scenes: Vec<(usize, String)> = track
+                    .scenes_using(slot)
+                    .into_iter()
+                    .map(|scene| {
+                        let name = self.scene_names[scene]
+                            .clone()
+                            .unwrap_or_else(|| format!("Scene {}", scene + 1));
+                        (scene, name)
+                    })
+                    .collect();
                 response.context_menu(|ui| {
                     if ui.button("Rename").clicked() {
                         clip_input = Some((index, ClipInput::Rename(slot)));
@@ -3721,6 +3732,21 @@ impl MononymApp {
                     if ui.button("Edit").clicked() {
                         edit = Some((index, slot));
                         ui.close();
+                    }
+                    // Taking a clip out of a scene keeps the clip; that
+                    // scene stops this track instead.
+                    if in_scenes.is_empty() {
+                        ui.add_enabled(false, egui::Button::new("Remove from scene"))
+                            .on_disabled_hover_text("No scene plays this clip");
+                    } else {
+                        ui.menu_button("Remove from scene", |ui| {
+                            for (scene, name) in &in_scenes {
+                                if ui.button(name).clicked() {
+                                    remove_from_scene = Some((index, *scene));
+                                    ui.close();
+                                }
+                            }
+                        });
                     }
                 });
             }
@@ -3855,6 +3881,14 @@ impl MononymApp {
         }
         if let Some((index, input)) = clip_input {
             self.clip_input(index, input);
+        }
+        if let Some((index, scene)) = remove_from_scene
+            && let Some(pick) = self
+                .rhythm
+                .get_mut(index)
+                .and_then(|track| track.scene_clips.get_mut(scene))
+        {
+            *pick = None;
         }
         if let Some((index, slot)) = edit {
             self.selected_track = Some(index);

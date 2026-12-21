@@ -57,7 +57,7 @@ The Perform view is for playing, so **a click launches**. That's the opposite of
 - **Click a clip:** launch it on the next bar. Clicking a queued clip again keeps it queued.
 - **Click an empty cell:** nothing (Peet's decision, so a stray tap doesn't stop a track). Stopping a track is the ■ under its column.
 - **Click a scene button:** launch the scene.
-- **Right-click a clip:** Rename, or **Edit** (opens the Rhythm view with that track and clip selected). Delete clip was removed in PR 6: clips are deleted only in the Rhythm view.
+- **Right-click a clip:** Rename, or **Edit** (opens the Rhythm view with that track and clip selected). Delete clip was replaced in PR 6 by Remove from scene: clips are deleted only in the Rhythm view.
 - **Right-click an empty cell:** New clip (copies the track's playing clip, as + does in the strip), without launching it.
 - **Right-click a scene button:** Rename. (Capture playing clips is left for later: see the backlog.)
 
