@@ -14,7 +14,7 @@ So this step goes straight to Rhythm clips.
 ## Model
 
 - A **Rhythm lane** is today's Rhythm track minus its pattern. It owns name, colour, sample, level, pitch, mute and solo.
-- A **clip** is a pattern: steps, hits, rotate and offset. Each lane has **8 clip slots**, numbered 1 to 8. Slot n becomes scene n in step 2. That's 8 because a Launchpad Mini is 8 × 8, and 8 rows fit at 1280 × 760.
+- A **clip** is a pattern: steps, hits, rotate and offset. Each lane has **8 clip slots**, numbered 1 to 8. In the Perform grid they are the cells down the lane's column (scenes pick from them; see the scenes pick any clip spec). That's 8 because a Launchpad Mini is 8 × 8, and 8 rows fit at 1280 × 760.
 - Each lane plays at most one clip. A lane with no clip playing is silent but keeps its place in the mix (mute, solo and level still work).
 
 ## Launching

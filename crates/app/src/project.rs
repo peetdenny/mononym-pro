@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 /// Version 2 added sampled roll voices (`Roll::sample` and `root_note`).
-pub const PROJECT_VERSION: u32 = 4;
+pub const PROJECT_VERSION: u32 = 5;
 pub const PROJECT_FILE: &str = "project.ron";
 pub const RECOVERY_FILE: &str = "recovery.ron";
 pub const SAMPLES_DIR: &str = "samples";
@@ -227,7 +227,16 @@ impl RhythmClip {
     }
 }
 
-/// A row of the Perform grid: clip slot n on every Rhythm track.
+/// A new track plays its clip 1 in scene 1 and stops in the others.
+pub fn default_scene_clips() -> Vec<Option<usize>> {
+    let mut picks = vec![None; CLIP_SLOTS];
+    picks[0] = Some(0);
+    picks
+}
+
+/// A scene's name. What it plays is stored on each track
+/// ([`RhythmTrack::scene_clips`]), so deleting a track takes its choices
+/// with it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Scene {
@@ -243,6 +252,9 @@ pub struct RhythmTrack {
     pub clips: Vec<Option<RhythmClip>>,
     /// The slot playing, or `None` for a silent track.
     pub playing: Option<usize>,
+    /// Entry n is this track's choice in scene n: a clip slot, or `None` to
+    /// stop.
+    pub scene_clips: Vec<Option<usize>>,
     /// Sample name; `Project::samples` maps it to a file in the project.
     pub sample: Option<String>,
     pub level: f32,
@@ -271,6 +283,7 @@ impl Default for RhythmTrack {
             colour: 0,
             clips,
             playing: Some(0),
+            scene_clips: default_scene_clips(),
             sample: None,
             level: 0.8,
             pitch: 0.0,
@@ -413,6 +426,9 @@ impl Project {
         if self.version < 4 {
             self = migrate_v3_to_v4(self);
         }
+        if self.version < 5 {
+            self = migrate_v4_to_v5(self);
+        }
         self.version = PROJECT_VERSION;
         self
     }
@@ -440,6 +456,11 @@ impl Project {
             track.playing = track
                 .playing
                 .filter(|slot| track.clips.get(*slot).is_some_and(Option::is_some));
+            track.scene_clips.resize(CLIP_SLOTS, None);
+            let clips = &track.clips;
+            for pick in &mut track.scene_clips {
+                *pick = pick.filter(|slot| clips.get(*slot).is_some_and(Option::is_some));
+            }
             track.level = finite(f64::from(track.level), 0.8) as f32;
             track.level = track.level.clamp(0.0, 1.0);
             track.pitch = (finite(f64::from(track.pitch), 0.0) as f32).clamp(-24.0, 24.0);
@@ -503,6 +524,24 @@ fn migrate_v2_to_v3(mut project: Project) -> Project {
 /// the defaults describe; the bump stops an older Mononym from dropping
 /// names silently when it saves.
 fn migrate_v3_to_v4(project: Project) -> Project {
+    project
+}
+
+/// Version 5 lets a scene pick any clip on each track. In version 4 scene n
+/// was clip slot n on every track, with an empty slot stopping the track;
+/// writing that out as choices keeps old projects playing the same.
+fn migrate_v4_to_v5(mut project: Project) -> Project {
+    for track in &mut project.rhythm_tracks {
+        track.scene_clips = (0..CLIP_SLOTS)
+            .map(|scene| {
+                track
+                    .clips
+                    .get(scene)
+                    .is_some_and(Option::is_some)
+                    .then_some(scene)
+            })
+            .collect();
+    }
     project
 }
 
@@ -869,6 +908,38 @@ mod tests {
         assert_eq!(
             project.rhythm_tracks[0].clips[0].as_ref().unwrap().name,
             None
+        );
+    }
+
+    #[test]
+    fn a_version_4_project_keeps_row_scenes() {
+        let text = "(version: 4, rhythm_tracks: [(clips: [Some((steps: 5)), None, Some((steps: 7))], playing: Some(0))])";
+        let project = Project::from_ron(text).unwrap().migrated().validated();
+        let track = &project.rhythm_tracks[0];
+        assert_eq!(
+            track.scene_clips,
+            vec![Some(0), None, Some(2), None, None, None, None, None]
+        );
+        let again = Project::from_ron(&project.to_ron())
+            .unwrap()
+            .migrated()
+            .validated();
+        assert_eq!(again.rhythm_tracks[0].scene_clips, track.scene_clips);
+    }
+
+    #[test]
+    fn scene_choices_of_empty_slots_become_stop() {
+        let project = Project {
+            rhythm_tracks: vec![RhythmTrack {
+                scene_clips: vec![Some(0), Some(5), Some(99)],
+                ..RhythmTrack::default()
+            }],
+            ..Project::default()
+        }
+        .validated();
+        assert_eq!(
+            project.rhythm_tracks[0].scene_clips,
+            vec![Some(0), None, None, None, None, None, None, None]
         );
     }
 

@@ -103,7 +103,10 @@ impl TrackNotes {
 /// Maximum samples the engine holds at once (every sample any track uses).
 pub const MAX_SAMPLES: usize = 512;
 
-/// Clip slots per Rhythm lane. Slot n is scene n in the Perform grid.
+/// A scene pick that stops the lane.
+pub const SCENE_STOP: u8 = u8::MAX;
+
+/// Clip slots per Rhythm lane (the cells down its column in the Perform grid).
 pub const MAX_CLIPS: usize = 8;
 
 /// A Rhythm clip: one Euclidean pattern. Plain data, so it crosses the
@@ -375,10 +378,11 @@ pub enum Command {
     },
     /// Silences every lane from the next bar; the clock keeps running.
     StopAllClips,
-    /// Every lane plays its clip in slot `scene` from the next bar; a lane
-    /// with that slot empty stops. One command, so no lane can miss the bar.
+    /// Lane i plays clip slot `picks[i]` from the next bar, or stops for
+    /// [`SCENE_STOP`] (or an empty slot). One command, so no lane can miss
+    /// the bar.
     LaunchScene {
-        scene: u8,
+        picks: [u8; MAX_RHYTHM],
     },
     /// Restarts every Rhythm track and roll from step 0: on the next Rhythm
     /// step when playing, at once when stopped.

@@ -422,21 +422,20 @@ impl Rhythm {
         }
     }
 
-    /// Launches scene `scene`: every lane plays its clip in that slot, and a
-    /// lane whose slot is empty stops, all on the same bar (at once when
-    /// stopped).
-    pub fn launch_scene(&mut self, scene: usize) {
-        if scene >= MAX_CLIPS {
-            return;
-        }
-        for lane in 0..MAX_RHYTHM {
+    /// Launches a scene: lane i plays clip `picks[i]`, or stops for `None`
+    /// (or an empty slot), all on the same bar (at once when stopped).
+    pub fn launch_scene(&mut self, picks: [Option<u8>; MAX_RHYTHM]) {
+        for (lane, pick) in picks.into_iter().enumerate() {
             if self.tracks[lane].is_none() {
                 continue;
             }
-            if self.clips[lane][scene].is_some() {
-                self.launch(lane, scene);
-            } else {
-                self.stop_lane(lane);
+            match pick.filter(|slot| {
+                self.clips[lane]
+                    .get(*slot as usize)
+                    .is_some_and(Option::is_some)
+            }) {
+                Some(slot) => self.launch(lane, slot as usize),
+                None => self.stop_lane(lane),
             }
         }
     }
@@ -1051,7 +1050,8 @@ mod tests {
         rhythm.set_clip(0, 2, Some(clip(3, 3)));
         rhythm.set_clip(1, 2, Some(clip(5, 5)));
         run(&mut rhythm, 3);
-        rhythm.launch_scene(2);
+        // Lane 2's pick is a slot it has no clip in, which stops it too.
+        rhythm.launch_scene([Some(2), Some(2), Some(2), None, None, None, None, None]);
         let queued: Vec<_> = (0..3)
             .map(|lane| rhythm.shared().slot(lane).unwrap().queued)
             .collect();
@@ -1078,12 +1078,31 @@ mod tests {
     }
 
     #[test]
+    fn a_scene_can_mix_clips_from_different_slots() {
+        let mut rhythm = playing(&[(0, track(4, 4)), (1, track(4, 4)), (2, track(4, 4))]);
+        rhythm.set_clip(1, 3, Some(clip(3, 3)));
+        rhythm.set_clip(2, 2, Some(clip(5, 5)));
+        run(&mut rhythm, 1);
+        rhythm.launch_scene([Some(0), Some(3), Some(2), None, None, None, None, None]);
+        run(&mut rhythm, BAR);
+        let playing: Vec<_> = (0..3)
+            .map(|lane| rhythm.shared().slot(lane).unwrap().playing)
+            .collect();
+        assert_eq!(playing, vec![Some(0), Some(3), Some(2)]);
+        // Lane 0 picked the clip it was already playing: it restarts on the bar.
+        assert_eq!(phase(&rhythm, 0), Phase::At(0));
+        rhythm.launch_scene([None; MAX_RHYTHM]);
+        run(&mut rhythm, BAR);
+        assert!((0..3).all(|lane| rhythm.shared().slot(lane).unwrap().playing.is_none()));
+    }
+
+    #[test]
     fn a_scene_while_stopped_starts_together_on_play() {
         let mut rhythm = Rhythm::default();
         send(&mut rhythm, &[(0, track(8, 1)), (1, track(8, 1))], 24);
         rhythm.set_clip(0, 4, Some(clip(3, 1)));
         rhythm.set_clip(1, 4, Some(clip(5, 1)));
-        rhythm.launch_scene(4);
+        rhythm.launch_scene([Some(4), Some(4), None, None, None, None, None, None]);
         rhythm.set_playing(true);
         let hits = run(&mut rhythm, 15);
         assert_eq!(steps_hit(&hits, 0), vec![0, 3, 6, 9, 12]);

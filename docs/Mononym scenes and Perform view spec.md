@@ -1,5 +1,7 @@
 # Mononym: scenes and Perform view spec
 
+> **Scenes changed after this was built.** A scene now picks any clip, or stop, for each track, and the grid's rows are clip numbers, not scenes. See "Mononym scenes pick any clip spec". The rest of this spec (the grid, names, clicks and keys) still holds.
+
 Approved by Peet on 21 December 2026, and updated to describe what was built. This is step 2 of the clip grid plan. Step 1 (Rhythm clips, launched on the bar) is merged. Roll clips are step 3.
 
 ## What it adds

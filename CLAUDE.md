@@ -25,7 +25,7 @@ The users are Peet and his son (8). It's an instrument for playing around, not a
 - Piano rolls step in 16ths (24 ticks).
 - Rhythm tracks share one step length: 8th = 48 ticks, 16th = 24, 32nd = 12, 16th triplet = 16. This applies to Rhythm tracks only.
 - Rhythm tracks are in **polymeter**: each moves forward one step per Rhythm step, and patterns realign every LCM of their step counts.
-- Each Rhythm track (lane) holds up to 8 **clips** (patterns) and plays at most one. **Scene** n is clip slot n on every track; launching it switches every track on the same bar, and a track with an empty cell in that row stops. A **bar** is 4 beats (384 ticks) counted from Play or Reset; every step length divides it.
+- Each Rhythm track (lane) holds up to 8 **clips** (patterns) and plays at most one. A **scene** picks one clip, or stop, for each track; launching it switches every track on the same bar. A **bar** is 4 beats (384 ticks) counted from Play or Reset; every step length divides it.
 - From Play (or Reset) with no edits, `step = (globalStep - offset) mod n`, and the track is silent while `globalStep < offset`. A clip launched while playing starts at its step 0 on the next bar, so then `step = (globalStep - launchStep - offset) mod n`. Rotation is applied as `pattern[i] = base[(i + r) mod n]`.
 - Each track keeps its own position, so a live edit doesn't snap it back to that formula:
   - **Steps** lands on the track's next step and carries on from the same place: on step 4 of 8, changing to 12 plays step 5 of 12 next. If the next step doesn't exist in the new length (step 6 of 8 changed to 4), the track starts a new cycle at step 0.

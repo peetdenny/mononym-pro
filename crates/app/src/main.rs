@@ -369,18 +369,20 @@ fn copy_name(name: Option<&str>, taken: &[&str]) -> Option<String> {
     })
 }
 
-/// Whether a scene matches what's playing: every lane with a clip in that
-/// row plays it, and every lane with an empty cell there is silent. Each
-/// lane is (the slot it plays, whether its cell in the row holds a clip).
-fn scene_lit(scene: usize, lanes: &[(Option<usize>, bool)]) -> bool {
-    lanes.iter().any(|(_, has_clip)| *has_clip)
-        && lanes.iter().all(|(playing, has_clip)| {
-            if *has_clip {
-                *playing == Some(scene)
-            } else {
-                playing.is_none()
-            }
-        })
+/// Whether a scene matches what's playing: every lane plays the clip the
+/// scene picks for it, and every lane it stops is silent. Each lane is (the
+/// slot it plays, the scene's pick). An empty scene is never lit.
+fn scene_lit(lanes: &[(Option<usize>, Option<usize>)]) -> bool {
+    lanes.iter().any(|(_, pick)| pick.is_some())
+        && lanes.iter().all(|(playing, pick)| playing == pick)
+}
+
+/// What was chosen in a scene button's menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SceneMenu {
+    Save,
+    Rename,
+    Clear,
 }
 
 /// One line of text, cut short with "…" if it doesn't fit `width`.
@@ -406,6 +408,9 @@ struct EuclidTrackState {
     clips: [Option<Cycle>; MAX_CLIPS],
     /// Each slot's clip name, if it has one.
     clip_names: [Option<String>; MAX_CLIPS],
+    /// Entry n is this track's choice in scene n: a clip slot, or `None`
+    /// to stop.
+    scene_clips: [Option<usize>; MAX_CLIPS],
     /// The slot the editor (and the rings' faint outer dots) show.
     selected: usize,
     /// The slot last launched: playing, or starting on the next bar. `None`
@@ -430,6 +435,7 @@ impl EuclidTrackState {
             colour: index,
             clips,
             clip_names: Default::default(),
+            scene_clips: std::array::from_fn(|scene| (scene == 0).then_some(0)),
             selected: 0,
             launched: Some(0),
             sample: None,
@@ -453,6 +459,40 @@ impl EuclidTrackState {
     /// The selected clip's pattern (empty for an empty slot).
     fn pattern(&self) -> Vec<bool> {
         self.clip().map(|clip| clip.pattern()).unwrap_or_default()
+    }
+
+    /// The clip this track plays in `scene`, if that slot still holds one.
+    fn scene_pick(&self, scene: usize) -> Option<usize> {
+        self.scene_clips
+            .get(scene)
+            .copied()
+            .flatten()
+            .filter(|slot| self.clips.get(*slot).is_some_and(Option::is_some))
+    }
+
+    /// Makes what this track is playing (or starting next bar) its choice
+    /// in `scene`.
+    fn save_scene(&mut self, scene: usize) {
+        let playing = self
+            .launched
+            .filter(|slot| self.clips.get(*slot).is_some_and(Option::is_some));
+        if let Some(pick) = self.scene_clips.get_mut(scene) {
+            *pick = playing;
+        }
+    }
+
+    /// Empties a slot. Scenes that played it stop this track instead.
+    fn delete_clip(&mut self, slot: usize) {
+        self.clips[slot] = None;
+        self.clip_names[slot] = None;
+        if self.launched == Some(slot) {
+            self.launched = None;
+        }
+        for pick in &mut self.scene_clips {
+            if *pick == Some(slot) {
+                *pick = None;
+            }
+        }
     }
 
     fn clip_name(&self, slot: usize) -> Option<&str> {
@@ -567,6 +607,15 @@ fn clip_strip(
                         );
                     }
                 }
+            }
+            if slot == track.selected || response.hovered() {
+                painter.text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    format!("{}", slot + 1),
+                    egui::FontId::monospace(8.0),
+                    if clip.is_some() { BG } else { SECONDARY },
+                );
             }
             if slot == track.selected {
                 painter.rect_stroke(
@@ -925,6 +974,8 @@ struct MononymApp {
     rename: Option<(RenameTarget, String)>,
     /// Focus the rename box on its first frame.
     rename_focus: bool,
+    /// A scene waiting for "Replace with what's playing?".
+    confirm_scene_save: Option<usize>,
     delete_armed: Option<usize>,
 
     // Project state
@@ -1009,6 +1060,7 @@ impl MononymApp {
             scene_names: Default::default(),
             rename: None,
             rename_focus: false,
+            confirm_scene_save: None,
             delete_armed: None,
             config_dir: config_dir(),
             project_path: None,
@@ -2347,15 +2399,20 @@ impl MononymApp {
                 if scene >= MAX_CLIPS {
                     return;
                 }
+                let mut picks = [None; MAX_RHYTHM];
                 for track in &mut self.rhythm {
-                    track.launched = track.clips[scene].map(|_| scene);
-                    if track.launched.is_some() {
-                        track.selected = scene;
+                    let pick = track.scene_pick(scene);
+                    track.launched = pick;
+                    if let Some(slot) = pick {
+                        track.selected = slot;
+                    }
+                    if let Some(entry) = picks.get_mut(track.slot) {
+                        *entry = pick;
                     }
                 }
                 self.engine
                     .as_mut()
-                    .map(|engine| engine.launch_scene(scene))
+                    .map(|engine| engine.launch_scene(picks))
             }
         };
         if let Some(Err(err)) = result {
@@ -2443,11 +2500,7 @@ impl MononymApp {
             }
             ClipInput::Stop => self.perform(PerformAction::StopLane(index)),
             ClipInput::Delete(slot) => {
-                track.clips[slot] = None;
-                track.clip_names[slot] = None;
-                if track.launched == Some(slot) {
-                    track.launched = None;
-                }
+                track.delete_clip(slot);
                 // The editor shows the empty slot until another is picked.
                 let lane = track.slot;
                 if let Some(engine) = &mut self.engine
@@ -3308,37 +3361,56 @@ impl MononymApp {
         }
     }
 
-    /// The clip grid: a column per track, a row per scene, and a scene
-    /// button at the end of each row. Here a click launches.
+    /// The clip grid: a column per track holding its clips 1 to 8, and the
+    /// scene list beside it. Here a click launches.
     fn perform_view(&mut self, ui: &mut egui::Ui) {
         let lanes = self.rhythm.len();
+        let label_width = 18.0;
         let scene_width = 150.0;
+        let scene_gap = 18.0;
         let header = 46.0;
         let footer = 34.0;
         let gap = 6.0;
         let available = ui.available_size();
-        let column =
-            ((available.x - scene_width - gap) / lanes.max(1) as f32 - gap).clamp(60.0, 125.0);
+        let column = ((available.x - label_width - scene_gap - scene_width) / lanes.max(1) as f32
+            - gap)
+            .clamp(60.0, 125.0);
         let row = ((available.y - header - footer) / MAX_CLIPS as f32 - gap).clamp(30.0, 62.0);
-        let width = lanes as f32 * (column + gap) + scene_width;
+        let width = label_width + lanes as f32 * (column + gap) + scene_gap + scene_width;
         let height = header + MAX_CLIPS as f32 * (row + gap) + footer;
         let (area, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
-        let left = area.left();
+        let left = area.left() + label_width;
         let top = area.top();
+        let scenes_left = left + lanes as f32 * (column + gap) + scene_gap;
         let beat_on = !self.playing || self.engine_tick() / PPQ as u64 % 2 == 0;
         let states: Vec<(Option<usize>, Option<Queued>)> =
             (0..lanes).map(|index| self.lane_state(index)).collect();
         let phases: Vec<Option<Phase>> = (0..lanes)
             .map(|index| self.track_now(index).map(|(_, phase)| phase))
             .collect();
+        let scene_rect = |scene: usize| {
+            egui::Rect::from_min_size(
+                egui::pos2(scenes_left, top + header + scene as f32 * (row + gap)),
+                egui::vec2(scene_width, row),
+            )
+        };
+        // Hovering a scene outlines what it plays.
+        let hovered_scene =
+            (0..MAX_CLIPS).find(|scene| ui.rect_contains_pointer(scene_rect(*scene)));
+        let hovered_picks: Option<Vec<Option<usize>>> = hovered_scene.map(|scene| {
+            self.rhythm
+                .iter()
+                .map(|track| track.scene_pick(scene))
+                .collect()
+        });
 
         let mut action = None;
         let mut clip_input: Option<(usize, ClipInput)> = None;
         let mut edit: Option<(usize, usize)> = None;
-        let mut rename_scene = None;
+        let mut scene_menu: Option<(usize, SceneMenu)> = None;
         let mut mix_changed = false;
 
-        // Track headers: name, then mute and solo.
+        // Track headers: name, then mute and solo. "Scenes" over the scenes.
         for index in 0..lanes {
             let x = left + index as f32 * (column + gap);
             let color = track_color(self.rhythm[index].colour);
@@ -3373,10 +3445,31 @@ impl MononymApp {
                 }
             }
         }
+        ui.painter().text(
+            egui::pos2(scenes_left, top),
+            egui::Align2::LEFT_TOP,
+            "Scenes",
+            egui::FontId::proportional(13.0),
+            TEXT,
+        );
+        ui.painter().text(
+            egui::pos2(scenes_left, top + 22.0),
+            egui::Align2::LEFT_TOP,
+            "right-click to save a mix",
+            egui::FontId::proportional(11.0),
+            HINT,
+        );
 
-        // The grid.
-        for scene in 0..MAX_CLIPS {
-            let y = top + header + scene as f32 * (row + gap);
+        // The grid: each column is a track's clips 1 to 8.
+        for slot in 0..MAX_CLIPS {
+            let y = top + header + slot as f32 * (row + gap);
+            ui.painter().text(
+                egui::pos2(left - 8.0, y + row / 2.0),
+                egui::Align2::RIGHT_CENTER,
+                format!("{}", slot + 1),
+                egui::FontId::monospace(11.0),
+                HINT,
+            );
             for (index, &(playing, queued)) in states.iter().enumerate() {
                 let x = left + index as f32 * (column + gap);
                 let rect = egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(column, row));
@@ -3384,27 +3477,43 @@ impl MononymApp {
                 let color = track_color(track.colour);
                 let response = ui.interact(
                     rect,
-                    ui.id().with(("perform_cell", index, scene)),
+                    ui.id().with(("perform_cell", index, slot)),
                     egui::Sense::click(),
                 );
+                let in_hovered_scene = hovered_picks
+                    .as_ref()
+                    .is_some_and(|picks| picks.get(index).copied().flatten() == Some(slot));
                 let painter = ui.painter();
-                let Some(clip) = track.clips[scene] else {
+                let Some(clip) = track.clips[slot] else {
                     painter.rect_stroke(
                         rect,
                         4.0,
                         Stroke::new(1.0_f32, BORDER),
                         egui::StrokeKind::Inside,
                     );
+                    if response.hovered() {
+                        painter.text(
+                            rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "+",
+                            egui::FontId::proportional(16.0),
+                            SECONDARY,
+                        );
+                    }
+                    let response = response.on_hover_text("Double-click to make a clip here");
+                    if response.double_clicked() {
+                        clip_input = Some((index, ClipInput::Create(slot)));
+                    }
                     response.context_menu(|ui| {
                         if ui.button("New clip").clicked() {
-                            clip_input = Some((index, ClipInput::Create(scene)));
+                            clip_input = Some((index, ClipInput::Create(slot)));
                             ui.close();
                         }
                     });
                     continue;
                 };
-                let is_playing = playing == Some(scene);
-                let is_queued = queued == Some(Queued::Clip(scene as u8));
+                let is_playing = playing == Some(slot);
+                let is_queued = queued == Some(Queued::Clip(slot as u8));
                 let stopping = is_playing && queued == Some(Queued::Stop);
                 let lit = if is_queued || stopping {
                     beat_on != stopping
@@ -3420,7 +3529,14 @@ impl MononymApp {
                         color.gamma_multiply(0.22)
                     },
                 );
-                if response.hovered() {
+                if in_hovered_scene {
+                    painter.rect_stroke(
+                        rect,
+                        4.0,
+                        Stroke::new(2.5_f32, TEXT),
+                        egui::StrokeKind::Inside,
+                    );
+                } else if response.hovered() {
                     painter.rect_stroke(
                         rect,
                         4.0,
@@ -3447,7 +3563,7 @@ impl MononymApp {
                 let text_left = centre.x + radius + 8.0;
                 let galley = one_line(
                     ui,
-                    &clip_label(track.clip_name(scene), clip),
+                    &clip_label(track.clip_name(slot), clip),
                     12.0,
                     ink,
                     rect.right() - text_left - 6.0,
@@ -3469,36 +3585,33 @@ impl MononymApp {
                     );
                 }
                 if response.clicked() {
-                    action = Some(PerformAction::LaunchClip {
-                        lane: index,
-                        slot: scene,
-                    });
+                    action = Some(PerformAction::LaunchClip { lane: index, slot });
                 }
                 response.context_menu(|ui| {
                     if ui.button("Rename").clicked() {
-                        clip_input = Some((index, ClipInput::Rename(scene)));
+                        clip_input = Some((index, ClipInput::Rename(slot)));
                         ui.close();
                     }
                     if ui.button("Edit").clicked() {
-                        edit = Some((index, scene));
+                        edit = Some((index, slot));
                         ui.close();
                     }
                     if ui.button("Delete clip").clicked() {
-                        clip_input = Some((index, ClipInput::Delete(scene)));
+                        clip_input = Some((index, ClipInput::Delete(slot)));
                         ui.close();
                     }
                 });
             }
+        }
 
-            // The scene button.
-            let rect = egui::Rect::from_min_size(
-                egui::pos2(left + lanes as f32 * (column + gap), y),
-                egui::vec2(scene_width, row),
-            );
-            let lanes_now: Vec<(Option<usize>, bool)> = (0..lanes)
-                .map(|index| (states[index].0, self.rhythm[index].clips[scene].is_some()))
+        // The scene list.
+        for scene in 0..MAX_CLIPS {
+            let rect = scene_rect(scene);
+            let lanes_now: Vec<(Option<usize>, Option<usize>)> = (0..lanes)
+                .map(|index| (states[index].0, self.rhythm[index].scene_pick(scene)))
                 .collect();
-            let lit = scene_lit(scene, &lanes_now);
+            let empty = lanes_now.iter().all(|(_, pick)| pick.is_none());
+            let lit = scene_lit(&lanes_now);
             let response = ui.interact(
                 rect,
                 ui.id().with(("perform_scene", scene)),
@@ -3506,12 +3619,18 @@ impl MononymApp {
             );
             let fill = if lit {
                 PLAYHEAD
-            } else if response.hovered() {
+            } else if response.hovered() && !empty {
                 BORDER
             } else {
                 INPUT
             };
-            let ink = if lit { BG } else { TEXT };
+            let ink = if lit {
+                BG
+            } else if empty {
+                HINT
+            } else {
+                TEXT
+            };
             ui.painter().rect_filled(rect, 4.0, fill);
             ui.painter().text(
                 egui::pos2(rect.left() + 12.0, rect.center().y),
@@ -3533,27 +3652,44 @@ impl MononymApp {
                 egui::FontId::monospace(11.0),
                 if lit { BG } else { HINT },
             );
-            let response = response.on_hover_text(format!(
-                "Play this row from the next bar (key {})",
-                scene + 1
-            ));
-            if response.clicked() {
+            let response = response.on_hover_text(if empty {
+                "Empty. Right-click to save what's playing".to_string()
+            } else {
+                format!("Play this scene from the next bar (key {})", scene + 1)
+            });
+            if response.clicked() && !empty {
                 action = Some(PerformAction::LaunchScene(scene));
             }
             response.context_menu(|ui| {
+                if ui.button("Save what's playing").clicked() {
+                    scene_menu = Some((scene, SceneMenu::Save));
+                    ui.close();
+                }
                 if ui.button("Rename").clicked() {
-                    rename_scene = Some(scene);
+                    scene_menu = Some((scene, SceneMenu::Rename));
+                    ui.close();
+                }
+                if ui.add_enabled(!empty, egui::Button::new("Clear")).clicked() {
+                    scene_menu = Some((scene, SceneMenu::Clear));
                     ui.close();
                 }
             });
         }
 
-        // Stop buttons under each track, and Stop all under the scenes.
+        // Stop buttons under each track, and Stop all under the scenes. A
+        // hovered scene marks the tracks it stops.
         let y = top + header + MAX_CLIPS as f32 * (row + gap);
         for index in 0..lanes {
             let x = left + index as f32 * (column + gap);
             let rect = egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(column, 24.0));
-            let button = egui::Button::new(RichText::new("■").size(11.0).color(TEXT)).fill(INPUT);
+            let stopped_by_scene = hovered_picks
+                .as_ref()
+                .is_some_and(|picks| picks.get(index).copied().flatten().is_none());
+            let mut button =
+                egui::Button::new(RichText::new("■").size(11.0).color(TEXT)).fill(INPUT);
+            if stopped_by_scene {
+                button = button.stroke(Stroke::new(2.0_f32, TEXT));
+            }
             if ui
                 .put(rect, button)
                 .on_hover_text("Stop this track on the next bar")
@@ -3562,10 +3698,8 @@ impl MononymApp {
                 action = Some(PerformAction::StopLane(index));
             }
         }
-        let rect = egui::Rect::from_min_size(
-            egui::pos2(left + lanes as f32 * (column + gap), y),
-            egui::vec2(scene_width, 24.0),
-        );
+        let rect =
+            egui::Rect::from_min_size(egui::pos2(scenes_left, y), egui::vec2(scene_width, 24.0));
         if ui
             .put(
                 rect,
@@ -3594,9 +3728,72 @@ impl MononymApp {
             }
             self.view = View::Rhythm;
         }
-        if let Some(scene) = rename_scene {
-            let current = self.scene_names[scene].clone().unwrap_or_default();
-            self.start_rename(RenameTarget::Scene(scene), current);
+        match scene_menu {
+            Some((scene, SceneMenu::Rename)) => {
+                let current = self.scene_names[scene].clone().unwrap_or_default();
+                self.start_rename(RenameTarget::Scene(scene), current);
+            }
+            Some((scene, SceneMenu::Save)) => {
+                if self
+                    .rhythm
+                    .iter()
+                    .any(|track| track.scene_pick(scene).is_some())
+                {
+                    self.confirm_scene_save = Some(scene);
+                } else {
+                    self.save_scene(scene);
+                }
+            }
+            Some((scene, SceneMenu::Clear)) => {
+                for track in &mut self.rhythm {
+                    track.scene_clips[scene] = None;
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// Each track's playing clip (or the one starting on the next bar)
+    /// becomes its choice in `scene`; silent tracks stop.
+    fn save_scene(&mut self, scene: usize) {
+        for track in &mut self.rhythm {
+            track.save_scene(scene);
+        }
+    }
+
+    /// Asks before Save what's playing replaces a scene that has choices.
+    fn scene_save_window(&mut self, ctx: &egui::Context) {
+        let Some(scene) = self.confirm_scene_save else {
+            return;
+        };
+        let name = self.scene_names[scene]
+            .clone()
+            .unwrap_or_else(|| format!("scene {}", scene + 1));
+        let mut done = None;
+        egui::Window::new("Save what's playing")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.label(format!(
+                    "Replace {name} with what's playing now? Its clips stay in the grid."
+                ));
+                ui.horizontal(|ui| {
+                    if ui.button("Replace").clicked() {
+                        done = Some(true);
+                    }
+                    if ui.button("Cancel").clicked()
+                        || ui.input(|input| input.key_pressed(egui::Key::Escape))
+                    {
+                        done = Some(false);
+                    }
+                });
+            });
+        if let Some(replace) = done {
+            if replace {
+                self.save_scene(scene);
+            }
+            self.confirm_scene_save = None;
         }
     }
 
@@ -3668,6 +3865,7 @@ impl MononymApp {
                         })
                         .collect(),
                     playing: track.launched,
+                    scene_clips: track.scene_clips.to_vec(),
                     sample: track.sample.clone(),
                     level: track.velocity,
                     pitch: track.pitch,
@@ -3733,6 +3931,7 @@ impl MononymApp {
                 .and_then(|scene| scene.name.clone())
         });
         self.rename = None;
+        self.confirm_scene_save = None;
         self.rhythm = project
             .rhythm_tracks
             .iter()
@@ -3753,6 +3952,9 @@ impl MononymApp {
                         .get(slot)
                         .and_then(Option::as_ref)
                         .and_then(|clip| clip.name.clone())
+                }),
+                scene_clips: std::array::from_fn(|scene| {
+                    track.scene_clips.get(scene).copied().flatten()
                 }),
                 selected: track
                     .playing
@@ -5501,6 +5703,7 @@ impl eframe::App for MononymApp {
             }
         }
         self.rename_window(ctx);
+        self.scene_save_window(ctx);
 
         self.prompts(ctx);
         self.takes_window(ctx);
@@ -5560,16 +5763,43 @@ mod perform_tests {
     }
 
     #[test]
-    fn a_scene_is_lit_only_when_the_grid_matches_its_row() {
-        // Two tracks play row 2; a third has nothing in row 2 and is silent.
-        let lanes = [(Some(2), true), (Some(2), true), (None, false)];
-        assert!(scene_lit(2, &lanes));
-        // One track plays another row.
-        assert!(!scene_lit(2, &[(Some(2), true), (Some(0), true)]));
-        // A track with an empty cell is still playing something.
-        assert!(!scene_lit(2, &[(Some(2), true), (Some(0), false)]));
-        // An empty row is never lit, even when everything is silent.
-        assert!(!scene_lit(5, &[(None, false), (None, false)]));
+    fn a_scene_is_lit_only_when_exactly_its_mix_plays() {
+        // 1.1 + 2.3 + stop, playing exactly that.
+        assert!(scene_lit(&[
+            (Some(0), Some(0)),
+            (Some(2), Some(2)),
+            (None, None)
+        ]));
+        // One track plays another clip.
+        assert!(!scene_lit(&[(Some(0), Some(0)), (Some(1), Some(2))]));
+        // A track the scene stops is still playing.
+        assert!(!scene_lit(&[(Some(0), Some(0)), (Some(4), None)]));
+        // An empty scene is never lit, even when everything is silent.
+        assert!(!scene_lit(&[(None, None), (None, None)]));
+    }
+
+    #[test]
+    fn saving_a_scene_keeps_each_tracks_playing_clip() {
+        let mut track = EuclidTrackState::new(0);
+        track.clips[2] = Some(DEFAULT_CYCLE);
+        track.launched = Some(2);
+        track.save_scene(4);
+        assert_eq!(track.scene_pick(4), Some(2));
+        track.launched = None;
+        track.save_scene(4);
+        assert_eq!(track.scene_pick(4), None, "a silent track is saved as stop");
+    }
+
+    #[test]
+    fn deleting_a_clip_stops_the_scenes_that_used_it() {
+        let mut track = EuclidTrackState::new(0);
+        track.clips[3] = Some(DEFAULT_CYCLE);
+        track.scene_clips = [Some(3), Some(0), Some(3), None, None, None, None, None];
+        track.launched = Some(3);
+        track.delete_clip(3);
+        assert_eq!(track.scene_clips[..3], [None, Some(0), None]);
+        assert_eq!(track.launched, None);
+        assert_eq!(track.scene_pick(1), Some(0));
     }
 }
 
