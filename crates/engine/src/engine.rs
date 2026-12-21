@@ -722,7 +722,9 @@ mod tests {
             let mut peak = 0.0f32;
             for _ in 0..frames.div_ceil(512) {
                 self.processor.process(&mut buffer);
-                peak = buffer.iter().fold(peak, |peak, value| peak.max(value.abs()));
+                peak = buffer
+                    .iter()
+                    .fold(peak, |peak, value| peak.max(value.abs()));
             }
             peak
         }
@@ -771,10 +773,16 @@ mod tests {
         });
         let mut muted = every_step(0, 1.0);
         muted.muted = true;
-        harness.send(Command::SetRhythm(rhythm(&[(0, muted), (1, every_step(1, 1.0))])));
+        harness.send(Command::SetRhythm(rhythm(&[
+            (0, muted),
+            (1, every_step(1, 1.0)),
+        ])));
         harness.send(Command::SetPlaying(true));
         let peak = harness.peak(48_000);
-        assert!(peak > 0.05, "track 2 still plays when track 1 is muted ({peak})");
+        assert!(
+            peak > 0.05,
+            "track 2 still plays when track 1 is muted ({peak})"
+        );
 
         let mut harness = Harness::new();
         harness.send(Command::SetSample {
@@ -836,9 +844,15 @@ mod tests {
         });
         harness.send(Command::SetTrack(TrackUpdate {
             track: 0,
-            notes: TrackNotes::from_notes(16, &[NoteEvent::new(0, 2, 3, 100), NoteEvent::new(4, 1, 7, 90)]),
+            notes: TrackNotes::from_notes(
+                16,
+                &[NoteEvent::new(0, 2, 3, 100), NoteEvent::new(4, 1, 7, 90)],
+            ),
         }));
-        harness.send(Command::SetRhythm(rhythm(&[(0, every_step(0, 1.0)), (1, every_step(1, 0.5))])));
+        harness.send(Command::SetRhythm(rhythm(&[
+            (0, every_step(0, 1.0)),
+            (1, every_step(1, 0.5)),
+        ])));
         harness.send(Command::SetPlaying(true));
         // Warm up outside the measurement (first-use lazies in std, if any).
         harness.peak(4096);
@@ -847,13 +861,21 @@ mod tests {
         let mut edited = every_step(1, 0.5);
         edited.steps = 7;
         edited.pulses = 3;
-        harness.send(Command::SetRhythm(rhythm(&[(0, every_step(0, 1.0)), (1, edited)])));
+        harness.send(Command::SetRhythm(rhythm(&[
+            (0, every_step(0, 1.0)),
+            (1, edited),
+        ])));
         harness.send(Command::SetRhythm(rhythm(&[(1, edited)]))); // delete track 1
-        harness.send(Command::SetSample { id: 0, data: Some(sample(0.3)) });
-        harness.send(Command::SetTuning(TuningTable::new(&TuningSystem::EqualTemperament {
-            divisions: 31,
-            reference_hz: 261.6,
-        })));
+        harness.send(Command::SetSample {
+            id: 0,
+            data: Some(sample(0.3)),
+        });
+        harness.send(Command::SetTuning(TuningTable::new(
+            &TuningSystem::EqualTemperament {
+                divisions: 31,
+                reference_hz: 261.6,
+            },
+        )));
         harness.send(Command::PlayTake(sample(0.1)));
         harness.send(Command::StopTake);
         harness.send(Command::ResetClock);

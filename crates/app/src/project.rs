@@ -413,7 +413,7 @@ fn is_hidden(path: &Path) -> bool {
 }
 
 /// Copies `source` to `target` through a temporary name in the same folder.
-fn copy_atomic(source: &Path, target: &Path) -> Result<(), ProjectError> {
+pub fn copy_atomic(source: &Path, target: &Path) -> Result<(), ProjectError> {
     let name = target
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())

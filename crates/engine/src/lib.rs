@@ -15,9 +15,8 @@ pub use clock::{
     Clock, DEFAULT_RHYTHM_TICKS_PER_STEP, PPQ, RHYTHM_STEP_LENGTHS, ROLL_TICKS_PER_STEP,
 };
 pub use command::{
-    Garbage, MAX_SAMPLES, RhythmTrackParams, TuningTable,
-    Command, MAX_RHYTHM, MAX_STEPS, MAX_TRACKS, MAX_VELOCITY, NoteEvent, RhythmUpdate, TrackNotes,
-    TrackUpdate,
+    Command, Garbage, MAX_RHYTHM, MAX_SAMPLES, MAX_STEPS, MAX_TRACKS, MAX_VELOCITY, NoteEvent,
+    RhythmTrackParams, RhythmUpdate, TrackNotes, TrackUpdate, TuningTable,
 };
 pub use engine::{Engine, EngineError};
 pub use master::{PeakMeter, dbfs};

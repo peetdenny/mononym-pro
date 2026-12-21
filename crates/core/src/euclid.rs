@@ -147,12 +147,16 @@ pub fn next_alignment(phases: &[TrackPhase], cap: u64) -> Alignment {
     };
     // Every track has started by the latest first step 0; from there the
     // pattern of coincidences repeats every `period` steps.
-    let start = phases.iter().map(|phase| phase.first_zero).max().unwrap_or(0);
+    let start = phases
+        .iter()
+        .map(|phase| phase.first_zero)
+        .max()
+        .unwrap_or(0);
     (start..start + period)
         .find(|&candidate| {
-            phases.iter().all(|phase| {
-                (candidate - phase.first_zero) % phase.steps.max(1) == 0
-            })
+            phases
+                .iter()
+                .all(|phase| (candidate - phase.first_zero) % phase.steps.max(1) == 0)
         })
         .map_or(Alignment::Never, Alignment::In)
 }
@@ -242,7 +246,10 @@ mod tests {
         // From step 1, the next alignment is 55 steps away (step 56).
         assert_eq!(next_alignment(&phases(&tracks, 1), 128), Alignment::In(55));
         for step in 1..56 {
-            assert_ne!(next_alignment(&phases(&tracks, step), 128), Alignment::In(0));
+            assert_ne!(
+                next_alignment(&phases(&tracks, step), 128),
+                Alignment::In(0)
+            );
         }
     }
 
@@ -261,7 +268,10 @@ mod tests {
     fn caps_the_search() {
         let tracks = [track(31, 5, 0), track(32, 7, 0)];
         assert_eq!(cycle_length(&tracks, 128), None);
-        assert_eq!(next_alignment(&phases(&tracks, 0), 128), Alignment::BeyondCap);
+        assert_eq!(
+            next_alignment(&phases(&tracks, 0), 128),
+            Alignment::BeyondCap
+        );
     }
 
     #[test]
@@ -273,11 +283,17 @@ mod tests {
 
     #[test]
     fn running_phase_extends_backwards() {
-        let phase = TrackPhase { first_zero: 3, steps: 8 };
+        let phase = TrackPhase {
+            first_zero: 3,
+            steps: 8,
+        };
         assert_eq!(phase.step_at(3), Some(0));
         assert_eq!(phase.step_at(0), Some(5));
         assert_eq!(phase.step_at(-1), Some(4));
-        let waiting = TrackPhase { first_zero: 10, steps: 8 };
+        let waiting = TrackPhase {
+            first_zero: 10,
+            steps: 8,
+        };
         assert_eq!(waiting.step_at(9), None);
         assert_eq!(waiting.step_at(11), Some(1));
     }

@@ -248,16 +248,21 @@ impl Rhythm {
                     if !self.playing || not_started {
                         let offset_change = params.offset as i64 - track.current.offset as i64;
                         track.current = params;
-                        track.mask = self.table.mask(params.steps, params.pulses, params.rotation);
+                        track.mask = self
+                            .table
+                            .mask(params.steps, params.pulses, params.rotation);
                         if let Phase::Waiting(remaining) = track.phase {
-                            track.phase = Phase::Waiting((remaining as i64 + offset_change).max(0) as u32);
+                            track.phase =
+                                Phase::Waiting((remaining as i64 + offset_change).max(0) as u32);
                         }
                     }
                 }
                 None => {
                     // A new track joins in step with the master clock, as if it
                     // had been there from the start.
-                    let mask = self.table.mask(params.steps, params.pulses, params.rotation);
+                    let mask = self
+                        .table
+                        .mask(params.steps, params.pulses, params.rotation);
                     let offset = params.offset as u64;
                     let phase = if !self.playing {
                         Phase::Waiting(params.offset as u32)
@@ -291,7 +296,11 @@ impl Rhythm {
 
     /// Per-slot gate (mute/solo) and level targets for the mixer.
     pub fn gains(&self) -> ([f32; MAX_RHYTHM], [f32; MAX_RHYTHM]) {
-        let any_solo = self.tracks.iter().flatten().any(|track| track.current.soloed);
+        let any_solo = self
+            .tracks
+            .iter()
+            .flatten()
+            .any(|track| track.current.soloed);
         let mut gates = [0.0; MAX_RHYTHM];
         let mut levels = [0.0; MAX_RHYTHM];
         for (index, slot) in self.tracks.iter().enumerate() {
@@ -340,9 +349,11 @@ impl Rhythm {
     pub fn restart(&mut self) {
         for track in self.tracks.iter_mut().flatten() {
             track.current = track.target;
-            track.mask = self
-                .table
-                .mask(track.current.steps, track.current.pulses, track.current.rotation);
+            track.mask = self.table.mask(
+                track.current.steps,
+                track.current.pulses,
+                track.current.rotation,
+            );
             track.phase = Phase::Waiting(track.current.offset as u32);
         }
         if let Some(ticks) = self.pending_ticks_per_step.take() {
@@ -370,7 +381,11 @@ impl Rhythm {
         self.ticks_to_boundary = self.ticks_per_step - 1;
         self.global_step = Some(self.global_step.map_or(0, |step| step + 1));
 
-        let any_solo = self.tracks.iter().flatten().any(|track| track.current.soloed);
+        let any_solo = self
+            .tracks
+            .iter()
+            .flatten()
+            .any(|track| track.current.soloed);
         for (slot, entry) in self.tracks.iter_mut().enumerate() {
             let Some(track) = entry else { continue };
             Self::advance(&self.table, track);
@@ -387,7 +402,11 @@ impl Rhythm {
             Phase::Waiting(0) => {
                 // Starting fresh: everything queued applies.
                 track.current = track.target;
-                track.mask = table.mask(track.current.steps, track.current.pulses, track.current.rotation);
+                track.mask = table.mask(
+                    track.current.steps,
+                    track.current.pulses,
+                    track.current.rotation,
+                );
                 track.phase = Phase::At(0);
             }
             Phase::Waiting(remaining) => track.phase = Phase::Waiting(remaining - 1),
@@ -397,16 +416,25 @@ impl Rhythm {
                     track.current.steps = track.target.steps;
                     track.current.pulses = track.current.pulses.min(track.current.steps);
                     track.current.rotation = track.current.rotation.min(track.current.steps - 1);
-                    track.mask = table.mask(track.current.steps, track.current.pulses, track.current.rotation);
+                    track.mask = table.mask(
+                        track.current.steps,
+                        track.current.pulses,
+                        track.current.rotation,
+                    );
                 }
                 if next >= track.current.steps as u32 {
                     next = 0;
                 }
                 if next == 0 && track.current.cycle_fields_differ(&track.target) {
                     let steps = track.current.steps as i64;
-                    let delay = (track.target.offset as i64 - track.current.offset as i64).rem_euclid(steps);
+                    let delay = (track.target.offset as i64 - track.current.offset as i64)
+                        .rem_euclid(steps);
                     track.current = track.target;
-                    track.mask = table.mask(track.current.steps, track.current.pulses, track.current.rotation);
+                    track.mask = table.mask(
+                        track.current.steps,
+                        track.current.pulses,
+                        track.current.rotation,
+                    );
                     if delay > 0 {
                         // Silent now; step 0 lands `delay` steps later.
                         track.phase = Phase::Waiting(delay as u32 - 1);
@@ -420,7 +448,10 @@ impl Rhythm {
 
     fn publish(&self) {
         for (slot, track) in self.shared.slots.iter().zip(&self.tracks) {
-            slot.store(track.as_ref().map_or(0, SlotView::encode), Ordering::Relaxed);
+            slot.store(
+                track.as_ref().map_or(0, SlotView::encode),
+                Ordering::Relaxed,
+            );
         }
         self.shared
             .global_step
@@ -475,7 +506,10 @@ mod tests {
     }
 
     fn steps_hit(hits: &[(u64, usize)], slot: usize) -> Vec<u64> {
-        hits.iter().filter(|hit| hit.1 == slot).map(|hit| hit.0).collect()
+        hits.iter()
+            .filter(|hit| hit.1 == slot)
+            .map(|hit| hit.0)
+            .collect()
     }
 
     fn phase(rhythm: &Rhythm, slot: usize) -> Phase {
@@ -491,7 +525,11 @@ mod tests {
                     let expected = euclidean(steps as u32, pulses as u32, rotation as i32);
                     let mask = table.mask(steps, pulses, rotation);
                     for (step, hit) in expected.iter().enumerate() {
-                        assert_eq!(mask & (1 << step) != 0, *hit, "E({pulses},{steps}) r{rotation}");
+                        assert_eq!(
+                            mask & (1 << step) != 0,
+                            *hit,
+                            "E({pulses},{steps}) r{rotation}"
+                        );
                     }
                 }
             }
@@ -502,7 +540,10 @@ mod tests {
     fn plays_each_hit_once_per_step() {
         // E(3,8) = x..x..x.
         let mut rhythm = playing(&[(0, track(8, 3))]);
-        assert_eq!(steps_hit(&run(&mut rhythm, 16), 0), vec![0, 3, 6, 8, 11, 14]);
+        assert_eq!(
+            steps_hit(&run(&mut rhythm, 16), 0),
+            vec![0, 3, 6, 8, 11, 14]
+        );
     }
 
     #[test]
@@ -523,7 +564,14 @@ mod tests {
         let hits = run(&mut rhythm, 14);
         let plain = steps_hit(&hits, 0);
         let shifted: Vec<u64> = steps_hit(&hits, 1);
-        assert_eq!(shifted, plain.iter().map(|step| step + 1).filter(|step| *step < 14).collect::<Vec<_>>());
+        assert_eq!(
+            shifted,
+            plain
+                .iter()
+                .map(|step| step + 1)
+                .filter(|step| *step < 14)
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]
@@ -567,7 +615,11 @@ mod tests {
         assert_eq!(phase(&rhythm, 0), Phase::At(4));
         rhythm.apply(update(&[(0, track(12, 8))], 24));
         run(&mut rhythm, 1);
-        assert_eq!(phase(&rhythm, 0), Phase::At(5), "step 4 of 8 goes on to step 5 of 12");
+        assert_eq!(
+            phase(&rhythm, 0),
+            Phase::At(5),
+            "step 4 of 8 goes on to step 5 of 12"
+        );
         assert_eq!(rhythm.shared().slot(0).unwrap().steps, 12);
     }
 
@@ -626,13 +678,12 @@ mod tests {
         run(&mut rhythm, 5);
         rhythm.apply(update(&[(0, track(8, 8))], 48));
         let mut ticks_between = Vec::new();
-        let mut since = 0;
+        let mut last_hit = 0;
         let mut steps = Vec::new();
-        for _ in 0..(48 * 3) {
-            since += 1;
+        for tick in 1..=(48 * 3) {
             rhythm.on_tick(&mut |_, _| {
-                ticks_between.push(since);
-                since = 0;
+                ticks_between.push(tick - last_hit);
+                last_hit = tick;
             });
             if let Phase::At(step) = phase(&rhythm, 0) {
                 if steps.last() != Some(&step) {
@@ -642,7 +693,11 @@ mod tests {
         }
         assert_eq!(steps, vec![5, 6, 7], "no jump");
         assert_eq!(rhythm.shared().global_step(), 7);
-        assert_eq!(ticks_between[1..], [48, 48], "the new length applies after the next step");
+        assert_eq!(
+            ticks_between[1..],
+            [48, 48],
+            "the new length applies after the next step"
+        );
     }
 
     #[test]
@@ -691,7 +746,10 @@ mod tests {
             phase: Phase::Waiting(40),
         };
         let view = SlotView::decode(SlotView::encode(&track)).unwrap();
-        assert_eq!((view.steps, view.pulses, view.rotation, view.offset), (32, 31, 30, 31));
+        assert_eq!(
+            (view.steps, view.pulses, view.rotation, view.offset),
+            (32, 31, 30, 31)
+        );
         assert_eq!(view.phase, Phase::Waiting(40));
         assert!(view.pending);
         assert_eq!(SlotView::decode(0), None);

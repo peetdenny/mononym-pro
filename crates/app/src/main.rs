@@ -2,6 +2,8 @@
 //! and sample banks.
 
 mod project;
+mod registry;
+mod timeline;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -14,13 +16,15 @@ use egui_extras::{Column, Size, StripBuilder, TableBuilder};
 use mononym_core::euclid::{self, EuclidTrack, MAX_EUCLID_TRACKS};
 use mononym_core::tuning::{Cents, Ratio, TuningSystem};
 use mononym_engine::{
-    Engine, MAX_RHYTHM, MAX_STEPS, MAX_TRACKS, NoteEvent, RHYTHM_STEP_LENGTHS, RhythmUpdate, Take,
-    TrackNotes, Waveform, dbfs,
+    Engine, MAX_RHYTHM, MAX_STEPS, MAX_TRACKS, NoteEvent, PPQ, Phase, RHYTHM_STEP_LENGTHS,
+    RhythmShared, RhythmTrackParams, RhythmUpdate, SampleData, Take, TrackNotes, Waveform, dbfs,
 };
 use project::{
-    PROJECT_VERSION, Project, ProjectSample, ProjectTuning, ProjectView, RhythmSettings, Roll,
-    RollNote, SampleToStore,
+    PROJECT_VERSION, Project, ProjectTuning, ProjectView, RhythmSettings, Roll, RollNote,
+    SampleToStore,
 };
+use registry::SampleRegistry;
+use timeline::Cycle;
 
 // ------------------------------------------------------------------ palette
 
@@ -307,8 +311,9 @@ struct EuclidTrackState {
     pitch: f32,
     muted: bool,
     soloed: bool,
-    pending: Option<EuclidTrack>,
-    pending_since: u64,
+    /// The engine slot this track plays on. Fixed for the track's life, so
+    /// deleting another track never moves it.
+    slot: usize,
 }
 
 impl EuclidTrackState {
@@ -325,8 +330,7 @@ impl EuclidTrackState {
             pitch: 0.0,
             muted: false,
             soloed: false,
-            pending: None,
-            pending_since: 0,
+            slot: index,
         }
     }
 
@@ -357,10 +361,40 @@ impl EuclidTrackState {
         self.offset = self.offset.min(31);
     }
 
-    fn queue_pending(&mut self, since: u64) {
-        self.pending = Some(self.to_core());
-        self.pending_since = since;
+    fn cycle(&self) -> Cycle {
+        Cycle {
+            steps: self.steps.max(1),
+            pulses: self.pulses,
+            rotation: self.rotation,
+            offset: self.offset,
+        }
     }
+
+    fn params(&self, registry: &SampleRegistry) -> RhythmTrackParams {
+        let core = self.to_core();
+        RhythmTrackParams {
+            steps: core.steps as u8,
+            pulses: core.pulses as u8,
+            rotation: core.rotation as u8,
+            offset: core.offset as u8,
+            sample: core
+                .sample
+                .as_deref()
+                .and_then(|name| registry.playable_id(name)),
+            level: core.velocity,
+            rate: core.playback_rate() as f32,
+            muted: core.muted,
+            soloed: core.soloed,
+        }
+        .clamped()
+    }
+}
+
+/// A choice from a track's sample menu.
+enum SamplePick {
+    None,
+    Bank(usize),
+    Project(String),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -408,12 +442,16 @@ struct MononymApp {
     samples_dir: Option<PathBuf>,
     banks: Vec<PathBuf>,
     bank_index: Option<usize>,
-    sample_names: Vec<String>,
-    short_names: Vec<String>,
+    /// The browsed bank, for the sample menus. Not what tracks play: that is
+    /// the registry.
+    bank_samples: Vec<Arc<SampleData>>,
+    bank_short_names: Vec<String>,
+    registry: SampleRegistry,
+    rhythm_state: Arc<RhythmShared>,
+    scroll_accum: f32,
 
     rhythm: Vec<EuclidTrackState>,
     rhythm_ticks_per_step: u16,
-    global_tick: u64,
     view: View,
     selected_track: Option<usize>,
     renaming: Option<usize>,
@@ -423,9 +461,6 @@ struct MononymApp {
     config_dir: PathBuf,
     project_path: Option<PathBuf>,
     saved_project: Project,
-    sample_table: Vec<ProjectSample>,
-    loaded_samples: Vec<Arc<mononym_engine::SampleData>>,
-    missing_samples: Vec<String>,
     recent: Vec<PathBuf>,
     last_autosave: Instant,
     pending_action: Option<PendingAction>,
@@ -492,15 +527,17 @@ impl MononymApp {
             samples_dir: None,
             banks: Vec::new(),
             bank_index: None,
-            sample_names: Vec::new(),
-            short_names: Vec::new(),
+            bank_samples: Vec::new(),
+            bank_short_names: Vec::new(),
+            registry: SampleRegistry::default(),
+            rhythm_state: Arc::new(RhythmShared::default()),
+            scroll_accum: 0.0,
             rhythm: vec![
                 EuclidTrackState::new(0),
                 EuclidTrackState::new(1),
                 EuclidTrackState::new(2),
             ],
             rhythm_ticks_per_step: mononym_engine::DEFAULT_RHYTHM_TICKS_PER_STEP,
-            global_tick: 0,
             view: View::Rhythm,
             selected_track: Some(0),
             renaming: None,
@@ -508,9 +545,6 @@ impl MononymApp {
             config_dir: config_dir(),
             project_path: None,
             saved_project: Project::default(),
-            sample_table: Vec::new(),
-            loaded_samples: Vec::new(),
-            missing_samples: Vec::new(),
             recent: Vec::new(),
             last_autosave: Instant::now(),
             pending_action: None,
@@ -556,11 +590,12 @@ impl MononymApp {
             Ok(mut engine) => {
                 if let Err(err) = engine
                     .set_tempo(app.bpm)
-                    .and_then(|()| engine.set_tuning(app.tuning.tuning()))
+                    .and_then(|()| engine.set_tuning(&app.tuning.tuning()))
                 {
                     app.status = Some(err.to_string());
                 }
                 app.meter = Some(engine.meter());
+                app.rhythm_state = engine.rhythm_state();
                 app.engine = Some(engine);
                 app.push_all_rolls();
                 app.push_rhythm();
@@ -735,7 +770,7 @@ impl MononymApp {
     fn send_tuning(&mut self) {
         let tuning = self.tuning.tuning();
         if let Some(engine) = &mut self.engine
-            && let Err(err) = engine.set_tuning(tuning)
+            && let Err(err) = engine.set_tuning(&tuning)
         {
             self.status = Some(err.to_string());
         }
@@ -774,14 +809,8 @@ impl MononymApp {
                 .add(egui::DragValue::new(&mut self.rolls[track].steps).range(1..=MAX_STEPS as u32))
                 .changed()
             {
-                let steps = self.rolls[track].steps;
-                self.rolls[track]
-                    .notes
-                    .retain(|note| (note.start as u32) < steps);
-                for note in &mut self.rolls[track].notes {
-                    let room = (steps - note.start as u32).max(1) as u8;
-                    note.length = note.length.min(room);
-                }
+                // Notes past the end are kept (hidden and silent), so
+                // shrinking and growing back again loses nothing.
                 self.push_roll(track);
             }
             ui.label("New note length");
@@ -871,7 +900,11 @@ impl MononymApp {
             );
         }
 
-        for note in &self.rolls[track].notes {
+        for note in self.rolls[track]
+            .notes
+            .iter()
+            .filter(|note| (note.start as usize) < steps)
+        {
             let row = (high - 1 - note.degree as i32) as usize;
             if row >= rows {
                 continue;
@@ -1046,15 +1079,73 @@ impl MononymApp {
         }
     }
 
-    fn set_bank(&mut self, bank: Vec<Arc<mononym_engine::SampleData>>) {
-        self.sample_names = bank.iter().map(|sample| sample.name.clone()).collect();
-        self.short_names = short_sample_names(&self.sample_names);
-        self.loaded_samples = bank.clone();
-        if let Some(engine) = &mut self.engine
-            && let Err(err) = engine.load_bank(bank)
-        {
-            self.status = Some(err.to_string());
+    /// Shows a bank in the sample menus. Tracks keep playing what they have.
+    fn set_bank(&mut self, bank: Vec<Arc<SampleData>>) {
+        let names: Vec<String> = bank.iter().map(|sample| sample.name.clone()).collect();
+        self.bank_short_names = short_sample_names(&names);
+        self.bank_samples = bank;
+    }
+
+    /// Names of the samples tracks refer to.
+    fn samples_in_use(&self) -> Vec<String> {
+        let mut used: Vec<String> = self
+            .rhythm
+            .iter()
+            .filter_map(|track| track.sample.clone())
+            .collect();
+        used.sort();
+        used.dedup();
+        used
+    }
+
+    /// Samples tracks use whose audio couldn't be found.
+    fn missing_samples(&self) -> Vec<String> {
+        self.samples_in_use()
+            .into_iter()
+            .filter(|name| self.registry.is_missing(name))
+            .collect()
+    }
+
+    /// Registers a sample from the browsed bank and hands it to the engine.
+    /// Returns the name tracks should use.
+    fn register_sample(&mut self, data: Arc<SampleData>) -> Option<String> {
+        let bank = self.source_bank_name();
+        let in_use = self.samples_in_use();
+        let Some((registered, freed)) = self.registry.register(data, bank, &in_use) else {
+            self.status = Some(
+                "Couldn’t add the sample: the project already uses as many samples as Mononym can hold. Remove one from a track and try again."
+                    .to_string(),
+            );
+            return None;
+        };
+        if let Some(engine) = &mut self.engine {
+            for id in freed {
+                let _ = engine.set_sample(id, None);
+            }
+            if let Some((id, data)) = registered.upload
+                && let Err(err) = engine.set_sample(id, Some(data))
+            {
+                self.status = Some(err.to_string());
+            }
         }
+        Some(registered.name)
+    }
+
+    /// The short label for a registered sample: its name in the browsed
+    /// bank if it came from there, otherwise its own name.
+    fn sample_label(&self, name: &str) -> String {
+        let source = self
+            .registry
+            .get(name)
+            .and_then(|entry| entry.source.clone());
+        source
+            .and_then(|source| {
+                self.bank_samples
+                    .iter()
+                    .position(|sample| sample.source.as_deref() == Some(source.as_path()))
+            })
+            .and_then(|index| self.bank_short_names.get(index).cloned())
+            .unwrap_or_else(|| name.to_string())
     }
 
     fn handle_dropped(&mut self, paths: Vec<PathBuf>) {
@@ -1099,12 +1190,14 @@ impl MononymApp {
     // ---------------------------------------------------------- rhythm
 
     fn push_rhythm(&mut self) {
-        let mut slots: [Option<EuclidTrack>; MAX_RHYTHM] = std::array::from_fn(|_| None);
-        for (slot, track) in slots.iter_mut().zip(self.rhythm.iter()) {
-            *slot = Some(track.to_core());
+        let mut tracks = [None; MAX_RHYTHM];
+        for track in &self.rhythm {
+            if let Some(slot) = tracks.get_mut(track.slot) {
+                *slot = Some(track.params(&self.registry));
+            }
         }
         let update = RhythmUpdate {
-            tracks: slots,
+            tracks,
             ticks_per_step: self.rhythm_ticks_per_step,
         };
         if let Some(engine) = &mut self.engine
@@ -1114,44 +1207,55 @@ impl MononymApp {
         }
     }
 
-    fn rhythm_tracks(&self) -> Vec<EuclidTrack> {
-        self.rhythm.iter().map(EuclidTrackState::to_core).collect()
+    /// What a track is playing, as the engine last reported it, and where
+    /// it is. While stopped, or before the engine has seen the track, the
+    /// UI's own values from the start.
+    fn track_now(&self, index: usize) -> (Cycle, Phase) {
+        let track = &self.rhythm[index];
+        if self.playing
+            && let Some(view) = self.rhythm_state.slot(track.slot)
+        {
+            return (Cycle::of_view(&view), view.phase);
+        }
+        let start = if track.offset == 0 {
+            Phase::At(0)
+        } else {
+            Phase::Waiting(track.offset - 1)
+        };
+        (track.cycle(), start)
     }
 
     fn global_step(&self) -> u64 {
-        self.global_tick / self.rhythm_ticks_per_step.max(1) as u64
+        if self.playing {
+            self.rhythm_state.global_step()
+        } else {
+            0
+        }
     }
 
-    fn hits_now(&self) -> Vec<String> {
-        let step = self.global_step();
+    /// Tracks audible right now (mute and solo applied).
+    fn audible(&self, index: usize) -> bool {
         let any_solo = self.rhythm.iter().any(|track| track.soloed);
-        self.rhythm
-            .iter()
-            .filter(|track| !track.muted && (!any_solo || track.soloed))
-            .filter(|track| track.to_core().is_hit(step))
-            .map(|track| track.name.clone())
-            .collect()
+        let track = &self.rhythm[index];
+        !track.muted && (!any_solo || track.soloed)
     }
 
-    /// Clears the UI-side pending ghosts once their edits have had a step 0
-    /// to land on (the engine applies them there).
-    fn reconcile_pending(&mut self) {
+    /// Names of the audible tracks hitting on the current step.
+    fn hits_now(&self) -> Vec<String> {
         if !self.playing {
-            for track in &mut self.rhythm {
-                track.pending = None;
-            }
-            return;
+            return Vec::new();
         }
-        let step = self.global_step();
-        let now = self.global_tick;
-        for track in &mut self.rhythm {
-            if track.pending.is_some()
-                && now > track.pending_since
-                && track.to_core().step_at(step) == Some(0)
-            {
-                track.pending = None;
-            }
-        }
+        (0..self.rhythm.len())
+            .filter(|&index| self.audible(index))
+            .filter(|&index| {
+                let (cycle, phase) = self.track_now(index);
+                match phase {
+                    Phase::At(step) => cycle.pattern().get(step as usize).copied().unwrap_or(false),
+                    Phase::Waiting(_) => false,
+                }
+            })
+            .map(|index| self.rhythm[index].name.clone())
+            .collect()
     }
 
     fn rings_panel(&mut self, ui: &mut egui::Ui) {
@@ -1169,46 +1273,46 @@ impl MononymApp {
         // Leave room in the middle for the cycle readout.
         let gap = ((max_radius - 74.0) / count).clamp(12.0, 44.0);
 
-        let playing_step = self.global_step();
         let playing = self.playing;
 
-        for (index, track) in self.rhythm.iter().enumerate() {
+        for index in 0..self.rhythm.len() {
+            let track = &self.rhythm[index];
             let color = track_color(track.colour);
             let radius = max_radius - index as f32 * gap;
             if radius < 20.0 {
                 break;
             }
-            let steps = track.steps.max(1);
-            let pattern = track.pattern();
-            let angle_of = |step: u32| {
-                -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * step as f32 / steps as f32
+            // Draw what is playing; an edit that hasn't landed yet shows as
+            // faint dots outside the ring.
+            let (now_cycle, phase) = self.track_now(index);
+            let steps = now_cycle.steps.max(1);
+            let pattern = now_cycle.pattern();
+            let target = track.cycle();
+            let ghost = (target != now_cycle).then_some(target);
+            let angle_of = |step: f32, steps: u32| {
+                -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * step / steps as f32
             };
-            let position = |step: u32, radius: f32| {
-                center + egui::vec2(angle_of(step).cos(), angle_of(step).sin()) * radius
+            let position = |step: u32, steps: u32, radius: f32| {
+                let angle = angle_of(step as f32, steps);
+                center + egui::vec2(angle.cos(), angle.sin()) * radius
             };
 
             painter.circle_stroke(center, radius, Stroke::new(1.0_f32, BORDER));
-            let playhead = if playing {
-                track.to_core().step_at(playing_step)
-            } else {
-                None
+            let playhead = match phase {
+                Phase::At(step) if playing => Some(step),
+                _ => None,
             };
 
             // Sweep arc from step 0 to the current step.
-            if let Some(current) = playhead {
-                let points: Vec<egui::Pos2> = (0..=segments(current as usize))
+            if let Some(current) = playhead
+                && current > 0
+            {
+                let count = segments(current as usize);
+                let points: Vec<egui::Pos2> = (0..=count)
                     .map(|i| {
-                        let fraction = i as f32 / segments(current as usize) as f32;
-                        let step = current as f32 * fraction;
-                        center
-                            + egui::vec2(
-                                (-std::f32::consts::FRAC_PI_2
-                                    + std::f32::consts::TAU * step / steps as f32)
-                                    .cos(),
-                                (-std::f32::consts::FRAC_PI_2
-                                    + std::f32::consts::TAU * step / steps as f32)
-                                    .sin(),
-                            ) * radius
+                        let step = current as f32 * i as f32 / count as f32;
+                        let angle = angle_of(step, steps);
+                        center + egui::vec2(angle.cos(), angle.sin()) * radius
                     })
                     .collect();
                 painter.add(egui::Shape::line(
@@ -1219,13 +1323,13 @@ impl MononymApp {
 
             for step in 0..steps {
                 let hit = pattern.get(step as usize).copied().unwrap_or(false);
-                let dot = position(step, radius);
+                let dot = position(step, steps, radius);
                 if hit {
                     painter.circle_filled(dot, 4.5, color);
                 } else {
                     painter.circle_stroke(dot, 2.5, Stroke::new(1.0_f32, SECONDARY));
                 }
-                if playhead == Some(step as u64) {
+                if playhead == Some(step) {
                     if hit {
                         painter.circle_filled(dot, 10.0, color.gamma_multiply(0.25));
                         painter.circle_filled(dot, 6.0, color);
@@ -1235,16 +1339,14 @@ impl MononymApp {
                 }
             }
 
-            // Queued pattern as faint dots on an outer ring.
-            if let Some(pending) = &track.pending {
-                let pending_pattern = pending.pattern();
-                for step in 0..steps {
-                    if pending_pattern.get(step as usize).copied().unwrap_or(false) {
-                        painter.circle_filled(
-                            position(step, radius + 7.0),
-                            2.0,
-                            color.gamma_multiply(0.35),
-                        );
+            if let Some(ghost) = ghost {
+                let ghost_steps = ghost.steps.max(1);
+                for (step, hit) in ghost.pattern().into_iter().enumerate() {
+                    let dot = position(step as u32, ghost_steps, radius + 7.0);
+                    if hit {
+                        painter.circle_filled(dot, 2.0, color.gamma_multiply(0.45));
+                    } else {
+                        painter.circle_filled(dot, 0.8, color.gamma_multiply(0.3));
                     }
                 }
             }
@@ -1260,9 +1362,17 @@ impl MononymApp {
         );
 
         // Centre readout.
-        let tracks = self.rhythm_tracks();
-        let cycle = euclid::cycle_length(&tracks, ALIGNMENT_CAP);
-        let alignment = euclid::next_alignment(&tracks, self.global_step(), ALIGNMENT_CAP);
+        let cycle = euclid::lcm_of(
+            self.rhythm.iter().map(|track| track.steps.max(1) as u64),
+            ALIGNMENT_CAP,
+        );
+        let phases: Vec<euclid::TrackPhase> = (0..self.rhythm.len())
+            .map(|index| {
+                let (now_cycle, phase) = self.track_now(index);
+                timeline::settled_phase(phase, now_cycle, self.rhythm[index].cycle())
+            })
+            .collect();
+        let alignment = euclid::next_alignment(&phases, ALIGNMENT_CAP);
         let cycle_text = cycle
             .map(|cycle| cycle.to_string())
             .unwrap_or_else(|| format!(">{ALIGNMENT_CAP}"));
@@ -1280,9 +1390,16 @@ impl MononymApp {
             egui::FontId::proportional(13.0),
             SECONDARY,
         );
+        let steps_per_bar = (4 * PPQ as u64 / self.rhythm_ticks_per_step.max(1) as u64).max(1);
         let align_text = match alignment {
-            Some(tick) => format!("all align in {}", tick.saturating_sub(self.global_step())),
-            None => format!("all align > {ALIGNMENT_CAP}"),
+            euclid::Alignment::In(0) if self.playing => "all aligned now".to_string(),
+            euclid::Alignment::In(0) => "all start together".to_string(),
+            euclid::Alignment::In(steps) => {
+                let bars = steps as f64 / steps_per_bar as f64;
+                format!("all align in {steps} steps ({bars:.1} bars)")
+            }
+            euclid::Alignment::Never => "offsets keep them apart".to_string(),
+            euclid::Alignment::BeyondCap => format!("all align > {ALIGNMENT_CAP} steps"),
         };
         painter.text(
             center + egui::vec2(0.0, 44.0),
@@ -1323,12 +1440,15 @@ impl MononymApp {
             let ring = ((max_radius - distance) / gap).round();
             if ring >= 0.0 && (ring as usize) < self.rhythm.len() {
                 let ring = ring as usize;
-                let scroll = ui.input(|input| input.raw_scroll_delta.y);
-                if scroll != 0.0 {
+                // Trackpads send many small deltas: one step per 40 points.
+                self.scroll_accum += ui.input(|input| input.raw_scroll_delta.y);
+                let notches = (self.scroll_accum / 40.0).trunc();
+                if notches != 0.0 {
+                    self.scroll_accum -= notches * 40.0;
                     let track = &mut self.rhythm[ring];
-                    let direction = if scroll > 0.0 { 1 } else { -1 };
-                    track.rotation =
-                        (track.rotation as i32 + direction).rem_euclid(track.steps as i32) as u32;
+                    track.rotation = (track.rotation as i32 + notches as i32)
+                        .rem_euclid(track.steps.max(1) as i32)
+                        as u32;
                     self.push_rhythm();
                 }
                 if response.clicked() {
@@ -1385,10 +1505,28 @@ impl MononymApp {
         let mut changed = false;
         let mut delete_requested = None;
         let selected = self.selected_track;
-        let sample_names = self.sample_names.clone();
-        let short_names = self.short_names.clone();
-        let missing_samples = self.missing_samples.clone();
-        let global_tick = self.global_tick;
+        let bank_names = self.bank_short_names.clone();
+        let missing_samples = self.missing_samples();
+        // Project samples not in the browsed bank, so a track can go back to one.
+        let project_samples: Vec<(String, String)> = self
+            .registry
+            .entries()
+            .iter()
+            .filter(|entry| entry.data.is_some())
+            .filter(|entry| {
+                !self
+                    .bank_samples
+                    .iter()
+                    .any(|sample| sample.source.is_some() && sample.source == entry.source)
+            })
+            .map(|entry| (entry.name.clone(), entry.name.clone()))
+            .collect();
+        let labels: Vec<Option<String>> = self
+            .rhythm
+            .iter()
+            .map(|track| track.sample.as_deref().map(|name| self.sample_label(name)))
+            .collect();
+        let mut pick: Option<(usize, SamplePick)> = None;
 
         TableBuilder::new(ui)
             .id_salt("rhythm_rows")
@@ -1486,8 +1624,8 @@ impl MononymApp {
                             }
                         });
 
-                        // Steps, Hits, Rotate, Offset: timing edits go pending.
-                        let timing_before = self.rhythm[index].to_core();
+                        // Steps, Hits, Rotate, Offset. The engine decides when
+                        // each lands; the rings show the edit until it has.
                         let mut timing_changed = false;
                         for field in 0..4 {
                             row.col(|ui| {
@@ -1513,53 +1651,59 @@ impl MononymApp {
                             });
                         }
                         self.rhythm[index].normalize();
-                        if timing_changed {
-                            self.rhythm[index].queue_pending(global_tick);
-                            changed = true;
-                        }
-                        let _ = timing_before;
+                        changed |= timing_changed;
 
                         row.col(|ui| {
-                            let track = &mut self.rhythm[index];
+                            let track = &self.rhythm[index];
                             let missing = track
                                 .sample
                                 .as_ref()
                                 .is_some_and(|name| missing_samples.contains(name));
-                            let selected_text = match &track.sample {
+                            let track_label = labels.get(index).cloned().flatten();
+                            let selected_text = match &track_label {
                                 None => RichText::new("None").size(12.0),
-                                Some(name) => {
-                                    let short = sample_names
-                                        .iter()
-                                        .position(|sample| sample == name)
-                                        .and_then(|position| short_names.get(position))
-                                        .cloned()
-                                        .unwrap_or_else(|| name.clone());
-                                    if missing {
-                                        RichText::new(format!("{short} (missing)"))
-                                            .size(12.0)
-                                            .color(PLAYHEAD)
-                                    } else {
-                                        RichText::new(short).size(12.0)
-                                    }
+                                Some(label) if missing => {
+                                    RichText::new(format!("{label} (missing)"))
+                                        .size(12.0)
+                                        .color(PLAYHEAD)
                                 }
+                                Some(label) => RichText::new(label).size(12.0),
                             };
                             egui::ComboBox::from_id_salt(("row_sample", index))
                                 .selected_text(selected_text)
                                 .width(140.0)
                                 .truncate()
                                 .show_ui(ui, |ui| {
-                                    changed |= ui
-                                        .selectable_value(&mut track.sample, None, "None")
-                                        .changed();
-                                    for (name, short) in sample_names.iter().zip(short_names.iter())
+                                    if ui
+                                        .selectable_label(track.sample.is_none(), "None")
+                                        .clicked()
                                     {
-                                        changed |= ui
-                                            .selectable_value(
-                                                &mut track.sample,
-                                                Some(name.clone()),
-                                                short,
-                                            )
-                                            .changed();
+                                        pick = Some((index, SamplePick::None));
+                                    }
+                                    for (bank_index, label) in bank_names.iter().enumerate() {
+                                        let current = track_label.as_deref()
+                                            == Some(label.as_str())
+                                            && track.sample.is_some();
+                                        if ui.selectable_label(current, label).clicked() {
+                                            pick = Some((index, SamplePick::Bank(bank_index)));
+                                        }
+                                    }
+                                    if !project_samples.is_empty() {
+                                        ui.separator();
+                                        ui.label(
+                                            RichText::new("In this project")
+                                                .color(SECONDARY)
+                                                .size(11.0),
+                                        );
+                                        for (name, label) in &project_samples {
+                                            let current = track.sample.as_ref() == Some(name);
+                                            if ui.selectable_label(current, label).clicked() {
+                                                pick = Some((
+                                                    index,
+                                                    SamplePick::Project(name.clone()),
+                                                ));
+                                            }
+                                        }
                                     }
                                 });
                         });
@@ -1645,6 +1789,24 @@ impl MononymApp {
                 }
             });
 
+        if let Some((index, choice)) = pick {
+            let name = match choice {
+                SamplePick::None => Some(None),
+                SamplePick::Project(name) => Some(Some(name)),
+                SamplePick::Bank(bank_index) => self
+                    .bank_samples
+                    .get(bank_index)
+                    .cloned()
+                    .and_then(|data| self.register_sample(data))
+                    .map(Some),
+            };
+            if let Some(name) = name
+                && let Some(track) = self.rhythm.get_mut(index)
+            {
+                track.sample = name;
+                changed = true;
+            }
+        }
         if changed {
             self.push_rhythm();
         }
@@ -1677,7 +1839,14 @@ impl MononymApp {
             );
             if response.clicked() {
                 let index = self.rhythm.len();
-                self.rhythm.push(EuclidTrackState::new(index));
+                let mut track = EuclidTrackState::new(index);
+                track.slot = (0..MAX_RHYTHM)
+                    .find(|slot| !self.rhythm.iter().any(|track| track.slot == *slot))
+                    .unwrap_or(index);
+                track.colour = (0..TRACK_COLORS.len())
+                    .find(|colour| !self.rhythm.iter().any(|track| track.colour == *colour))
+                    .unwrap_or(index);
+                self.rhythm.push(track);
                 self.selected_track = Some(index);
                 self.push_rhythm();
             }
@@ -1702,18 +1871,31 @@ impl MononymApp {
         let now = self.global_step() as i64;
         let lanes_top = rect.top() + header;
         let now_x = rect.left() + history as f32 * step_width;
+        let steps_per_bar = (4 * PPQ as i64 / self.rhythm_ticks_per_step.max(1) as i64).max(1);
 
-        let hit_at = |index: usize, global: i64| -> bool {
-            if global < 0 {
+        // Each lane from what the engine is playing plus the edits still to
+        // land, so the future columns show what will be heard.
+        let lanes: Vec<Vec<Option<timeline::Cell>>> = (0..self.rhythm.len())
+            .map(|index| {
+                let (now_cycle, phase) = self.track_now(index);
+                timeline::timeline(
+                    phase,
+                    now_cycle,
+                    self.rhythm[index].cycle(),
+                    history as usize,
+                    future as usize,
+                )
+            })
+            .collect();
+        let hit_at = |index: usize, column: i64| -> bool {
+            if now + column < 0 {
                 return false;
             }
-            let track = &self.rhythm[index];
-            let global = global as u64;
-            if global < track.offset as u64 {
-                return false;
-            }
-            let step = (global - track.offset as u64) % track.steps.max(1) as u64;
-            track.pattern().get(step as usize).copied().unwrap_or(false)
+            lanes[index]
+                .get((column + history) as usize)
+                .copied()
+                .flatten()
+                .is_some_and(|cell| cell.hit)
         };
 
         // Coincidence highlights and bar lines behind the lanes.
@@ -1724,7 +1906,7 @@ impl MononymApp {
             }
             let x = now_x + column as f32 * step_width;
             let hits = (0..self.rhythm.len())
-                .filter(|&index| hit_at(index, global))
+                .filter(|&index| self.audible(index) && hit_at(index, column))
                 .count();
             if hits >= 2 {
                 let alpha = if hits == 2 { 0.06 } else { 0.13 };
@@ -1737,7 +1919,7 @@ impl MononymApp {
                     Color32::WHITE.gamma_multiply(alpha),
                 );
             }
-            if global % 16 == 0 {
+            if global % steps_per_bar == 0 {
                 painter.line_segment(
                     [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
                     Stroke::new(1.0_f32, BORDER),
@@ -1745,7 +1927,7 @@ impl MononymApp {
                 painter.text(
                     egui::pos2(x + 2.0, rect.top() + 1.0),
                     egui::Align2::LEFT_TOP,
-                    format!("bar {}", global / 16 + 1),
+                    format!("bar {}", global / steps_per_bar + 1),
                     egui::FontId::proportional(9.0),
                     HINT,
                 );
@@ -1756,11 +1938,11 @@ impl MononymApp {
         for (index, track) in self.rhythm.iter().enumerate() {
             let y = lanes_top + index as f32 * lane_height + lane_height / 2.0;
             let color = track_color(track.colour);
-            let dim = if track.muted { 0.3 } else { 1.0 };
+            let dim = if self.audible(index) { 1.0 } else { 0.3 };
             for column in -history..=future {
                 let x = now_x + column as f32 * step_width + step_width / 2.0;
                 let history_alpha = if column < 0 { 0.4 } else { 1.0 };
-                if hit_at(index, now + column) {
+                if hit_at(index, column) {
                     painter.circle_filled(
                         egui::pos2(x, y),
                         3.0,
@@ -1872,7 +2054,7 @@ impl MononymApp {
                         .collect(),
                 })
                 .collect(),
-            samples: self.sample_table.clone(),
+            samples: self.registry.to_project(&self.samples_in_use()),
             view: ProjectView {
                 view: match self.view {
                     View::Rhythm => "rhythm",
@@ -1909,10 +2091,12 @@ impl MononymApp {
                 pitch: track.pitch,
                 muted: track.muted,
                 soloed: track.soloed,
-                pending: None,
-                pending_since: 0,
+                slot: 0,
             })
             .collect();
+        for (slot, track) in self.rhythm.iter_mut().enumerate() {
+            track.slot = slot;
+        }
         if self.rhythm.is_empty() {
             self.rhythm.push(EuclidTrackState::new(0));
         }
@@ -1945,44 +2129,23 @@ impl MononymApp {
         };
         self.selected_track = project.view.selected_track;
         self.lanes_height_override = Some(project.view.lanes_height);
-        self.sample_table = project.samples.clone();
-        self.missing_samples.clear();
-
-        match &project_dir {
-            Some(dir) => {
-                let mut bank = Vec::new();
-                for entry in &project.samples {
-                    let path = dir.join(&entry.file);
-                    match mononym_engine::load_sample(&path) {
-                        Ok(mut sample) => {
-                            // Tracks refer to the project's sample name, which can
-                            // differ from the stored file's stem after a clash.
-                            sample.name = entry.name.clone();
-                            bank.push(Arc::new(sample));
-                        }
-                        Err(_) => self.missing_samples.push(entry.name.clone()),
-                    }
-                }
-                self.set_project_bank(bank);
+        // Samples come from the project folder, or (for a project restored
+        // before its first save) from where they were picked.
+        let (cleared, uploads) = self
+            .registry
+            .load_project(&project.samples, project_dir.as_deref());
+        if let Some(engine) = &mut self.engine {
+            for id in cleared {
+                let _ = engine.set_sample(id, None);
             }
-            None => {
-                self.loaded_samples.clear();
-                self.sample_names.clear();
-                self.short_names.clear();
-                self.missing_samples = project
-                    .samples
-                    .iter()
-                    .map(|sample| sample.name.clone())
-                    .collect();
-                if let Some(engine) = &mut self.engine {
-                    let _ = engine.load_bank(Vec::new());
-                }
+            for (id, data) in uploads {
+                let _ = engine.set_sample(id, Some(data));
             }
         }
 
         if let Some(engine) = &mut self.engine {
             let _ = engine.set_tempo(self.bpm);
-            let _ = engine.set_tuning(self.tuning.tuning());
+            let _ = engine.set_tuning(&self.tuning.tuning());
             let _ = engine.set_master_volume(self.master_db);
         }
         self.push_all_rolls();
@@ -1990,17 +2153,6 @@ impl MononymApp {
         self.project_path = project_dir;
         self.last_autosave = Instant::now();
         self.saved_project = self.to_project();
-    }
-
-    fn set_project_bank(&mut self, bank: Vec<Arc<mononym_engine::SampleData>>) {
-        self.sample_names = bank.iter().map(|sample| sample.name.clone()).collect();
-        self.short_names = short_sample_names(&self.sample_names);
-        self.loaded_samples = bank.clone();
-        if let Some(engine) = &mut self.engine
-            && let Err(err) = engine.load_bank(bank)
-        {
-            self.status = Some(err.to_string());
-        }
     }
 
     fn is_dirty(&self) -> bool {
@@ -2109,49 +2261,38 @@ impl MononymApp {
 
     fn write_project(&mut self, dir: &Path) -> Result<(), String> {
         let mut project = self.to_project();
-        let mut used: Vec<String> = self
-            .rhythm
-            .iter()
-            .filter_map(|track| track.sample.clone())
-            .collect();
-        used.sort();
-        used.dedup();
-        let browsing_bank = self.source_bank_name();
         let mut to_store = Vec::new();
         let mut preserved = Vec::new();
-        for name in &used {
-            let Some(sample) = self
-                .loaded_samples
-                .iter()
-                .find(|sample| &sample.name == name)
-            else {
+        for name in self.samples_in_use() {
+            let Some(entry) = self.registry.get(&name) else {
                 continue;
             };
-            let Some(source) = &sample.source else {
-                if let Some(entry) = self.sample_table.iter().find(|entry| &entry.name == name) {
-                    preserved.push(entry.clone());
+            // Copy from wherever the audio was read: the bank, or the old
+            // project folder after a Save As.
+            let source = entry
+                .data
+                .as_ref()
+                .and_then(|data| data.source.clone())
+                .or_else(|| entry.source.clone());
+            match source {
+                Some(source) if entry.data.is_some() => to_store.push(SampleToStore {
+                    name: entry.name.clone(),
+                    source,
+                    original_name: entry.original_name.clone(),
+                    bank: entry.bank.clone(),
+                }),
+                _ => {
+                    // Missing: keep the reference so it can be found later.
+                    if let Some(listed) = project.samples.iter().find(|sample| sample.name == name)
+                    {
+                        preserved.push(listed.clone());
+                    }
                 }
-                continue;
-            };
-            let bank = self
-                .sample_table
-                .iter()
-                .find(|entry| &entry.name == name)
-                .and_then(|entry| entry.bank.clone())
-                .or_else(|| browsing_bank.clone());
-            to_store.push(SampleToStore {
-                name: name.clone(),
-                source: source.clone(),
-                original_name: source
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| format!("{name}.wav")),
-                bank,
-            });
+            }
         }
         project::save_project(&mut project, dir, &to_store, &preserved)
             .map_err(|err| err.save_message(&self.project_title()))?;
-        self.sample_table = project.samples.clone();
+        self.registry.mark_saved(&project.samples);
         self.saved_project = self.to_project();
         self.last_autosave = Instant::now();
         self.clear_recovery();
@@ -2401,8 +2542,17 @@ impl MononymApp {
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         if ui.button("Restore").clicked() {
+                            // The restored changes are still unsaved: compare
+                            // against what is on disk, and keep the recovery
+                            // file until they are saved.
+                            let on_disk = match &prompt.project_dir {
+                                Some(dir) => project::load_project(dir).ok(),
+                                None => Some(default_project()),
+                            };
                             self.apply_project(prompt.project.clone(), prompt.project_dir.clone());
-                            let _ = std::fs::remove_file(&prompt.path);
+                            if let Some(on_disk) = on_disk {
+                                self.saved_project = on_disk;
+                            }
                             self.recovery_prompt = None;
                         }
                         if ui.button("Discard").clicked() {
@@ -2414,13 +2564,13 @@ impl MononymApp {
         }
     }
 
-    fn missing_banner(&mut self, ui: &mut egui::Ui) {
+    fn missing_banner(&mut self, ui: &mut egui::Ui, missing: usize) {
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(format!(
                     "{} {} missing",
-                    self.missing_samples.len(),
-                    if self.missing_samples.len() == 1 {
+                    missing,
+                    if missing == 1 {
                         "sample is"
                     } else {
                         "samples are"
@@ -2442,60 +2592,67 @@ impl MononymApp {
         else {
             return;
         };
-        let Some(project_dir) = self.project_path.clone() else {
-            return;
-        };
         let mut files = Vec::new();
         collect_files(&dir, &mut files);
 
-        let samples_dir = project_dir.join(project::SAMPLES_DIR);
-        let _ = std::fs::create_dir_all(&samples_dir);
-        for entry in self.sample_table.clone() {
-            let target = project_dir.join(&entry.file);
-            if target.exists() {
+        let project_dir = self.project_path.clone();
+        let mut found = 0;
+        for name in self.missing_samples() {
+            let Some(entry) = self.registry.get(&name).cloned() else {
                 continue;
+            };
+            let candidate = files.iter().find(|candidate| {
+                let name_matches = candidate.file_name().is_some_and(|file| {
+                    file.to_string_lossy() == entry.original_name
+                        || candidate
+                            .file_stem()
+                            .is_some_and(|stem| stem.to_string_lossy() == entry.name)
+                });
+                name_matches
+                    && match &entry.hash {
+                        Some(wanted) => project::sha256_file(candidate).as_ref() == Some(wanted),
+                        None => true,
+                    }
+            });
+            let Some(candidate) = candidate else {
+                continue;
+            };
+            // A saved project gets its copy back at once; otherwise the next
+            // save copies it in.
+            let mut path = candidate.clone();
+            if let (Some(project_dir), Some(file)) = (&project_dir, &entry.file) {
+                let target = project_dir.join(file);
+                if project::copy_atomic(candidate, &target).is_ok() {
+                    path = target;
+                }
             }
-            for candidate in &files {
-                let name_matches = candidate
-                    .file_name()
-                    .map(|name| {
-                        name.to_string_lossy() == entry.original_name
-                            || candidate
-                                .file_stem()
-                                .map(|stem| stem.to_string_lossy() == entry.name)
-                                .unwrap_or(false)
-                    })
-                    .unwrap_or(false);
-                if !name_matches {
-                    continue;
-                }
-                let hash = project::sha256_file(candidate);
-                if let (Some(found), Some(wanted)) = (&hash, &entry.hash)
-                    && found != wanted
-                {
-                    continue;
-                }
-                if std::fs::copy(candidate, &target).is_ok() {
-                    break;
-                }
-            }
-        }
-        // Re-read whichever samples are now present, without touching the
-        // project's unsaved track edits.
-        let mut bank = Vec::new();
-        let mut missing = Vec::new();
-        for entry in &self.sample_table {
-            let path = project_dir.join(&entry.file);
             match mononym_engine::load_sample(&path) {
-                Ok(mut sample) => {
-                    sample.name = entry.name.clone();
-                    bank.push(Arc::new(sample));
+                Ok(data) => {
+                    if let Some((id, data)) = self.registry.relink(&name, data)
+                        && let Some(engine) = &mut self.engine
+                    {
+                        let _ = engine.set_sample(id, Some(data));
+                    }
+                    found += 1;
                 }
-                Err(_) => missing.push(entry.name.clone()),
+                Err(err) => self.status = Some(err.to_string()),
             }
         }
-        self.missing_samples = missing;
-        self.set_project_bank(bank);
+        if found > 0 {
+            // Tracks that were silent can now play their sample.
+            self.push_rhythm();
+        }
+        let still_missing = self.missing_samples().len();
+        self.status = Some(match (found, still_missing) {
+            (0, _) => format!(
+                "None of the missing samples are in {}. Try another folder.",
+                dir.display()
+            ),
+            (_, 0) => "Found every missing sample.".to_string(),
+            (found, left) => {
+                format!("Found {found}; {left} still missing. Try another folder for the rest.")
+            }
+        });
     }
 }
 
@@ -3415,14 +3572,14 @@ fn bank_folders(dir: &Path) -> Vec<PathBuf> {
 impl eframe::App for MononymApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let mut steps = [None; MAX_TRACKS];
-        if let Some(engine) = &self.engine {
-            self.global_tick = engine.current_tick();
+        if let Some(engine) = &mut self.engine {
+            // Frees whatever the audio thread has finished with.
+            engine.collect_garbage();
             for (track, slot) in steps.iter_mut().enumerate() {
                 *slot = engine.current_step(track);
             }
         }
         self.current_step = steps;
-        self.reconcile_pending();
         self.shortcuts(ctx);
         self.autosave_if_due();
         self.poll_capture();
@@ -3500,7 +3657,8 @@ impl eframe::App for MononymApp {
             self.lanes_height = response.response.rect.height();
         }
 
-        if !self.missing_samples.is_empty() {
+        let missing = self.missing_samples().len();
+        if missing > 0 {
             egui::TopBottomPanel::top("missing")
                 .frame(
                     egui::Frame::new()
@@ -3508,7 +3666,7 @@ impl eframe::App for MononymApp {
                         .inner_margin(egui::Margin::symmetric(12, 4)),
                 )
                 .show(ctx, |ui| {
-                    self.missing_banner(ui);
+                    self.missing_banner(ui, missing);
                 });
         }
 

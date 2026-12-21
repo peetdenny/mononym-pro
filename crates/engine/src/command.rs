@@ -74,11 +74,19 @@ impl TrackNotes {
     pub fn from_notes(steps: usize, notes: &[NoteEvent]) -> Self {
         let steps = steps.clamp(1, MAX_STEPS);
         let mut update = Self::empty(steps);
-        for &note in notes.iter().take(MAX_STEPS) {
-            if (note.start as usize) < steps {
-                update.notes[update.count as usize] = note;
-                update.count += 1;
-            }
+        // Notes past the end stay in the project but don't play.
+        for &note in notes
+            .iter()
+            .filter(|note| (note.start as usize) < steps)
+            .take(MAX_STEPS)
+        {
+            // A note that runs past the end stops there, as drawn.
+            let room = (steps - note.start as usize).max(1) as u8;
+            update.notes[update.count as usize] = NoteEvent {
+                length: note.length.min(room),
+                ..note
+            };
+            update.count += 1;
         }
         update
     }
@@ -292,7 +300,10 @@ mod tests {
             ..Default::default()
         }
         .clamped();
-        assert_eq!((params.steps, params.pulses, params.rotation, params.offset), (1, 1, 0, 31));
+        assert_eq!(
+            (params.steps, params.pulses, params.rotation, params.offset),
+            (1, 1, 0, 31)
+        );
         assert_eq!(params.level, 0.0);
     }
 }
