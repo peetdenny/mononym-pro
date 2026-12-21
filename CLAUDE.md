@@ -24,8 +24,15 @@ The users are Peet and his son (8). It's an instrument for playing around, not a
 - Piano rolls step in 16ths (24 ticks).
 - Rhythm tracks share one step length: 8th = 48 ticks, 16th = 24, 32nd = 12, 16th triplet = 16. This applies to Rhythm tracks only.
 - Rhythm tracks are in **polymeter**: each moves forward one step per Rhythm step, and patterns realign every LCM of their step counts.
-- `step = (globalStep - offset) mod n`. The track is silent while `globalStep < offset`. Rotation is applied as `pattern[i] = base[(i + r) mod n]`.
-- Changes to steps, hits, rotation or offset take effect at **that track's next step 0**. Sample, level, pitch, mute and solo take effect immediately.
+- From Play (or Reset) with no edits, `step = (globalStep - offset) mod n`, and the track is silent while `globalStep < offset`. Rotation is applied as `pattern[i] = base[(i + r) mod n]`.
+- Each track keeps its own position, so a live edit doesn't snap it back to that formula:
+  - **Steps** lands on the track's next step and carries on from the same place: on step 4 of 8, changing to 12 plays step 5 of 12 next. If the next step doesn't exist in the new length (step 6 of 8 changed to 4), the track starts a new cycle at step 0.
+  - **Hits, rotation and offset** take effect at **that track's next step 0**. An offset change then delays that step 0 by (new − old) mod n steps.
+  - Sample, level, pitch, mute and solo take effect immediately, even while another edit is waiting.
+  - A track added while playing joins in step with the master clock, as if it had been there from the start.
+- **Step length** changes on the next step boundary, and every track keeps its place.
+- **Reset** happens on the next Rhythm step boundary while playing: the clock, every Rhythm track (with all edits applied) and the piano rolls restart together. While stopped, every edit applies at once.
+- The engine publishes what each track is actually playing (`RhythmShared`); the UI draws rings, lanes and the alignment readout from that, never from its own edited values.
  
 ### Euclidean patterns
 - `euclid(k, n, r) -> Vec<bool>` is a pure function: canonical Bjorklund, matching Toussaint (2005). Its tests are the contract and must keep passing. For example, E(5,7) = `x.xx.xx`, E(7,12) = `x.xx.x.xx.x.`, E(3,8) = `x..x..x.`, and E(3,8) with r=1 = `..x..x.x`.
@@ -40,7 +47,8 @@ The users are Peet and his son (8). It's an instrument for playing around, not a
  
 ## Design
  
-- One dark theme. The colours, fonts, layout and egui structure are specified in the Euclidean tracks spec, under "Rhythm view design (v2)". Follow it, and ask before introducing new colours or fonts.
+- One dark theme. The Euclidean tracks spec's design section describes an earlier card layout; the "Rhythm view design (v2)" section has not been written yet, so until it is, the current app (rings, track table, lanes) and its palette in `crates/app/src/main.rs` are the reference. Ask before introducing new colours or fonts.
+- Numbers use egui's monospace font (tabular figures).
 - Track colours in order: `#5AA9E6`, `#5CC99A`, `#F2B84B`, `#E879A6`, `#A78BFA`, `#4FD1C5`, `#F2836B`, `#B5D86A`.
 - Labels are plain words in sentence case ("Steps", "Hits", "Rotate", "Offset"), not abbreviations.
 - Numbers use tabular figures, so they don't shift as they change.

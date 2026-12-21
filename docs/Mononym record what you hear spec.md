@@ -78,7 +78,7 @@ Robot Funk.mononym/
 ```
 
 - **Naming:** “\<project name> - take N.wav”, where N is one more than the highest existing take number. Numbers are never reused, even after a take is deleted.
-- **Untitled projects:** recording is allowed. Takes go in a temporary folder in the app’s data folder, and are moved into `recordings/` when the project is first saved. If the person chooses “Don’t save”, ask a second time: “Also delete 2 recordings?”
+- **Untitled projects:** recording is allowed. Takes go in a temporary folder in the app’s data folder, and are moved into `recordings/` when the project is first saved. If the person chooses “Don’t save”, ask a second time: “Also delete 2 recordings?” **Delete** moves them to the Trash; **Keep** moves them out of the shared Untitled folder into a dated folder beside it (and says where), so the next Untitled project doesn’t adopt them. The highest take number used is stored in a `.take-counter` file in the recordings folder, so numbers aren’t reused.
 - **Not in project.ron:** takes are found by listing `recordings/`, so adding or deleting a take doesn’t count as an unsaved change. Store only display names in `project.ron` if a take has been renamed.
 
 **Takes list**

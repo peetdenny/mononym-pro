@@ -33,13 +33,13 @@ One master clock drives everything at a fine resolution. The piano rolls and the
 - **Piano rolls are unchanged:** they stay on 16th notes (24 ticks a step), whatever the Rhythm step length is set to.
 - **Rhythm step length** is a Rhythm panel setting that applies only to Rhythm tracks: 8th = 48 ticks, 16th = 24 (default), 32nd = 12, 16th triplet = 16. `ticksPerStep` is that value.
 - `globalStep = floor(globalTick / ticksPerStep)`. Rhythm tracks act only when `globalTick` is an exact multiple of `ticksPerStep`.
-- Changing the step length while playing takes effect at the next step boundary of the new length, and the alignment readout recalculates.
+- Changing the step length while playing takes effect at the next step boundary, and every track keeps its place (no jump). The alignment readout recalculates.
 - This leaves room for a per-track step length later (polyrhythm mode) without changing the clock.
 
 **Per-track position**
 
 - `offset` (o, integer steps, 0 to 31): how many steps the track waits after `globalStep` 0 before its step 0. The track is silent while `globalStep < o`.
-- After that, `step = (globalStep - o) mod n`.
+- After that, `step = (globalStep - o) mod n`, until a live edit moves the track (see Live edits). From then on each track keeps its own position.
 - `rotation` (r, 0 to n-1) turns the pattern within its own cycle: `pattern[i] = base[(i + r) mod n]`, so a higher r shifts hits earlier. Rotation changes the pattern; offset changes when it starts.
 
 **Alignment cycle**
@@ -59,12 +59,12 @@ Each Euclidean track is one record. Validation is clamped, not rejected: for exa
 | steps (n) | int | 1 to 32 | 8 |  |
 | pulses (k) | int | 0 to n | 3 | 0 = silent, n = every step |
 | rotation (r) | int | 0 to n-1 | 0 | Re-clamped when n changes |
-| offset (o) | int, ticks | 0 to 31 | 0 |  |
+| offset (o) | int, steps | 0 to 31 | 0 |  |
 | sampleId | ref | loaded samples | none | No sample = track shows hits but makes no sound |
 | velocity | float | 0.0 to 1.0 | 0.8 | Applied as gain on every hit |
 | pitch | float, semitones | -24 to +24 | 0 | Playback-rate shift, rate = 2^(pitch/12); fractions allowed; independent of the microtonal system |
 | muted | bool |  | false |  |
-| pending | partial record or null |  | null | Edits waiting for the next cycle (see Playback) |
+| pending | (engine) |  |  | The engine holds the latest edit as a target and reports whether one is waiting; the UI doesn't store it |
 
 Saving and loading is out of scope: the app has no project file yet, and that will get its own spec. Keep the track types serde-serialisable so they can be saved later.
 
@@ -105,19 +105,25 @@ On every Rhythm step boundary, each unmuted track whose current step is a hit pl
 - If the sample is still playing from the previous hit, start a new voice and let the old one finish. Keep the existing voice limit; if it is reached, drop the oldest voice.
 - Hits from different tracks on the same step must play at exactly the same time.
 
-**Live edits (apply at next cycle)**
+**Live edits** (as built, December 2026)
 
-- Changes to steps, pulses, rotation or offset are stored in `pending` and applied when that track next reaches step 0. Until then, the current pattern keeps playing.
-- Several edits before the boundary merge, and the latest value wins.
-- Sample, velocity, pitch and mute apply immediately, as they don’t change the timing.
+- **Steps** lands on the track's next step and continues from the same place: on step 4 of 8, changing to 12 plays step 5 of 12 next. If that step doesn't exist in the new length (on step 6 of 8, changing to 4), the track starts a new cycle at step 0: the old cycle has passed the new end, so step 0 is the honest place to go on. Hits and rotation are re-clamped to the new length at once.
+- **Hits, rotation and offset** are held by the engine and applied when the track next reaches step 0. Until then, the current pattern keeps playing. Several edits before then merge, and the latest value wins.
+- An **offset** change delays that step 0 by `(new − old) mod n` steps; the track is silent until then.
+- Sample, level, pitch, mute and solo apply immediately, even while another edit is waiting.
+- A track added while playing joins in step with the master clock, as if it had been there from the start.
 - When transport is stopped, every edit applies at once.
-- Show pending edits in the UI (for example, a faded ghost of the new pattern) so it’s clear a change is queued.
-- Changing `offset` while playing: at the boundary, `recompute the track's position so its new step 0 falls on the next step where (globalStep - o) mod n = 0`. The track stays silent until then.
+- The rings draw what is playing, with an edit that hasn't landed shown as faint dots just outside the ring. The lanes and the alignment readout account for edits from the step they will land on.
 
 **Reset**
 
-- A global **Reset** button sets `globalTick` to 0, applies all pending edits and restarts every track from its offset. When playing, the reset happens on the next step and playback carries on without stopping.
+- **Reset** restarts the clock at `globalTick` 0, applies all waiting edits and restarts every Rhythm track from its offset, and restarts the piano rolls too. When playing, it happens on the next Rhythm step and playback carries on without stopping.
 - Stop then Play also starts from `globalTick` 0.
+
+**Sound routing**
+
+- Each track has its own bus in the sampler, so its level, mute and solo ramp only that track (about 10 ms for level, 5 ms for mute and solo).
+- Samples live in a per-project registry with stable ids in the engine's sample table. Browsing another bank doesn't change what tracks play; a sample is added to the project when a track picks it. Two samples with the same name from different banks get distinct names ("Kick", "Kick (2)").
 
 ## User interface
 
