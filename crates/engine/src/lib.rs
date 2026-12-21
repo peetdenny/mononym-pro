@@ -23,6 +23,6 @@ pub use master::{PeakMeter, dbfs};
 pub use recorder::{Take, TakeShared, part_path};
 pub use rhythm::{Phase, Rhythm, RhythmShared, SlotView};
 pub use sampler::{Sampler, pitch_rate};
-pub use samples::{SampleData, SampleLoadError, load_bank, load_sample, load_take};
+pub use samples::{SampleData, SampleLoadError, is_sample_file, load_bank, load_sample, load_take};
 pub use sequencer::{Sequencer, StepActivity};
 pub use synth::{Synth, Waveform};

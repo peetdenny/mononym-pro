@@ -37,7 +37,7 @@ The rule: anything that changes what you hear, plus the view you were looking at
 
 Note pitches are saved the way the app already stores them internally (for example as a tuning degree plus octave), not converted to Hz, so they stay exact.
 
-Don’t save the sample bank’s folder path: banks are just a way to browse. The project keeps only the samples it actually uses. Each sample carries its original file name and bank name, so the picker can still show “Snap Clean Vinyl 01 · 02. Downtempo Kit”.
+Don’t save the sample bank’s folder path: banks are just a way to browse. (As built, the sample library's folders live in the app settings, `library.ron` beside `recent.ron`, never in a project; see the sample browser spec.) The project keeps only the samples it actually uses. Each sample carries its original file name and bank name, so the picker can still show “Snap Clean Vinyl 01 · 02. Downtempo Kit”.
 
 Everything above should already be in the app’s model types, which derive serde. Add a top-level `Project` struct that collects them, rather than writing separate serialising code.
 
