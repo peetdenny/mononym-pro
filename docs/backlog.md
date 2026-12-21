@@ -12,7 +12,7 @@ These were optional or "if cheap" in the specs. Check the code before treating t
  
 ## Next
 
-- **Clip grid, step 2: scenes and the Perform view.** Lanes as columns, scenes as rows, scene launch on the next bar; an empty cell stops its lane. See the Rhythm clips spec.
+- **Capture playing clips** into a scene row (right-click a scene button), to save a good moment as a scene. Asks before overwriting a row.
 - **Clip grid, step 3: roll clips,** with a level, mute and ramp (a bus) for each roll.
 - **Launchpad Mini:** MIDI input (`midir`) into the same `PerformAction`s, LEDs from the engine's published state.
  

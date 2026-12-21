@@ -323,14 +323,89 @@ enum PerformAction {
     StopLane(usize),
     /// Silence every lane from the next bar.
     StopAll,
+    /// Every lane plays its clip in this row from the next bar; lanes with
+    /// an empty cell there stop.
+    LaunchScene(usize),
+}
+
+/// What a rename box is renaming.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RenameTarget {
+    Clip { lane: usize, slot: usize },
+    Scene(usize),
+}
+
+/// How a clip shows in the grid: its name, or its pattern ("5/7 r2 +1").
+fn clip_label(name: Option<&str>, cycle: Cycle) -> String {
+    if let Some(name) = name {
+        return name.to_string();
+    }
+    let mut label = format!("{}/{}", cycle.pulses, cycle.steps);
+    if cycle.rotation != 0 {
+        label.push_str(&format!(" r{}", cycle.rotation));
+    }
+    if cycle.offset != 0 {
+        label.push_str(&format!(" +{}", cycle.offset));
+    }
+    label
+}
+
+/// The name a copied clip gets: "Fast kick" becomes "Fast kick 2", or the
+/// next number not already taken on that track. Unnamed stays unnamed.
+fn copy_name(name: Option<&str>, taken: &[&str]) -> Option<String> {
+    let name = name?;
+    let stem = match name.rsplit_once(' ') {
+        Some((stem, number)) if !stem.is_empty() && number.chars().all(|c| c.is_ascii_digit()) => {
+            stem
+        }
+        _ => name,
+    };
+    (2..).find_map(|n: usize| {
+        let suffix = format!(" {n}");
+        let room = project::MAX_NAME_CHARS.saturating_sub(suffix.chars().count());
+        let stem: String = stem.chars().take(room).collect();
+        let candidate = format!("{}{suffix}", stem.trim_end());
+        (!taken.contains(&candidate.as_str())).then_some(candidate)
+    })
+}
+
+/// Whether a scene matches what's playing: every lane with a clip in that
+/// row plays it, and every lane with an empty cell there is silent. Each
+/// lane is (the slot it plays, whether its cell in the row holds a clip).
+fn scene_lit(scene: usize, lanes: &[(Option<usize>, bool)]) -> bool {
+    lanes.iter().any(|(_, has_clip)| *has_clip)
+        && lanes.iter().all(|(playing, has_clip)| {
+            if *has_clip {
+                *playing == Some(scene)
+            } else {
+                playing.is_none()
+            }
+        })
+}
+
+/// One line of text, cut short with "…" if it doesn't fit `width`.
+fn one_line(ui: &egui::Ui, text: &str, size: f32, color: Color32, width: f32) -> Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::single_section(
+        text.to_string(),
+        egui::TextFormat::simple(egui::FontId::proportional(size), color),
+    );
+    job.wrap = egui::text::TextWrapping {
+        max_width: width.max(1.0),
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    ui.fonts(|fonts| fonts.layout_job(job))
 }
 
 #[derive(Clone)]
 struct EuclidTrackState {
     name: String,
     colour: usize,
-    /// The lane's clips. Slot n becomes scene n in the Perform grid.
+    /// The lane's clips. Slot n is scene n in the Perform grid.
     clips: [Option<Cycle>; MAX_CLIPS],
+    /// Each slot's clip name, if it has one.
+    clip_names: [Option<String>; MAX_CLIPS],
     /// The slot the editor (and the rings' faint outer dots) show.
     selected: usize,
     /// The slot last launched: playing, or starting on the next bar. `None`
@@ -354,6 +429,7 @@ impl EuclidTrackState {
             name: format!("Euclid {}", index + 1),
             colour: index,
             clips,
+            clip_names: Default::default(),
             selected: 0,
             launched: Some(0),
             sample: None,
@@ -377,6 +453,10 @@ impl EuclidTrackState {
     /// The selected clip's pattern (empty for an empty slot).
     fn pattern(&self) -> Vec<bool> {
         self.clip().map(|clip| clip.pattern()).unwrap_or_default()
+    }
+
+    fn clip_name(&self, slot: usize) -> Option<&str> {
+        self.clip_names.get(slot)?.as_deref()
     }
 
     fn normalize(&mut self) {
@@ -420,6 +500,7 @@ enum ClipInput {
     Launch(usize),
     Stop,
     Delete(usize),
+    Rename(usize),
 }
 
 /// A lane's 8 clip slots, then ▶ (launch the selected clip) and ■ (stop
@@ -497,10 +578,9 @@ fn clip_strip(
             }
             let hover = match clip {
                 Some(clip) => format!(
-                    "Clip {}: {}/{}. Double-click to play it from the next bar",
+                    "Clip {}: {}. Double-click to play it from the next bar",
                     slot + 1,
-                    clip.pulses,
-                    clip.steps
+                    clip_label(track.clip_name(slot), clip),
                 ),
                 None => format!("Clip {}: empty. Click to make one", slot + 1),
             };
@@ -519,6 +599,10 @@ fn clip_strip(
             }
             if clip.is_some() {
                 response.context_menu(|ui| {
+                    if ui.button("Rename").clicked() {
+                        input = Some((index, ClipInput::Rename(slot)));
+                        ui.close();
+                    }
                     if ui.button("Delete clip").clicked() {
                         input = Some((index, ClipInput::Delete(slot)));
                         ui.close();
@@ -761,6 +845,8 @@ fn browser_file(
 enum View {
     Rhythm,
     Rolls,
+    /// The clip grid, for playing live.
+    Perform,
 }
 
 /// Something that must wait for the unsaved-changes question.
@@ -833,6 +919,12 @@ struct MononymApp {
     view: View,
     selected_track: Option<usize>,
     renaming: Option<usize>,
+    /// Scene names; scene n is clip slot n on every track.
+    scene_names: [Option<String>; MAX_CLIPS],
+    /// The clip or scene being renamed, and the text typed so far.
+    rename: Option<(RenameTarget, String)>,
+    /// Focus the rename box on its first frame.
+    rename_focus: bool,
     delete_armed: Option<usize>,
 
     // Project state
@@ -914,6 +1006,9 @@ impl MononymApp {
             view: View::Rhythm,
             selected_track: Some(0),
             renaming: None,
+            scene_names: Default::default(),
+            rename: None,
+            rename_focus: false,
             delete_armed: None,
             config_dir: config_dir(),
             project_path: None,
@@ -1089,12 +1184,13 @@ impl MononymApp {
             }
 
             // Centre the Rhythm | Rolls switch in the bar.
-            let switch_width = 132.0;
+            let switch_width = 200.0;
             let target = ui.max_rect().center().x - switch_width / 2.0;
             let current = ui.cursor().left();
             ui.add_space((target - current).max(8.0));
             ui.selectable_value(&mut self.view, View::Rhythm, "Rhythm");
             ui.selectable_value(&mut self.view, View::Rolls, "Rolls");
+            ui.selectable_value(&mut self.view, View::Perform, "Perform");
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(RichText::new(VERSION).color(HINT).monospace().size(10.0))
@@ -1779,7 +1875,7 @@ impl MononymApp {
     /// on screen.
     fn browser_target(&self) -> Option<SampleTarget> {
         match self.view {
-            View::Rhythm => self
+            View::Rhythm | View::Perform => self
                 .selected_track
                 .filter(|index| *index < self.rhythm.len())
                 .map(SampleTarget::Rhythm),
@@ -1884,7 +1980,9 @@ impl MononymApp {
                 RichText::new(format!("Double-click or drag to use on {name}")).color(color)
             }
             None => RichText::new(match self.view {
-                View::Rhythm => "Select a track, then double-click a sample to use it",
+                View::Rhythm | View::Perform => {
+                    "Select a track, then double-click a sample to use it"
+                }
                 View::Rolls => "Select a roll, then double-click a sample to use it",
             })
             .color(SECONDARY),
@@ -2020,7 +2118,7 @@ impl MononymApp {
                     None => {
                         self.status = Some(
                             match self.view {
-                                View::Rhythm => {
+                                View::Rhythm | View::Perform => {
                                     "Select a track first, then double-click the sample again."
                                 }
                                 View::Rolls => {
@@ -2245,6 +2343,20 @@ impl MononymApp {
                 }
                 self.engine.as_mut().map(|engine| engine.stop_all_clips())
             }
+            PerformAction::LaunchScene(scene) => {
+                if scene >= MAX_CLIPS {
+                    return;
+                }
+                for track in &mut self.rhythm {
+                    track.launched = track.clips[scene].map(|_| scene);
+                    if track.launched.is_some() {
+                        track.selected = scene;
+                    }
+                }
+                self.engine
+                    .as_mut()
+                    .map(|engine| engine.launch_scene(scene))
+            }
         };
         if let Some(Err(err)) = result {
             self.status = Some(engine_error_message(&err));
@@ -2303,13 +2415,27 @@ impl MononymApp {
         match input {
             ClipInput::Select(slot) => track.selected = slot,
             ClipInput::Create(slot) => {
-                let copy = track
+                let source = track
                     .launched
+                    .filter(|playing| track.clips[*playing].is_some());
+                let copy = source
                     .and_then(|playing| track.clips[playing])
                     .unwrap_or(DEFAULT_CYCLE);
+                let taken: Vec<&str> = track
+                    .clip_names
+                    .iter()
+                    .flatten()
+                    .map(String::as_str)
+                    .collect();
+                let name = copy_name(source.and_then(|playing| track.clip_name(playing)), &taken);
                 track.clips[slot] = Some(copy);
+                track.clip_names[slot] = name;
                 track.selected = slot;
                 self.push_rhythm();
+            }
+            ClipInput::Rename(slot) => {
+                let current = track.clip_name(slot).unwrap_or_default().to_string();
+                self.start_rename(RenameTarget::Clip { lane: index, slot }, current);
             }
             ClipInput::Launch(slot) => {
                 track.selected = slot;
@@ -2318,6 +2444,7 @@ impl MononymApp {
             ClipInput::Stop => self.perform(PerformAction::StopLane(index)),
             ClipInput::Delete(slot) => {
                 track.clips[slot] = None;
+                track.clip_names[slot] = None;
                 if track.launched == Some(slot) {
                     track.launched = None;
                 }
@@ -3104,6 +3231,375 @@ impl MononymApp {
         );
     }
 
+    fn start_rename(&mut self, target: RenameTarget, current: String) {
+        self.rename = Some((target, current));
+        self.rename_focus = true;
+    }
+
+    /// A small box for naming a clip or scene: Enter keeps the name, Esc
+    /// (or Cancel) leaves it as it was, and an empty name clears it.
+    fn rename_window(&mut self, ctx: &egui::Context) {
+        let Some((target, mut text)) = self.rename.take() else {
+            return;
+        };
+        let title = match target {
+            RenameTarget::Clip { lane, slot } => format!(
+                "Name clip {} on {}",
+                slot + 1,
+                self.rhythm
+                    .get(lane)
+                    .map_or("", |track| track.name.as_str())
+            ),
+            RenameTarget::Scene(scene) => format!("Name scene {}", scene + 1),
+        };
+        let mut done = None;
+        egui::Window::new(title)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut text)
+                        .char_limit(project::MAX_NAME_CHARS)
+                        .hint_text("No name")
+                        .desired_width(200.0),
+                );
+                if std::mem::take(&mut self.rename_focus) {
+                    response.request_focus();
+                }
+                if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                    done = Some(false);
+                } else if response.lost_focus()
+                    && ui.input(|input| input.key_pressed(egui::Key::Enter))
+                {
+                    done = Some(true);
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Save").clicked() {
+                        done = Some(true);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        done = Some(false);
+                    }
+                });
+            });
+        match done {
+            Some(true) => {
+                let name = project::clean_name(&text);
+                match target {
+                    RenameTarget::Clip { lane, slot } => {
+                        if let Some(entry) = self
+                            .rhythm
+                            .get_mut(lane)
+                            .and_then(|track| track.clip_names.get_mut(slot))
+                        {
+                            *entry = name;
+                        }
+                    }
+                    RenameTarget::Scene(scene) => {
+                        if let Some(entry) = self.scene_names.get_mut(scene) {
+                            *entry = name;
+                        }
+                    }
+                }
+            }
+            Some(false) => {}
+            None => self.rename = Some((target, text)),
+        }
+    }
+
+    /// The clip grid: a column per track, a row per scene, and a scene
+    /// button at the end of each row. Here a click launches.
+    fn perform_view(&mut self, ui: &mut egui::Ui) {
+        let lanes = self.rhythm.len();
+        let scene_width = 150.0;
+        let header = 46.0;
+        let footer = 34.0;
+        let gap = 6.0;
+        let available = ui.available_size();
+        let column =
+            ((available.x - scene_width - gap) / lanes.max(1) as f32 - gap).clamp(60.0, 125.0);
+        let row = ((available.y - header - footer) / MAX_CLIPS as f32 - gap).clamp(30.0, 62.0);
+        let width = lanes as f32 * (column + gap) + scene_width;
+        let height = header + MAX_CLIPS as f32 * (row + gap) + footer;
+        let (area, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+        let left = area.left();
+        let top = area.top();
+        let beat_on = !self.playing || self.engine_tick() / PPQ as u64 % 2 == 0;
+        let states: Vec<(Option<usize>, Option<Queued>)> =
+            (0..lanes).map(|index| self.lane_state(index)).collect();
+        let phases: Vec<Option<Phase>> = (0..lanes)
+            .map(|index| self.track_now(index).map(|(_, phase)| phase))
+            .collect();
+
+        let mut action = None;
+        let mut clip_input: Option<(usize, ClipInput)> = None;
+        let mut edit: Option<(usize, usize)> = None;
+        let mut rename_scene = None;
+        let mut mix_changed = false;
+
+        // Track headers: name, then mute and solo.
+        for index in 0..lanes {
+            let x = left + index as f32 * (column + gap);
+            let color = track_color(self.rhythm[index].colour);
+            let name_rect = egui::Rect::from_min_size(egui::pos2(x, top), egui::vec2(column, 18.0));
+            ui.painter().rect_filled(
+                egui::Rect::from_min_size(egui::pos2(x, top + 19.0), egui::vec2(column, 2.0)),
+                1.0,
+                color,
+            );
+            let galley = one_line(ui, &self.rhythm[index].name, 13.0, TEXT, column);
+            ui.painter().galley(name_rect.left_top(), galley, TEXT);
+            for (offset, solo) in [(0.0, false), (26.0, true)] {
+                let rect = egui::Rect::from_min_size(
+                    egui::pos2(x + offset, top + 24.0),
+                    egui::vec2(22.0, 18.0),
+                );
+                let track = &mut self.rhythm[index];
+                let on = if solo { track.soloed } else { track.muted };
+                let button = egui::Button::new(
+                    RichText::new(if solo { "S" } else { "M" })
+                        .size(11.0)
+                        .color(if on { BG } else { TEXT }),
+                )
+                .fill(if on { PLAYHEAD } else { INPUT });
+                if ui.put(rect, button).clicked() {
+                    if solo {
+                        track.soloed = !track.soloed;
+                    } else {
+                        track.muted = !track.muted;
+                    }
+                    mix_changed = true;
+                }
+            }
+        }
+
+        // The grid.
+        for scene in 0..MAX_CLIPS {
+            let y = top + header + scene as f32 * (row + gap);
+            for (index, &(playing, queued)) in states.iter().enumerate() {
+                let x = left + index as f32 * (column + gap);
+                let rect = egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(column, row));
+                let track = &self.rhythm[index];
+                let color = track_color(track.colour);
+                let response = ui.interact(
+                    rect,
+                    ui.id().with(("perform_cell", index, scene)),
+                    egui::Sense::click(),
+                );
+                let painter = ui.painter();
+                let Some(clip) = track.clips[scene] else {
+                    painter.rect_stroke(
+                        rect,
+                        4.0,
+                        Stroke::new(1.0_f32, BORDER),
+                        egui::StrokeKind::Inside,
+                    );
+                    response.context_menu(|ui| {
+                        if ui.button("New clip").clicked() {
+                            clip_input = Some((index, ClipInput::Create(scene)));
+                            ui.close();
+                        }
+                    });
+                    continue;
+                };
+                let is_playing = playing == Some(scene);
+                let is_queued = queued == Some(Queued::Clip(scene as u8));
+                let stopping = is_playing && queued == Some(Queued::Stop);
+                let lit = if is_queued || stopping {
+                    beat_on != stopping
+                } else {
+                    is_playing
+                };
+                painter.rect_filled(
+                    rect,
+                    4.0,
+                    if lit {
+                        color
+                    } else {
+                        color.gamma_multiply(0.22)
+                    },
+                );
+                if response.hovered() {
+                    painter.rect_stroke(
+                        rect,
+                        4.0,
+                        Stroke::new(1.0_f32, TEXT),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                // A mini ring of the pattern, then the name.
+                let ink = if lit { BG } else { TEXT };
+                let radius = (row / 2.0 - 7.0).clamp(5.0, 11.0);
+                let centre = egui::pos2(rect.left() + 8.0 + radius, rect.center().y);
+                let pattern = clip.pattern();
+                let steps = pattern.len().max(1);
+                for (step, hit) in pattern.iter().enumerate() {
+                    let angle = -std::f32::consts::FRAC_PI_2
+                        + std::f32::consts::TAU * step as f32 / steps as f32;
+                    let dot = centre + egui::vec2(angle.cos(), angle.sin()) * radius;
+                    if *hit {
+                        painter.circle_filled(dot, 1.8, if lit { BG } else { color });
+                    } else {
+                        painter.circle_filled(dot, 0.9, if lit { BG } else { HINT });
+                    }
+                }
+                let text_left = centre.x + radius + 8.0;
+                let galley = one_line(
+                    ui,
+                    &clip_label(track.clip_name(scene), clip),
+                    12.0,
+                    ink,
+                    rect.right() - text_left - 6.0,
+                );
+                let text_pos = egui::pos2(text_left, rect.center().y - galley.size().y / 2.0);
+                ui.painter().galley(text_pos, galley, ink);
+                if is_playing
+                    && self.playing
+                    && let Some(Some(Phase::At(step))) = phases.get(index)
+                {
+                    let fraction = (*step + 1) as f32 / clip.steps.max(1) as f32;
+                    ui.painter().rect_filled(
+                        egui::Rect::from_min_size(
+                            rect.left_bottom() - egui::vec2(0.0, 3.0),
+                            egui::vec2(rect.width() * fraction.min(1.0), 3.0),
+                        ),
+                        0.0,
+                        if lit { BG.gamma_multiply(0.6) } else { color },
+                    );
+                }
+                if response.clicked() {
+                    action = Some(PerformAction::LaunchClip {
+                        lane: index,
+                        slot: scene,
+                    });
+                }
+                response.context_menu(|ui| {
+                    if ui.button("Rename").clicked() {
+                        clip_input = Some((index, ClipInput::Rename(scene)));
+                        ui.close();
+                    }
+                    if ui.button("Edit").clicked() {
+                        edit = Some((index, scene));
+                        ui.close();
+                    }
+                    if ui.button("Delete clip").clicked() {
+                        clip_input = Some((index, ClipInput::Delete(scene)));
+                        ui.close();
+                    }
+                });
+            }
+
+            // The scene button.
+            let rect = egui::Rect::from_min_size(
+                egui::pos2(left + lanes as f32 * (column + gap), y),
+                egui::vec2(scene_width, row),
+            );
+            let lanes_now: Vec<(Option<usize>, bool)> = (0..lanes)
+                .map(|index| (states[index].0, self.rhythm[index].clips[scene].is_some()))
+                .collect();
+            let lit = scene_lit(scene, &lanes_now);
+            let response = ui.interact(
+                rect,
+                ui.id().with(("perform_scene", scene)),
+                egui::Sense::click(),
+            );
+            let fill = if lit {
+                PLAYHEAD
+            } else if response.hovered() {
+                BORDER
+            } else {
+                INPUT
+            };
+            let ink = if lit { BG } else { TEXT };
+            ui.painter().rect_filled(rect, 4.0, fill);
+            ui.painter().text(
+                egui::pos2(rect.left() + 12.0, rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                "▶",
+                egui::FontId::proportional(11.0),
+                ink,
+            );
+            let name = self.scene_names[scene]
+                .clone()
+                .unwrap_or_else(|| format!("Scene {}", scene + 1));
+            let galley = one_line(ui, &name, 13.0, ink, rect.width() - 52.0);
+            let text_pos = egui::pos2(rect.left() + 28.0, rect.center().y - galley.size().y / 2.0);
+            ui.painter().galley(text_pos, galley, ink);
+            ui.painter().text(
+                egui::pos2(rect.right() - 10.0, rect.center().y),
+                egui::Align2::RIGHT_CENTER,
+                format!("{}", scene + 1),
+                egui::FontId::monospace(11.0),
+                if lit { BG } else { HINT },
+            );
+            let response = response.on_hover_text(format!(
+                "Play this row from the next bar (key {})",
+                scene + 1
+            ));
+            if response.clicked() {
+                action = Some(PerformAction::LaunchScene(scene));
+            }
+            response.context_menu(|ui| {
+                if ui.button("Rename").clicked() {
+                    rename_scene = Some(scene);
+                    ui.close();
+                }
+            });
+        }
+
+        // Stop buttons under each track, and Stop all under the scenes.
+        let y = top + header + MAX_CLIPS as f32 * (row + gap);
+        for index in 0..lanes {
+            let x = left + index as f32 * (column + gap);
+            let rect = egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(column, 24.0));
+            let button = egui::Button::new(RichText::new("■").size(11.0).color(TEXT)).fill(INPUT);
+            if ui
+                .put(rect, button)
+                .on_hover_text("Stop this track on the next bar")
+                .clicked()
+            {
+                action = Some(PerformAction::StopLane(index));
+            }
+        }
+        let rect = egui::Rect::from_min_size(
+            egui::pos2(left + lanes as f32 * (column + gap), y),
+            egui::vec2(scene_width, 24.0),
+        );
+        if ui
+            .put(
+                rect,
+                egui::Button::new(RichText::new("■  Stop all clips").size(12.0).color(TEXT))
+                    .fill(INPUT),
+            )
+            .on_hover_text("Every track goes quiet on the next bar (key 0)")
+            .clicked()
+        {
+            action = Some(PerformAction::StopAll);
+        }
+
+        if mix_changed {
+            self.push_rhythm();
+        }
+        if let Some(action) = action {
+            self.perform(action);
+        }
+        if let Some((index, input)) = clip_input {
+            self.clip_input(index, input);
+        }
+        if let Some((index, slot)) = edit {
+            self.selected_track = Some(index);
+            if let Some(track) = self.rhythm.get_mut(index) {
+                track.selected = slot;
+            }
+            self.view = View::Rhythm;
+        }
+        if let Some(scene) = rename_scene {
+            let current = self.scene_names[scene].clone().unwrap_or_default();
+            self.start_rename(RenameTarget::Scene(scene), current);
+        }
+    }
+
     fn rhythm_view(&mut self, ui: &mut egui::Ui) {
         // The track table keeps its width; the rings take what's left, so
         // opening the sample browser shrinks the rings, not the table.
@@ -3146,6 +3642,11 @@ impl MononymApp {
             rhythm: RhythmSettings {
                 ticks_per_step: self.rhythm_ticks_per_step,
             },
+            scenes: self
+                .scene_names
+                .iter()
+                .map(|name| project::Scene { name: name.clone() })
+                .collect(),
             rhythm_tracks: self
                 .rhythm
                 .iter()
@@ -3155,8 +3656,10 @@ impl MononymApp {
                     clips: track
                         .clips
                         .iter()
-                        .map(|clip| {
+                        .zip(&track.clip_names)
+                        .map(|(clip, name)| {
                             clip.map(|clip| project::RhythmClip {
+                                name: name.clone(),
                                 steps: clip.steps,
                                 hits: clip.pulses,
                                 rotation: clip.rotation,
@@ -3205,6 +3708,7 @@ impl MononymApp {
                 view: match self.view {
                     View::Rhythm => "rhythm",
                     View::Rolls => "rolls",
+                    View::Perform => "perform",
                 }
                 .to_string(),
                 selected_track: self.selected_track,
@@ -3222,6 +3726,13 @@ impl MononymApp {
         self.take_names = project.take_names.clone();
         self.tuning = Tuning::from_project(&project.tuning);
         self.rhythm_ticks_per_step = project.rhythm.ticks_per_step;
+        self.scene_names = std::array::from_fn(|scene| {
+            project
+                .scenes
+                .get(scene)
+                .and_then(|scene| scene.name.clone())
+        });
+        self.rename = None;
         self.rhythm = project
             .rhythm_tracks
             .iter()
@@ -3235,6 +3746,13 @@ impl MononymApp {
                         rotation: clip.rotation,
                         offset: clip.offset,
                     })
+                }),
+                clip_names: std::array::from_fn(|slot| {
+                    track
+                        .clips
+                        .get(slot)
+                        .and_then(Option::as_ref)
+                        .and_then(|clip| clip.name.clone())
                 }),
                 selected: track
                     .playing
@@ -3283,6 +3801,7 @@ impl MononymApp {
             .collect();
         self.view = match project.view.view.as_str() {
             "rolls" => View::Rolls,
+            "perform" => View::Perform,
             _ => View::Rhythm,
         };
         self.selected_track = project.view.selected_track;
@@ -3596,6 +4115,33 @@ impl MononymApp {
         });
         if record {
             self.toggle_record();
+        }
+        if self.view == View::Perform {
+            use egui::{Key, Modifiers};
+            const SCENE_KEYS: [Key; MAX_CLIPS] = [
+                Key::Num1,
+                Key::Num2,
+                Key::Num3,
+                Key::Num4,
+                Key::Num5,
+                Key::Num6,
+                Key::Num7,
+                Key::Num8,
+            ];
+            let (scene, stop) = ctx.input_mut(|input| {
+                (
+                    SCENE_KEYS
+                        .iter()
+                        .position(|key| input.consume_key(Modifiers::NONE, *key)),
+                    input.consume_key(Modifiers::NONE, Key::Num0),
+                )
+            });
+            if let Some(scene) = scene {
+                self.perform(PerformAction::LaunchScene(scene));
+            }
+            if stop {
+                self.perform(PerformAction::StopAll);
+            }
         }
         if new {
             self.request_action(PendingAction::New);
@@ -4942,7 +5488,19 @@ impl eframe::App for MononymApp {
                         self.rolls_view(ui);
                     });
             }
+            View::Perform => {
+                egui::CentralPanel::default()
+                    .frame(
+                        egui::Frame::new()
+                            .fill(BG)
+                            .inner_margin(egui::Margin::symmetric(12, 10)),
+                    )
+                    .show(ctx, |ui| {
+                        self.perform_view(ui);
+                    });
+            }
         }
+        self.rename_window(ctx);
 
         self.prompts(ctx);
         self.takes_window(ctx);
@@ -4961,6 +5519,58 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| Ok(Box::new(MononymApp::new(cc)))),
     )
+}
+
+#[cfg(test)]
+mod perform_tests {
+    use super::*;
+
+    #[test]
+    fn copies_count_up_from_two() {
+        assert_eq!(copy_name(None, &[]), None);
+        assert_eq!(
+            copy_name(Some("Fast kick"), &["Fast kick"]).as_deref(),
+            Some("Fast kick 2")
+        );
+        assert_eq!(
+            copy_name(Some("Fast kick 2"), &["Fast kick", "Fast kick 2"]).as_deref(),
+            Some("Fast kick 3")
+        );
+        assert_eq!(
+            copy_name(Some("Fast kick"), &["Fast kick", "Fast kick 2"]).as_deref(),
+            Some("Fast kick 3")
+        );
+        // Still 16 characters at most.
+        let long = copy_name(Some("Sixteen chars ab"), &[]).unwrap();
+        assert_eq!(long, "Sixteen chars 2");
+        assert!(long.chars().count() <= project::MAX_NAME_CHARS);
+    }
+
+    #[test]
+    fn a_clip_without_a_name_shows_its_pattern() {
+        let cycle = Cycle {
+            steps: 7,
+            pulses: 5,
+            rotation: 2,
+            offset: 1,
+        };
+        assert_eq!(clip_label(None, cycle), "5/7 r2 +1");
+        assert_eq!(clip_label(None, DEFAULT_CYCLE), "3/8");
+        assert_eq!(clip_label(Some("Rim"), cycle), "Rim");
+    }
+
+    #[test]
+    fn a_scene_is_lit_only_when_the_grid_matches_its_row() {
+        // Two tracks play row 2; a third has nothing in row 2 and is silent.
+        let lanes = [(Some(2), true), (Some(2), true), (None, false)];
+        assert!(scene_lit(2, &lanes));
+        // One track plays another row.
+        assert!(!scene_lit(2, &[(Some(2), true), (Some(0), true)]));
+        // A track with an empty cell is still playing something.
+        assert!(!scene_lit(2, &[(Some(2), true), (Some(0), false)]));
+        // An empty row is never lit, even when everything is silent.
+        assert!(!scene_lit(5, &[(None, false), (None, false)]));
+    }
 }
 
 #[cfg(test)]

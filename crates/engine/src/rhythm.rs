@@ -422,6 +422,25 @@ impl Rhythm {
         }
     }
 
+    /// Launches scene `scene`: every lane plays its clip in that slot, and a
+    /// lane whose slot is empty stops, all on the same bar (at once when
+    /// stopped).
+    pub fn launch_scene(&mut self, scene: usize) {
+        if scene >= MAX_CLIPS {
+            return;
+        }
+        for lane in 0..MAX_RHYTHM {
+            if self.tracks[lane].is_none() {
+                continue;
+            }
+            if self.clips[lane][scene].is_some() {
+                self.launch(lane, scene);
+            } else {
+                self.stop_lane(lane);
+            }
+        }
+    }
+
     /// Per-slot gate (mute/solo) and level targets for the mixer.
     pub fn gains(&self) -> ([f32; MAX_RHYTHM], [f32; MAX_RHYTHM]) {
         let any_solo = self
@@ -1024,6 +1043,51 @@ mod tests {
         rhythm.set_playing(true);
         let hits = run(&mut rhythm, 1);
         assert_eq!(hits, vec![(0, 0), (0, 1)]);
+    }
+
+    #[test]
+    fn a_scene_switches_every_lane_on_one_bar_and_empty_cells_stop() {
+        let mut rhythm = playing(&[(0, track(4, 4)), (1, track(4, 4)), (2, track(4, 4))]);
+        rhythm.set_clip(0, 2, Some(clip(3, 3)));
+        rhythm.set_clip(1, 2, Some(clip(5, 5)));
+        run(&mut rhythm, 3);
+        rhythm.launch_scene(2);
+        let queued: Vec<_> = (0..3)
+            .map(|lane| rhythm.shared().slot(lane).unwrap().queued)
+            .collect();
+        assert_eq!(
+            queued,
+            vec![
+                Some(Queued::Clip(2)),
+                Some(Queued::Clip(2)),
+                Some(Queued::Stop)
+            ]
+        );
+        let hits = run(&mut rhythm, 2 * BAR);
+        // Up to the bar all three play every step; from it, lane 2 is silent.
+        assert_eq!(steps_hit(&hits, 2).len() as u64, BAR - 3);
+        assert_eq!(steps_hit(&hits, 0).len() as u64, 2 * BAR);
+        let views: Vec<_> = (0..3)
+            .map(|lane| rhythm.shared().slot(lane).unwrap())
+            .collect();
+        assert_eq!(
+            views.iter().map(|view| view.playing).collect::<Vec<_>>(),
+            vec![Some(2), Some(2), None]
+        );
+        assert_eq!((views[0].steps, views[1].steps), (3, 5));
+    }
+
+    #[test]
+    fn a_scene_while_stopped_starts_together_on_play() {
+        let mut rhythm = Rhythm::default();
+        send(&mut rhythm, &[(0, track(8, 1)), (1, track(8, 1))], 24);
+        rhythm.set_clip(0, 4, Some(clip(3, 1)));
+        rhythm.set_clip(1, 4, Some(clip(5, 1)));
+        rhythm.launch_scene(4);
+        rhythm.set_playing(true);
+        let hits = run(&mut rhythm, 15);
+        assert_eq!(steps_hit(&hits, 0), vec![0, 3, 6, 9, 12]);
+        assert_eq!(steps_hit(&hits, 1), vec![0, 5, 10]);
     }
 
     #[test]

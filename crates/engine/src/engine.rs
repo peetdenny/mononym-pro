@@ -282,6 +282,10 @@ impl Engine {
         self.send(Command::StopAllClips)
     }
 
+    pub fn launch_scene(&mut self, scene: usize) -> Result<(), EngineError> {
+        self.send(Command::LaunchScene { scene: scene as u8 })
+    }
+
     pub fn reset_clock(&mut self) -> Result<(), EngineError> {
         self.send(Command::ResetClock)
     }
@@ -473,6 +477,7 @@ impl AudioProcessor {
             Command::LaunchClip { lane, slot } => self.rhythm.launch(lane as usize, slot as usize),
             Command::StopLane { lane } => self.rhythm.stop_lane(lane as usize),
             Command::StopAllClips => self.rhythm.stop_all(),
+            Command::LaunchScene { scene } => self.rhythm.launch_scene(scene as usize),
             Command::ResetClock => {
                 self.rhythm.request_reset();
                 if !self.clock.is_playing() {
@@ -944,6 +949,8 @@ mod tests {
         edited.pulses = 3;
         harness.send_all(rhythm(&[(0, every_step(0, 1.0)), (1, edited)]));
         harness.send_all(rhythm(&[(1, edited)])); // delete track 1
+        harness.send(Command::LaunchScene { scene: 0 });
+        harness.send(Command::StopAllClips);
         harness.send(Command::SetSample {
             id: 0,
             data: Some(sample(0.3)),
