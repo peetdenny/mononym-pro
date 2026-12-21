@@ -3514,7 +3514,10 @@ impl MononymApp {
         let mut action = None;
         let mut clip_input: Option<(usize, ClipInput)> = None;
         let mut edit: Option<(usize, usize)> = None;
-        let mut remove_from_scene: Option<(usize, usize)> = None;
+        // (track, scene, clip or stop) for a cell's menu.
+        let mut set_pick: Option<(usize, usize, Option<usize>)> = None;
+        // (track, scene): make a clip and put it in that cell.
+        let mut new_clip_in_scene: Option<(usize, usize)> = None;
         let mut scene_menu: Option<(usize, SceneMenu)> = None;
         let mut mix_changed = false;
 
@@ -3568,9 +3571,10 @@ impl MononymApp {
             HINT,
         );
 
-        // The grid: each column is a track's clips 1 to 8.
-        for slot in 0..MAX_CLIPS {
-            let y = top + header + slot as f32 * (row + gap);
+        // The grid: row n is scene n, and each cell shows the clip that
+        // track plays in it (a reference: one clip can be in many rows).
+        for scene in 0..MAX_CLIPS {
+            let y = top + header + scene as f32 * (row + gap);
             for (index, &(playing, queued)) in states.iter().enumerate() {
                 let x = left + index as f32 * (column + gap);
                 let rect = egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(column, row));
@@ -3578,27 +3582,47 @@ impl MononymApp {
                 let color = track_color(track.colour);
                 let response = ui.interact(
                     rect,
-                    ui.id().with(("perform_cell", index, slot)),
+                    ui.id().with(("perform_cell", index, scene)),
                     egui::Sense::click(),
                 );
-                let in_hovered_scene = hovered_picks
-                    .as_ref()
-                    .is_some_and(|picks| picks.get(index).copied().flatten() == Some(slot));
+                let in_hovered_scene = hovered_scene == Some(scene);
+                let pick = track.scene_pick(scene);
+                // The track's clips, for the "Play clip" menu.
+                let choices: Vec<(usize, String)> = (0..MAX_CLIPS)
+                    .filter_map(|slot| {
+                        let clip = track.clips[slot]?;
+                        let label = format!(
+                            "{}  {}",
+                            clip_address(index, slot),
+                            clip_label(track.clip_name(slot), clip)
+                        );
+                        Some((slot, label))
+                    })
+                    .collect();
+                let has_free_slot = track.clips.iter().any(Option::is_none);
+                let play_clip_menu =
+                    |ui: &mut egui::Ui, set: &mut Option<(usize, usize, Option<usize>)>| {
+                        ui.menu_button("Play clip", |ui| {
+                            for (slot, label) in &choices {
+                                let current = pick == Some(*slot);
+                                if ui.add_enabled(!current, egui::Button::new(label)).clicked() {
+                                    *set = Some((index, scene, Some(*slot)));
+                                    ui.close();
+                                }
+                            }
+                        });
+                    };
                 let painter = ui.painter();
-                let address = clip_address(index, slot);
-                let Some(clip) = track.clips[slot] else {
+                let Some((slot, clip)) = pick.and_then(|slot| Some((slot, track.clips[slot]?)))
+                else {
                     painter.rect_stroke(
                         rect,
                         4.0,
-                        Stroke::new(1.0_f32, BORDER),
+                        Stroke::new(
+                            if in_hovered_scene { 2.5_f32 } else { 1.0_f32 },
+                            if in_hovered_scene { TEXT } else { BORDER },
+                        ),
                         egui::StrokeKind::Inside,
-                    );
-                    painter.text(
-                        egui::pos2(rect.right() - 6.0, rect.center().y),
-                        egui::Align2::RIGHT_CENTER,
-                        &address,
-                        egui::FontId::monospace(10.0),
-                        BORDER,
                     );
                     if response.hovered() {
                         painter.text(
@@ -3609,18 +3633,28 @@ impl MononymApp {
                             SECONDARY,
                         );
                     }
-                    let response = response.on_hover_text("Double-click to make a clip here");
-                    if response.double_clicked() {
-                        clip_input = Some((index, ClipInput::Create(slot)));
+                    let response = response.on_hover_text(
+                        "Stops this track in this scene. Double-click to make a new clip here, or right-click to pick one",
+                    );
+                    if response.double_clicked() && has_free_slot {
+                        new_clip_in_scene = Some((index, scene));
                     }
                     response.context_menu(|ui| {
-                        if ui.button("New clip").clicked() {
-                            clip_input = Some((index, ClipInput::Create(slot)));
+                        if !choices.is_empty() {
+                            play_clip_menu(ui, &mut set_pick);
+                        }
+                        if ui
+                            .add_enabled(has_free_slot, egui::Button::new("New clip"))
+                            .on_disabled_hover_text("This track's 8 clips are all used")
+                            .clicked()
+                        {
+                            new_clip_in_scene = Some((index, scene));
                             ui.close();
                         }
                     });
                     continue;
                 };
+                let address = clip_address(index, slot);
                 let is_playing = playing == Some(slot);
                 let is_queued = queued == Some(Queued::Clip(slot as u8));
                 let stopping = is_playing && queued == Some(Queued::Stop);
@@ -3712,41 +3746,24 @@ impl MononymApp {
                 if response.clicked() {
                     action = Some(PerformAction::LaunchClip { lane: index, slot });
                 }
-                let in_scenes: Vec<(usize, String)> = track
-                    .scenes_using(slot)
-                    .into_iter()
-                    .map(|scene| {
-                        let name = self.scene_names[scene]
-                            .clone()
-                            .unwrap_or_else(|| format!("Scene {}", scene + 1));
-                        (scene, name)
-                    })
-                    .collect();
                 response.context_menu(|ui| {
-                    if ui.button("Rename").clicked() {
+                    if ui.button("Rename clip").clicked() {
                         clip_input = Some((index, ClipInput::Rename(slot)));
                         ui.close();
                     }
-                    // No delete here: the Perform view can't destroy
-                    // anything. Clips are deleted in the Rhythm view.
-                    if ui.button("Edit").clicked() {
+                    if ui.button("Edit clip").clicked() {
                         edit = Some((index, slot));
                         ui.close();
                     }
-                    // Taking a clip out of a scene keeps the clip; that
-                    // scene stops this track instead.
-                    if in_scenes.is_empty() {
-                        ui.add_enabled(false, egui::Button::new("Remove from scene"))
-                            .on_disabled_hover_text("No scene plays this clip");
-                    } else {
-                        ui.menu_button("Remove from scene", |ui| {
-                            for (scene, name) in &in_scenes {
-                                if ui.button(name).clicked() {
-                                    remove_from_scene = Some((index, *scene));
-                                    ui.close();
-                                }
-                            }
-                        });
+                    if choices.len() > 1 {
+                        play_clip_menu(ui, &mut set_pick);
+                    }
+                    // No delete here: the Perform view can't destroy
+                    // anything. Clearing a cell keeps the clip; this scene
+                    // stops the track instead.
+                    if ui.button("Remove from scene").clicked() {
+                        set_pick = Some((index, scene, None));
+                        ui.close();
                     }
                 });
             }
@@ -3882,13 +3899,22 @@ impl MononymApp {
         if let Some((index, input)) = clip_input {
             self.clip_input(index, input);
         }
-        if let Some((index, scene)) = remove_from_scene
+        if let Some((index, scene, choice)) = set_pick
             && let Some(pick) = self
                 .rhythm
                 .get_mut(index)
                 .and_then(|track| track.scene_clips.get_mut(scene))
         {
-            *pick = None;
+            *pick = choice;
+        }
+        if let Some((index, scene)) = new_clip_in_scene
+            && let Some(free) = self
+                .rhythm
+                .get(index)
+                .and_then(|track| track.clips.iter().position(Option::is_none))
+        {
+            self.clip_input(index, ClipInput::Create(free));
+            self.rhythm[index].scene_clips[scene] = Some(free);
         }
         if let Some((index, slot)) = edit {
             self.selected_track = Some(index);
