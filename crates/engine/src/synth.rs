@@ -169,6 +169,10 @@ struct Voice {
     /// Which track (or input) triggered the voice, so releases don't cut
     /// another track playing the same pitch.
     source: u8,
+    /// The roll degree this voice plays, so the sequencer can release it by
+    /// degree even if the tuning changed while it sounded. `None` for notes
+    /// played by pitch.
+    degree: Option<i16>,
     waveform: Waveform,
     env: Envelope,
 }
@@ -182,6 +186,7 @@ impl Voice {
             velocity: 0.0,
             gate: false,
             source: 0,
+            degree: None,
             waveform: Waveform::Sine,
             env: Envelope::new(sample_rate),
         }
@@ -196,6 +201,7 @@ impl Voice {
         sample_rate: f32,
     ) {
         self.source = source;
+        self.degree = None;
         self.pitch = pitch;
         self.velocity = velocity.clamp(0.0, 1.0);
         self.waveform = waveform;
@@ -252,16 +258,57 @@ impl Synth {
     }
 
     pub fn note_on_with(&mut self, source: u8, pitch: Cents, velocity: f32, waveform: Waveform) {
-        if let Some(voice) = self
-            .voices
-            .iter_mut()
-            .find(|voice| voice.is_active() && voice.pitch == pitch && voice.source == source)
-        {
+        if let Some(voice) = self.voices.iter_mut().find(|voice| {
+            voice.is_active()
+                && voice.pitch == pitch
+                && voice.source == source
+                && voice.degree.is_none()
+        }) {
             voice.trigger(source, pitch, velocity, waveform, self.sample_rate);
             return;
         }
-        let slot = self
-            .voices
+        if let Some(index) = self.free_voice() {
+            self.voices[index].trigger(source, pitch, velocity, waveform, self.sample_rate);
+        }
+    }
+
+    /// Starts a roll note. Each degree on a track is its own voice, so a
+    /// chord holds every note; the same degree again retriggers its voice.
+    pub fn note_on_degree(
+        &mut self,
+        source: u8,
+        degree: i16,
+        pitch: Cents,
+        velocity: f32,
+        waveform: Waveform,
+    ) {
+        let sample_rate = self.sample_rate;
+        let held = self.voices.iter().position(|voice| {
+            voice.is_active() && voice.source == source && voice.degree == Some(degree)
+        });
+        if let Some(index) = held.or_else(|| self.free_voice()) {
+            let voice = &mut self.voices[index];
+            voice.trigger(source, pitch, velocity, waveform, sample_rate);
+            voice.degree = Some(degree);
+        }
+    }
+
+    /// Releases a roll note started by [`Self::note_on_degree`].
+    pub fn note_off_degree(&mut self, source: u8, degree: i16) {
+        for voice in &mut self.voices {
+            if voice.is_active()
+                && voice.gate
+                && voice.source == source
+                && voice.degree == Some(degree)
+            {
+                voice.release();
+            }
+        }
+    }
+
+    /// An idle voice, or else the quietest one to steal.
+    fn free_voice(&self) -> Option<usize> {
+        self.voices
             .iter()
             .position(|voice| !voice.is_active())
             .or_else(|| {
@@ -270,10 +317,7 @@ impl Synth {
                     .enumerate()
                     .min_by(|(_, a), (_, b)| a.env.level().total_cmp(&b.env.level()))
                     .map(|(index, _)| index)
-            });
-        if let Some(index) = slot {
-            self.voices[index].trigger(source, pitch, velocity, waveform, self.sample_rate);
-        }
+            })
     }
 
     pub fn note_off(&mut self, pitch: Cents) {
@@ -290,6 +334,15 @@ impl Synth {
                 voice.release();
             }
         }
+    }
+
+    /// Voices still held down (not yet released), for tests.
+    #[cfg(test)]
+    pub(crate) fn held_voices(&self) -> usize {
+        self.voices
+            .iter()
+            .filter(|voice| voice.is_active() && voice.gate)
+            .count()
     }
 
     pub fn all_notes_off(&mut self) {
@@ -368,5 +421,24 @@ mod tests {
                 .iter()
                 .any(|voice| voice.is_active() && voice.gate && voice.source == 1)
         );
+    }
+
+    #[test]
+    fn degrees_are_separate_voices_and_release_by_degree() {
+        let mut synth = Synth::new(48_000.0);
+        synth.note_on_degree(0, 0, Cents::A4, 1.0, Waveform::Sine);
+        synth.note_on_degree(0, 4, Cents(Cents::A4.0 + 400.0), 1.0, Waveform::Sine);
+        assert_eq!(synth.held_voices(), 2);
+        // Same degree again retriggers rather than stacking.
+        synth.note_on_degree(0, 4, Cents(Cents::A4.0 + 400.0), 1.0, Waveform::Sine);
+        assert_eq!(synth.held_voices(), 2);
+        // Release finds the voice by degree, whatever pitch it plays now
+        // (the tuning may have changed while it sounded).
+        synth.note_off_degree(0, 4);
+        assert_eq!(synth.held_voices(), 1);
+        // Another track's degree 0 is its own voice.
+        synth.note_on_degree(1, 0, Cents::A4, 1.0, Waveform::Sine);
+        synth.note_off_degree(1, 0);
+        assert_eq!(synth.held_voices(), 1);
     }
 }

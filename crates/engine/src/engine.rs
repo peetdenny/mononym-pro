@@ -333,7 +333,6 @@ struct AudioProcessor {
     clock: Clock,
     tuning: TuningTable,
     root: i32,
-    last_pitch: [Option<Cents>; MAX_TRACKS],
     waveforms: [Waveform; MAX_TRACKS],
     channels: usize,
     positions: [Arc<AtomicUsize>; MAX_TRACKS],
@@ -378,7 +377,6 @@ impl AudioProcessor {
                 reference_hz: Cents::C4.hz(),
             }),
             root: 0,
-            last_pitch: [None; MAX_TRACKS],
             waveforms: [Waveform::Sine; MAX_TRACKS],
             channels: channels.max(1),
             positions,
@@ -479,15 +477,12 @@ impl AudioProcessor {
 
     /// Releases every roll note and starts the rolls again from step 0.
     fn restart_rolls(&mut self) {
-        let tuning = &self.tuning;
-        let root = self.root;
         let synth = &mut self.synth;
         self.sequencer.restart(&mut |activity| {
             if let StepActivity::Release { track, degree } = activity {
-                synth.note_off_from(track as u8, tuning.pitch(root + degree as i32));
+                synth.note_off_degree(track as u8, degree);
             }
         });
-        self.last_pitch = [None; MAX_TRACKS];
         for position in &self.positions {
             position.store(NO_STEP, Ordering::Relaxed);
         }
@@ -507,7 +502,6 @@ impl AudioProcessor {
 
     fn stop_notes(&mut self) {
         self.synth.all_notes_off();
-        self.last_pitch = [None; MAX_TRACKS];
         for position in &self.positions {
             position.store(NO_STEP, Ordering::Relaxed);
         }
@@ -517,7 +511,6 @@ impl AudioProcessor {
         let tuning = &self.tuning;
         let root = self.root;
         let synth = &mut self.synth;
-        let last_pitch = &mut self.last_pitch;
         let waveforms = &self.waveforms;
         let positions = &self.positions;
         self.sequencer
@@ -530,25 +523,16 @@ impl AudioProcessor {
                     degree,
                     velocity,
                 } => {
-                    let pitch = tuning.pitch(root + degree as i32);
-                    if let Some(previous) = last_pitch[track].replace(pitch)
-                        && previous != pitch
-                    {
-                        synth.note_off_from(track as u8, previous);
-                    }
-                    synth.note_on_with(
+                    synth.note_on_degree(
                         track as u8,
-                        pitch,
+                        degree,
+                        tuning.pitch(root + degree as i32),
                         velocity as f32 / 127.0,
                         waveforms[track],
                     );
                 }
                 StepActivity::Release { track, degree } => {
-                    let pitch = tuning.pitch(root + degree as i32);
-                    synth.note_off_from(track as u8, pitch);
-                    if last_pitch[track] == Some(pitch) {
-                        last_pitch[track] = None;
-                    }
+                    synth.note_off_degree(track as u8, degree);
                 }
             });
     }
@@ -926,5 +910,23 @@ mod tests {
         harness.peak(6000);
         assert_eq!(shared.global_step(), 0);
         assert_eq!(harness.processor.positions[0].load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_chord_on_one_roll_holds_every_note() {
+        let mut harness = Harness::new();
+        let chord = [
+            NoteEvent::new(0, 8, 0, 100),
+            NoteEvent::new(0, 8, 6, 100),
+            NoteEvent::new(0, 8, 11, 100),
+        ];
+        harness.send(Command::SetTrack(TrackUpdate {
+            track: 0,
+            notes: TrackNotes::from_notes(16, &chord),
+        }));
+        harness.send(Command::SetPlaying(true));
+        // Into step 1 of the chord's 8.
+        harness.peak(6000 + 1000);
+        assert_eq!(harness.processor.synth.held_voices(), 3);
     }
 }
