@@ -25,7 +25,8 @@ The same as now: every track switches on the next bar in one engine command, and
 
 ## Edge cases
 
-- **Deleting a clip** that scenes use: those scenes stop that track instead. Nothing else changes.
+- **Deleting a clip** happens only in the Rhythm view (Peet's choice: the Perform view can't destroy anything, so its right-click menu has Rename and Edit only). If scenes use the clip, it asks first, naming them: "Clip 3.1 is in Scene 1 and Scene 4. Delete it? Those scenes will stop Euclid 3." Once deleted, those scenes stop that track.
+- **A track with an empty slot selected** shows "+ New" under Steps (dashes under the rest), so a track whose last clip was deleted is never stuck.
 - **A new track:** scene 1 plays its clip 1, and every other scene stops it. Save what's playing updates the rest.
 - **Deleting a track** removes its choices from every scene, because the choices are stored with the track.
 

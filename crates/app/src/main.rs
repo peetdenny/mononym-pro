@@ -3716,12 +3716,10 @@ impl MononymApp {
                         clip_input = Some((index, ClipInput::Rename(slot)));
                         ui.close();
                     }
+                    // No delete here: the Perform view can't destroy
+                    // anything. Clips are deleted in the Rhythm view.
                     if ui.button("Edit").clicked() {
                         edit = Some((index, slot));
-                        ui.close();
-                    }
-                    if ui.button("Delete clip").clicked() {
-                        clip_input = Some((index, ClipInput::Delete(slot)));
                         ui.close();
                     }
                 });
