@@ -53,7 +53,7 @@ The rules that must not break, such as keeping the audio callback free of alloca
 
 Releases are built by GitHub Actions ([`.github/workflows/macos-release.yml`](.github/workflows/macos-release.yml)) when a version tag is pushed:
 
-1. Bump `version` under `[workspace.package]` in `Cargo.toml` (for example to `0.2.0`) and run `cargo build` so `Cargo.lock` picks it up. Commit and merge that to `main`.
+1. Bump `version` under `[workspace.package]` in `Cargo.toml` (for example to `0.2.0`) and run `cargo build` so `Cargo.lock` picks it up (the release build uses `--locked`, so a stale lock file fails it). Commit and merge that to `main`.
 2. Tag the merged commit and push the tag:
 
    ```sh
