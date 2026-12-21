@@ -54,12 +54,18 @@ impl NoteEvent {
     }
 }
 
-/// One track's notes: a fixed-capacity, heap-free note list.
+/// The most notes one roll clip holds: a note in every cell of a 64-step
+/// roll 32 rows tall. Past this, notes stay in the project but don't play.
+pub const MAX_NOTES: usize = 2048;
+
+/// One track's notes: a fixed-capacity note list. It's large, so it
+/// crosses the queue boxed and the audio thread copies it into storage it
+/// already owns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TrackNotes {
     pub steps: u8,
-    pub count: u8,
-    pub notes: [NoteEvent; MAX_STEPS],
+    pub count: u16,
+    pub notes: [NoteEvent; MAX_NOTES],
 }
 
 impl TrackNotes {
@@ -67,7 +73,7 @@ impl TrackNotes {
         Self {
             steps: steps.clamp(1, MAX_STEPS) as u8,
             count: 0,
-            notes: [NoteEvent::new(0, 1, 0, 0); MAX_STEPS],
+            notes: [NoteEvent::new(0, 1, 0, 0); MAX_NOTES],
         }
     }
 
@@ -78,7 +84,7 @@ impl TrackNotes {
         for &note in notes
             .iter()
             .filter(|note| (note.start as usize) < steps)
-            .take(MAX_STEPS)
+            .take(MAX_NOTES)
         {
             // A note that runs past the end stops there, as drawn.
             let room = (steps - note.start as usize).max(1) as u8;
@@ -325,6 +331,8 @@ impl TuningTable {
 /// thread to be dropped there, so no memory is freed in the callback.
 pub enum Garbage {
     Sample(Arc<SampleData>),
+    /// A roll clip, once the audio thread has copied it.
+    Notes(Box<TrackNotes>),
     Capture(Capture),
 }
 
@@ -368,7 +376,7 @@ pub enum Command {
     SetRollClip {
         track: u8,
         slot: u8,
-        notes: Option<TrackNotes>,
+        notes: Option<Box<TrackNotes>>,
     },
     /// Starts a roll's clip from its step 0 on the next bar (at once when
     /// stopped).
@@ -437,6 +445,15 @@ pub enum Command {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_clip_holds_a_note_in_every_cell_of_a_dense_roll() {
+        let notes: Vec<NoteEvent> = (0..64)
+            .flat_map(|step| (0..24).map(move |degree| NoteEvent::new(step, 1, degree, 100)))
+            .collect();
+        let clip = TrackNotes::from_notes(64, &notes);
+        assert_eq!(clip.iter().count(), notes.len());
+    }
 
     #[test]
     fn tuning_table_matches_the_tuning() {

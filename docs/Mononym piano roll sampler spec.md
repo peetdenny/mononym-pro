@@ -29,6 +29,6 @@ A roll can play a sample instead of a synth waveform.
 
 ## Engine
 
-- The sampler has one pool of 32 voices shared by Rhythm hits, roll notes and auditions. Each voice knows what started it: Rhythm voices are scaled by their track's bus, roll voices are released by track and degree, and audition voices are summed separately so the recorder can leave them out.
+- The sampler has one pool of 64 voices shared by Rhythm hits, roll notes and auditions. When it is full, a new note takes the oldest voice that is already fading, or else the oldest voice. Each voice knows what started it: Rhythm voices are scaled by their track's bus, roll voices are released by track and degree, and audition voices are summed separately so the recorder can leave them out.
 - When every voice is busy, a new sound takes a free voice, else the oldest voice that is already fading, else the oldest.
 - `Command::SetTrackVoice` carries a `TrackVoice`: `Synth(Waveform)` or `Sample { id, root }`. `Command::Preview` and `Command::StopPreview` drive auditions. None of them allocate in the callback; replaced sample data goes back to the UI thread to be dropped.

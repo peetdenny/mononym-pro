@@ -77,6 +77,12 @@ impl RollShared {
 
 const MAX_SOUNDING: usize = MAX_TRACKS * MAX_STEPS;
 
+/// Copies a clip in place, as a plain memory copy, so the audio thread
+/// never builds a large [`TrackNotes`] on its stack.
+fn copy_notes(into: &mut TrackNotes, from: &TrackNotes) {
+    std::slice::from_mut(into).copy_from_slice(std::slice::from_ref(from));
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Sounding {
     track: u8,
@@ -101,9 +107,12 @@ pub enum StepActivity {
 
 pub struct Sequencer {
     /// The notes each roll is playing now (empty while it's stopped).
-    tracks: [TrackNotes; MAX_TRACKS],
-    /// Each roll's clip bank, preallocated.
-    clips: [[Option<TrackNotes>; MAX_CLIPS]; MAX_TRACKS],
+    /// Boxed and preallocated: each [`TrackNotes`] is large.
+    tracks: Box<[TrackNotes]>,
+    /// Each roll's clip bank, preallocated: roll `t`, slot `s` is at
+    /// `t * MAX_CLIPS + s`, and holds a clip only where `filled` says so.
+    clips: Box<[TrackNotes]>,
+    filled: [[bool; MAX_CLIPS]; MAX_TRACKS],
     playing_clip: [Option<u8>; MAX_TRACKS],
     queued: [Option<Queued>; MAX_TRACKS],
     shared: Arc<RollShared>,
@@ -120,8 +129,9 @@ pub struct Sequencer {
 impl Sequencer {
     pub fn new(sample_rate: f64) -> Self {
         let mut sequencer = Self {
-            tracks: [TrackNotes::empty(16); MAX_TRACKS],
-            clips: [[None; MAX_CLIPS]; MAX_TRACKS],
+            tracks: vec![TrackNotes::empty(16); MAX_TRACKS].into_boxed_slice(),
+            clips: vec![TrackNotes::empty(16); MAX_TRACKS * MAX_CLIPS].into_boxed_slice(),
+            filled: [[false; MAX_CLIPS]; MAX_TRACKS],
             playing_clip: [None; MAX_TRACKS],
             queued: [None; MAX_TRACKS],
             shared: Arc::new(RollShared::default()),
@@ -142,9 +152,11 @@ impl Sequencer {
         self.samples_per_step = self.sample_rate * 60.0 / (self.bpm * 4.0);
     }
 
-    pub fn set_track(&mut self, track: usize, notes: TrackNotes) {
+    /// Sets the notes a roll plays now, copying them into storage the
+    /// sequencer already owns (no allocation).
+    pub fn set_track(&mut self, track: usize, notes: &TrackNotes) {
         if track < MAX_TRACKS {
-            self.tracks[track] = notes;
+            copy_notes(&mut self.tracks[track], notes);
             if self.step[track] >= notes.steps as usize {
                 self.step[track] = 0;
             }
@@ -169,11 +181,14 @@ impl Sequencer {
     /// clip is heard from the next time its steps come round; any other
     /// clip is silent until launched. Emptying the playing slot stops the
     /// roll on the next bar (at once while stopped).
-    pub fn set_clip(&mut self, track: usize, slot: usize, notes: Option<TrackNotes>) {
+    pub fn set_clip(&mut self, track: usize, slot: usize, notes: Option<&TrackNotes>) {
         if track >= MAX_TRACKS || slot >= MAX_CLIPS {
             return;
         }
-        self.clips[track][slot] = notes;
+        self.filled[track][slot] = notes.is_some();
+        if let Some(notes) = notes {
+            copy_notes(&mut self.clips[track * MAX_CLIPS + slot], notes);
+        }
         if self.playing_clip[track] == Some(slot as u8) {
             match notes {
                 Some(notes) => self.set_track(track, notes),
@@ -189,7 +204,7 @@ impl Sequencer {
     /// Starts a roll's clip from its step 0 on the next bar, or at once
     /// while stopped. An empty slot is ignored.
     pub fn launch(&mut self, track: usize, slot: usize) {
-        if track >= MAX_TRACKS || slot >= MAX_CLIPS || self.clips[track][slot].is_none() {
+        if track >= MAX_TRACKS || slot >= MAX_CLIPS || !self.filled[track][slot] {
             return;
         }
         self.queued[track] = Some(Queued::Clip(slot as u8));
@@ -222,9 +237,9 @@ impl Sequencer {
     pub fn launch_scene(&mut self, picks: [Option<u8>; MAX_TRACKS]) {
         for (track, pick) in picks.into_iter().enumerate() {
             match pick.filter(|slot| {
-                self.clips[track]
+                self.filled[track]
                     .get(*slot as usize)
-                    .is_some_and(Option::is_some)
+                    .is_some_and(|filled| *filled)
             }) {
                 Some(slot) => self.launch(track, slot as usize),
                 None => self.stop(track),
@@ -240,17 +255,22 @@ impl Sequencer {
         };
         self.release_track(track, activity);
         let next = match queued {
-            Queued::Clip(slot) => self.clips[track][slot as usize].map(|notes| (slot, notes)),
-            Queued::Stop => None,
+            Queued::Clip(slot) if self.filled[track][slot as usize] => Some(slot),
+            _ => None,
         };
         match next {
-            Some((slot, notes)) => {
+            Some(slot) => {
                 self.playing_clip[track] = Some(slot);
-                self.tracks[track] = notes;
+                let (tracks, clips) = (&mut self.tracks, &self.clips);
+                copy_notes(
+                    &mut tracks[track],
+                    &clips[track * MAX_CLIPS + slot as usize],
+                );
             }
             None => {
                 self.playing_clip[track] = None;
-                self.tracks[track] = TrackNotes::empty(16);
+                self.tracks[track].steps = 16;
+                self.tracks[track].count = 0;
             }
         }
         self.step[track] = 0;
@@ -461,7 +481,7 @@ mod tests {
         let notes = [NoteEvent::new(0, 4, 3, 100), NoteEvent::new(2, 1, 9, 100)];
         harness
             .sequencer
-            .set_track(0, TrackNotes::from_notes(8, &notes));
+            .set_track(0, &TrackNotes::from_notes(8, &notes));
         harness.run(6000 * 2 + 10); // into step 2
         let mut released = Vec::new();
         harness.sequencer.restart(&mut |activity| {
@@ -485,7 +505,7 @@ mod tests {
         let mut harness = Harness::new();
         harness
             .sequencer
-            .set_track(0, single(NoteEvent::new(0, 1, 5, 100)));
+            .set_track(0, &single(NoteEvent::new(0, 1, 5, 100)));
         // 120 BPM, 16th-note roll step => 6000 samples per step.
         harness.run(7000);
         assert_eq!(harness.starts, vec![(5, 100)]);
@@ -497,7 +517,7 @@ mod tests {
         let mut harness = Harness::new();
         harness
             .sequencer
-            .set_track(0, single(NoteEvent::new(0, 4, 7, 90)));
+            .set_track(0, &single(NoteEvent::new(0, 4, 7, 90)));
         harness.run(6000);
         assert_eq!(harness.starts, vec![(7, 90)]);
         assert_eq!(harness.ends, Vec::<i16>::new());
@@ -516,7 +536,7 @@ mod tests {
         ];
         harness
             .sequencer
-            .set_track(0, TrackNotes::from_notes(4, &notes));
+            .set_track(0, &TrackNotes::from_notes(4, &notes));
         harness.run(100);
         assert_eq!(harness.starts.len(), 3);
     }
@@ -526,10 +546,10 @@ mod tests {
         let mut harness = Harness::new();
         harness
             .sequencer
-            .set_track(0, single(NoteEvent::new(0, 1, 0, 100)));
+            .set_track(0, &single(NoteEvent::new(0, 1, 0, 100)));
         harness
             .sequencer
-            .set_track(1, single(NoteEvent::new(2, 1, 12, 100)));
+            .set_track(1, &single(NoteEvent::new(2, 1, 12, 100)));
         harness.run(13_000);
         assert_eq!(harness.starts, vec![(0, 100), (12, 100)]);
     }
@@ -540,11 +560,29 @@ mod tests {
         let notes = [NoteEvent::new(0, 4, 0, 100), NoteEvent::new(2, 1, 7, 100)];
         harness
             .sequencer
-            .set_track(0, TrackNotes::from_notes(8, &notes));
+            .set_track(0, &TrackNotes::from_notes(8, &notes));
         harness.run(30_000);
         assert_eq!(harness.starts, vec![(0, 100), (7, 100)]);
         // The short note ends at step 3; the long one at step 4.
         assert_eq!(harness.ends, vec![7, 0]);
+    }
+
+    /// The bug Peet's son found: a 16-step roll filled with 12-note chords
+    /// played five or so chords, then only the lowest notes.
+    #[test]
+    fn a_roll_full_of_dense_chords_plays_every_note() {
+        let mut harness = Harness::new();
+        let notes: Vec<NoteEvent> = (0..16)
+            .flat_map(|step| (0..12).map(move |degree| NoteEvent::new(step, 1, degree, 100)))
+            .collect();
+        harness
+            .sequencer
+            .set_track(0, &TrackNotes::from_notes(16, &notes));
+        for step in 0..16 {
+            harness.starts.clear();
+            harness.run(6000);
+            assert_eq!(harness.starts.len(), 12, "step {step} dropped notes");
+        }
     }
 
     /// 120 BPM at 48 kHz: 6000 samples a step, 96 000 a bar.
@@ -558,8 +596,8 @@ mod tests {
     #[test]
     fn a_roll_clip_launched_while_playing_starts_on_the_next_bar() {
         let mut harness = Harness::new();
-        harness.sequencer.set_clip(0, 0, Some(clip(1)));
-        harness.sequencer.set_clip(0, 1, Some(clip(2)));
+        harness.sequencer.set_clip(0, 0, Some(&clip(1)));
+        harness.sequencer.set_clip(0, 1, Some(&clip(2)));
         harness.sequencer.set_playing(false);
         harness.sequencer.launch(0, 0);
         harness.sequencer.set_playing(true);
@@ -586,7 +624,7 @@ mod tests {
     fn stopping_a_roll_releases_its_notes_on_the_bar() {
         let mut harness = Harness::new();
         let long = TrackNotes::from_notes(32, &[NoteEvent::new(0, 32, 4, 100)]);
-        harness.sequencer.set_clip(0, 0, Some(long));
+        harness.sequencer.set_clip(0, 0, Some(&long));
         harness.sequencer.set_playing(false);
         harness.sequencer.launch(0, 0);
         harness.sequencer.set_playing(true);
@@ -604,16 +642,16 @@ mod tests {
     #[test]
     fn editing_a_roll_clip_that_isnt_playing_is_silent() {
         let mut harness = Harness::new();
-        harness.sequencer.set_clip(0, 0, Some(clip(1)));
+        harness.sequencer.set_clip(0, 0, Some(&clip(1)));
         harness.sequencer.set_playing(false);
         harness.sequencer.launch(0, 0);
         harness.sequencer.set_playing(true);
-        harness.sequencer.set_clip(0, 3, Some(clip(9)));
+        harness.sequencer.set_clip(0, 3, Some(&clip(9)));
         harness.run(2 * BAR);
         assert!(harness.starts.iter().all(|(degree, _)| *degree == 1));
         // Editing the playing clip is heard from its next loop.
         harness.starts.clear();
-        harness.sequencer.set_clip(0, 0, Some(clip(5)));
+        harness.sequencer.set_clip(0, 0, Some(&clip(5)));
         harness.run(4 * STEP);
         assert_eq!(harness.starts, vec![(5, 100)]);
     }
@@ -621,10 +659,10 @@ mod tests {
     #[test]
     fn launching_while_stopped_applies_at_once_and_reset_applies_queued() {
         let mut sequencer = Sequencer::new(48_000.0);
-        sequencer.set_clip(2, 5, Some(clip(1)));
+        sequencer.set_clip(2, 5, Some(&clip(1)));
         sequencer.launch(2, 5);
         assert_eq!(sequencer.shared().roll(2).playing, Some(5));
-        sequencer.set_clip(2, 6, Some(clip(2)));
+        sequencer.set_clip(2, 6, Some(&clip(2)));
         sequencer.set_playing(true);
         sequencer.launch(2, 6);
         assert_eq!(sequencer.shared().roll(2).queued, Some(Queued::Clip(6)));

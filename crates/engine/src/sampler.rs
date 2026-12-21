@@ -16,7 +16,7 @@ use mononym_core::tuning::Cents;
 use crate::command::MAX_SAMPLES;
 use crate::samples::SampleData;
 
-const MAX_SAMPLE_VOICES: usize = 32;
+const MAX_SAMPLE_VOICES: usize = 64;
 /// Fade after a roll note ends, so a long sample never clicks off.
 pub const ROLL_RELEASE_SECS: f32 = 0.050;
 /// Fade when an audition is stopped or replaced.

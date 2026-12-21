@@ -9,7 +9,7 @@ Piano rolls join the Perform grid. A roll gets 8 clips like a Rhythm track, scen
 ## The model (same as Rhythm)
 
 - **A roll (lane) owns its sound and its mix:** name, colour, voice (waveform, or sample with root note), the editor's note length, and new for rolls: **level, mute and solo**.
-- **A roll clip is the notes:** Steps (1–64), up to 64 notes, and an optional name. A roll has 8 clip slots and plays at most one.
+- **A roll clip is the notes:** Steps (1–64), up to 2048 notes (a note in every cell of a 64-step roll 32 rows tall), and an optional name. Clicking to add a note to a full clip leaves it unchanged and says so in the status bar. A roll has 8 clip slots and plays at most one.
 - **One copy of each clip.** Scenes point at clips, so editing roll clip 9.2 changes it in every scene that uses it, just as for Rhythm.
 
 ## The roll bus (new)
