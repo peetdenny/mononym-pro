@@ -4,7 +4,6 @@
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat, SizedSample, Stream, StreamConfig};
-use mononym_core::rhythm::euclidean;
 use mononym_core::tuning::{Cents, TuningSystem};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::path::PathBuf;
@@ -13,11 +12,11 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use crate::clock::Clock;
 use crate::command::{
-    Command, MAX_RHYTHM, MAX_TRACKS, NoteEvent, RhythmUpdate, TrackNotes, TrackUpdate,
+    Command, Garbage, MAX_RHYTHM, MAX_TRACKS, RhythmUpdate, TrackNotes, TrackUpdate, TuningTable,
 };
 use crate::master::PeakMeter;
 use crate::recorder::{self, Capture, Take};
-use crate::rhythm::Rhythm;
+use crate::rhythm::{Rhythm, RhythmShared};
 use crate::sampler::Sampler;
 use crate::samples::SampleData;
 use crate::sequencer::{Sequencer, StepActivity};
@@ -27,6 +26,16 @@ const NO_STEP: usize = usize::MAX;
 const MUTE_RAMP_SECS: f32 = 0.005;
 const LEVEL_RAMP_SECS: f32 = 0.010;
 const MASTER_RAMP_SECS: f32 = 0.010;
+/// Room for everything the audio thread hands back between two UI frames.
+const GARBAGE_CAPACITY: usize = 1024;
+
+/// Hands something the audio thread has finished with back to the UI. If
+/// the queue is ever full, the item is leaked rather than freed here.
+fn retire(garbage: &mut Producer<Garbage>, item: Garbage) {
+    if let Err(rtrb::PushError::Full(item)) = garbage.push(item) {
+        std::mem::forget(item);
+    }
+}
 
 /// A linear gain that ramps to its target over a fixed number of samples.
 #[derive(Clone, Copy)]
@@ -93,6 +102,8 @@ pub struct Engine {
     positions: [Arc<AtomicUsize>; MAX_TRACKS],
     tick: Arc<AtomicU64>,
     meter: Arc<PeakMeter>,
+    rhythm: Arc<RhythmShared>,
+    garbage: Consumer<Garbage>,
     sample_rate: f64,
 }
 
@@ -121,14 +132,17 @@ impl Engine {
         let processor_positions = std::array::from_fn(|track| Arc::clone(&positions[track]));
         let tick = Arc::new(AtomicU64::new(0));
         let meter = Arc::new(PeakMeter::new());
+        let (garbage_producer, garbage) = RingBuffer::new(GARBAGE_CAPACITY);
         let processor = AudioProcessor::new(
             consumer,
+            garbage_producer,
             sample_rate,
             config.channels as usize,
             processor_positions,
             Arc::clone(&tick),
             Arc::clone(&meter),
         );
+        let rhythm = processor.rhythm.shared();
 
         let err_fn = |err: cpal::Error| eprintln!("mononym audio error: {err}");
         let stream = match sample_format {
@@ -148,8 +162,20 @@ impl Engine {
             positions,
             tick,
             meter,
+            rhythm,
+            garbage,
             sample_rate,
         })
+    }
+
+    /// What the Rhythm tracks are playing, as the audio thread last saw it.
+    pub fn rhythm_state(&self) -> Arc<RhythmShared> {
+        Arc::clone(&self.rhythm)
+    }
+
+    /// Drops whatever the audio thread has handed back. Call once a frame.
+    pub fn collect_garbage(&mut self) {
+        while self.garbage.pop().is_ok() {}
     }
 
     pub fn sample_rate(&self) -> f64 {
@@ -218,12 +244,17 @@ impl Engine {
         self.send(Command::ResetClock)
     }
 
-    pub fn set_tuning(&mut self, tuning: TuningSystem) -> Result<(), EngineError> {
-        self.send(Command::SetTuning(tuning))
+    pub fn set_tuning(&mut self, tuning: &TuningSystem) -> Result<(), EngineError> {
+        self.send(Command::SetTuning(TuningTable::new(tuning)))
     }
 
-    pub fn load_bank(&mut self, bank: Vec<Arc<SampleData>>) -> Result<(), EngineError> {
-        self.send(Command::LoadBank(bank))
+    /// Puts a sample into the engine's table under `id` (or clears it).
+    pub fn set_sample(
+        &mut self,
+        id: u16,
+        data: Option<Arc<SampleData>>,
+    ) -> Result<(), EngineError> {
+        self.send(Command::SetSample { id, data })
     }
 
     pub fn note_on(&mut self, pitch: Cents, velocity: f32) -> Result<(), EngineError> {
@@ -281,12 +312,13 @@ where
 
 struct AudioProcessor {
     commands: Consumer<Command>,
+    garbage: Producer<Garbage>,
     synth: Synth,
     sampler: Sampler,
     sequencer: Sequencer,
     rhythm: Rhythm,
     clock: Clock,
-    tuning: TuningSystem,
+    tuning: TuningTable,
     root: i32,
     last_pitch: [Option<Cents>; MAX_TRACKS],
     waveforms: [Waveform; MAX_TRACKS],
@@ -307,36 +339,31 @@ struct AudioProcessor {
 }
 
 impl AudioProcessor {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         commands: Consumer<Command>,
+        garbage: Producer<Garbage>,
         sample_rate: f64,
         channels: usize,
         positions: [Arc<AtomicUsize>; MAX_TRACKS],
         tick: Arc<AtomicU64>,
         meter: Arc<PeakMeter>,
     ) -> Self {
-        let mut sequencer = Sequencer::new(sample_rate);
-        let default_notes: Vec<NoteEvent> = euclidean(16, 4, 0)
-            .into_iter()
-            .enumerate()
-            .filter(|(_, on)| *on)
-            .enumerate()
-            .map(|(ordinal, (step, _))| NoteEvent::new(step, 1, ordinal as i16, 100))
-            .collect();
-        sequencer.set_track(0, TrackNotes::from_notes(16, &default_notes));
+        let sequencer = Sequencer::new(sample_rate);
 
         Self {
             commands,
+            garbage,
             synth: Synth::new(sample_rate as f32),
             sampler: Sampler::new(sample_rate as f32),
             sequencer,
-            rhythm: Rhythm::new(),
+            rhythm: Rhythm::default(),
             clock: Clock::new(sample_rate),
             // 19-EDO makes the microtonal character audible immediately.
-            tuning: TuningSystem::EqualTemperament {
+            tuning: TuningTable::new(&TuningSystem::EqualTemperament {
                 divisions: 19,
                 reference_hz: Cents::C4.hz(),
-            },
+            }),
             root: 0,
             last_pitch: [None; MAX_TRACKS],
             waveforms: [Waveform::Sine; MAX_TRACKS],
@@ -368,14 +395,14 @@ impl AudioProcessor {
             Command::SetPlaying(playing) => {
                 if !playing {
                     self.stop_notes();
-                    self.rhythm.reset();
-                } else {
-                    self.rhythm.reset();
+                } else if let Some(take) = self.take.take() {
                     // Playing Mononym stops any take audition.
-                    self.take = None;
+                    retire(&mut self.garbage, Garbage::Sample(take));
                 }
+                self.rhythm.set_playing(playing);
                 self.clock.set_playing(playing);
                 self.sequencer.set_playing(playing);
+                self.update_bus_targets();
             }
             Command::SetTrack(update) => self
                 .sequencer
@@ -387,35 +414,28 @@ impl AudioProcessor {
             }
             Command::SetRhythm(update) => {
                 self.rhythm.apply(update);
-                if !self.clock.is_playing() {
-                    self.rhythm.reset();
-                }
                 self.update_bus_targets();
             }
             Command::ResetClock => {
-                self.clock.reset();
-                self.rhythm.reset();
-                for position in &self.positions {
-                    position.store(NO_STEP, Ordering::Relaxed);
+                self.rhythm.request_reset();
+                if !self.clock.is_playing() {
+                    self.clock.reset();
+                    self.restart_rolls();
                 }
             }
             Command::SetTuning(tuning) => {
                 self.tuning = tuning;
                 self.stop_notes();
             }
-            Command::LoadBank(bank) => self.sampler.set_bank(bank),
-            Command::Audition {
-                sample,
-                rate,
-                velocity,
-            } => self
-                .sampler
-                .trigger_named(sample.as_deref(), rate, velocity),
-            Command::StartCapture(capture) => {
-                if let Some(previous) = &mut self.capture {
-                    previous.request_stop();
+            Command::SetSample { id, data } => {
+                if let Some(previous) = self.sampler.set_sample(id, data) {
+                    retire(&mut self.garbage, Garbage::Sample(previous));
                 }
-                self.capture = Some(capture);
+            }
+            Command::StartCapture(capture) => {
+                if let Some(previous) = self.capture.replace(capture) {
+                    retire(&mut self.garbage, Garbage::Capture(previous));
+                }
             }
             Command::StopCapture => {
                 if let Some(capture) = &mut self.capture {
@@ -432,10 +452,31 @@ impl AudioProcessor {
                 self.sequencer.set_playing(false);
                 self.take_step = sample.sample_rate as f64 / self.sample_rate.max(1.0);
                 self.take_position = 0.0;
-                self.take = Some(sample);
+                if let Some(previous) = self.take.replace(sample) {
+                    retire(&mut self.garbage, Garbage::Sample(previous));
+                }
             }
-            Command::StopTake => self.take = None,
-            Command::StopAll => self.stop_notes(),
+            Command::StopTake => {
+                if let Some(take) = self.take.take() {
+                    retire(&mut self.garbage, Garbage::Sample(take));
+                }
+            }
+        }
+    }
+
+    /// Releases every roll note and starts the rolls again from step 0.
+    fn restart_rolls(&mut self) {
+        let tuning = &self.tuning;
+        let root = self.root;
+        let synth = &mut self.synth;
+        self.sequencer.restart(&mut |activity| {
+            if let StepActivity::Release { track, degree } = activity {
+                synth.note_off_from(track as u8, tuning.pitch(root + degree as i32));
+            }
+        });
+        self.last_pitch = [None; MAX_TRACKS];
+        for position in &self.positions {
+            position.store(NO_STEP, Ordering::Relaxed);
         }
     }
 
@@ -445,7 +486,9 @@ impl AudioProcessor {
             self.bus_gate[index].set_target(gates[index], MUTE_RAMP_SECS * self.sample_rate as f32);
             self.bus_level[index]
                 .set_target(levels[index], LEVEL_RAMP_SECS * self.sample_rate as f32);
-            self.gate_killed[index] = gates[index] == 0.0;
+            // A closing gate kills its voices once the fade has finished, so
+            // unmuting can't resume a sample half-way through.
+            self.gate_killed[index] = gates[index] != 0.0;
         }
     }
 
@@ -503,7 +546,9 @@ impl AudioProcessor {
         };
         let index = self.take_position as usize;
         if index >= take.samples.len() {
-            self.take = None;
+            if let Some(take) = self.take.take() {
+                retire(&mut self.garbage, Garbage::Sample(take));
+            }
             return 0.0;
         }
         let fraction = (self.take_position - index as f64) as f32;
@@ -522,13 +567,28 @@ impl AudioProcessor {
         }
         let sample_rate = self.sample_rate;
         for frame in output.chunks_mut(self.channels) {
-            let tick = self.clock.next_tick();
+            let mut tick = self.clock.next_tick();
+            if tick.is_some() {
+                if self.rhythm.take_reset_at_boundary() {
+                    // Reset lands on a Rhythm step: this tick becomes tick 0
+                    // for the Rhythm tracks and the rolls alike.
+                    self.clock.restart_from_current_tick();
+                    self.rhythm.restart();
+                    self.restart_rolls();
+                    tick = Some(0);
+                }
+                let sampler = &mut self.sampler;
+                let garbage = &mut self.garbage;
+                self.rhythm.on_tick(&mut |slot, track| {
+                    if let Some(sample) = track.sample {
+                        sampler.trigger(slot as u8, sample, track.rate as f64, 1.0, &mut |old| {
+                            retire(garbage, Garbage::Sample(old))
+                        });
+                    }
+                });
+            }
             if let Some(tick) = tick {
                 self.tick.store(tick, Ordering::Relaxed);
-                let sampler = &mut self.sampler;
-                self.rhythm.on_tick(tick, &mut |_, track| {
-                    sampler.trigger_named(track.sample.as_deref(), track.playback_rate(), 1.0);
-                });
             }
             self.advance_sequencer(tick);
 
@@ -540,13 +600,19 @@ impl AudioProcessor {
                     && self.bus_gate[index].target == 0.0
                     && self.bus_gate[index].finished()
                 {
-                    self.sampler.kill_bus(index as u8);
+                    let garbage = &mut self.garbage;
+                    self.sampler.kill_bus(index as u8, &mut |old| {
+                        retire(garbage, Garbage::Sample(old))
+                    });
                     self.gate_killed[index] = true;
                 }
             }
 
             let synth = self.synth.render_sample();
-            let samples = self.sampler.render_with(&self.bus_gains);
+            let garbage = &mut self.garbage;
+            let samples = self.sampler.render_with(&self.bus_gains, &mut |old| {
+                retire(garbage, Garbage::Sample(old))
+            });
             let take = self.render_take();
             let master = (synth + samples + take) * self.master.next();
 
@@ -555,9 +621,10 @@ impl AudioProcessor {
                 Some(capture) => capture.push_frame(master, master, sample_rate),
                 None => false,
             };
-            if close {
-                // Dropping the producer lets the writer drain and close the file.
-                self.capture = None;
+            if close && let Some(capture) = self.capture.take() {
+                // Dropping the producer (on the UI thread) lets the writer
+                // drain and close the file.
+                retire(&mut self.garbage, Garbage::Capture(capture));
             }
 
             let value = T::from_sample(master.clamp(-1.0, 1.0));
@@ -565,5 +632,264 @@ impl AudioProcessor {
                 *slot = value;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::command::{NoteEvent, RhythmTrackParams};
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    /// Counts heap traffic on threads that have switched counting on, so a
+    /// test can prove the callback never allocates or frees.
+    struct Counting;
+
+    thread_local! {
+        static COUNTING: Cell<bool> = const { Cell::new(false) };
+        static EVENTS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn note_event() {
+        let _ = COUNTING.try_with(|counting| {
+            if counting.get() {
+                let _ = EVENTS.try_with(|events| events.set(events.get() + 1));
+            }
+        });
+    }
+
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            note_event();
+            unsafe { System.alloc(layout) }
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            note_event();
+            unsafe { System.dealloc(ptr, layout) }
+        }
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+            note_event();
+            unsafe { System.realloc(ptr, layout, size) }
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: Counting = Counting;
+
+    fn heap_events_during(run: impl FnOnce()) -> usize {
+        EVENTS.with(|events| events.set(0));
+        COUNTING.with(|counting| counting.set(true));
+        run();
+        COUNTING.with(|counting| counting.set(false));
+        EVENTS.with(|events| events.get())
+    }
+
+    struct Harness {
+        processor: AudioProcessor,
+        commands: Producer<Command>,
+        garbage: Consumer<Garbage>,
+    }
+
+    impl Harness {
+        fn new() -> Self {
+            let (commands, consumer) = RingBuffer::new(256);
+            let (garbage_producer, garbage) = RingBuffer::new(GARBAGE_CAPACITY);
+            let positions = std::array::from_fn(|_| Arc::new(AtomicUsize::new(NO_STEP)));
+            let processor = AudioProcessor::new(
+                consumer,
+                garbage_producer,
+                48_000.0,
+                1,
+                positions,
+                Arc::new(AtomicU64::new(0)),
+                Arc::new(PeakMeter::new()),
+            );
+            Self {
+                processor,
+                commands,
+                garbage,
+            }
+        }
+
+        fn send(&mut self, command: Command) {
+            assert!(self.commands.push(command).is_ok());
+        }
+
+        /// Renders `frames` frames in 512-frame buffers; returns the peak.
+        fn peak(&mut self, frames: usize) -> f32 {
+            let mut buffer = vec![0.0f32; 512];
+            let mut peak = 0.0f32;
+            for _ in 0..frames.div_ceil(512) {
+                self.processor.process(&mut buffer);
+                peak = buffer.iter().fold(peak, |peak, value| peak.max(value.abs()));
+            }
+            peak
+        }
+    }
+
+    fn sample(level: f32) -> Arc<SampleData> {
+        Arc::new(SampleData {
+            name: "test".to_string(),
+            samples: Arc::new(vec![level; 48_000]),
+            sample_rate: 48_000,
+            source: None,
+        })
+    }
+
+    fn rhythm(tracks: &[(usize, RhythmTrackParams)]) -> RhythmUpdate {
+        let mut slots = [None; MAX_RHYTHM];
+        for (slot, params) in tracks {
+            slots[*slot] = Some(*params);
+        }
+        RhythmUpdate {
+            tracks: slots,
+            ticks_per_step: 24,
+        }
+    }
+
+    fn every_step(sample: u16, level: f32) -> RhythmTrackParams {
+        RhythmTrackParams {
+            steps: 4,
+            pulses: 4,
+            sample: Some(sample),
+            level,
+            ..RhythmTrackParams::default()
+        }
+    }
+
+    #[test]
+    fn each_track_has_its_own_mute_and_level() {
+        let mut harness = Harness::new();
+        harness.send(Command::SetSample {
+            id: 0,
+            data: Some(sample(0.1)),
+        });
+        harness.send(Command::SetSample {
+            id: 1,
+            data: Some(sample(0.1)),
+        });
+        let mut muted = every_step(0, 1.0);
+        muted.muted = true;
+        harness.send(Command::SetRhythm(rhythm(&[(0, muted), (1, every_step(1, 1.0))])));
+        harness.send(Command::SetPlaying(true));
+        let peak = harness.peak(48_000);
+        assert!(peak > 0.05, "track 2 still plays when track 1 is muted ({peak})");
+
+        let mut harness = Harness::new();
+        harness.send(Command::SetSample {
+            id: 1,
+            data: Some(sample(0.1)),
+        });
+        harness.send(Command::SetRhythm(rhythm(&[
+            (0, every_step(0, 1.0)),
+            (1, every_step(1, 0.5)),
+        ])));
+        harness.send(Command::SetPlaying(true));
+        // One hit per 6000 samples on a 48 000-sample sample: up to 8 voices
+        // overlap, each at 0.1 x 0.5.
+        let peak = harness.peak(48_000);
+        assert!(peak <= 0.4 + 1e-3, "track 2's level applies ({peak})");
+    }
+
+    #[test]
+    fn muting_fades_and_kills_the_voices() {
+        let mut harness = Harness::new();
+        harness.send(Command::SetSample {
+            id: 0,
+            data: Some(sample(0.5)),
+        });
+        let mut once = every_step(0, 1.0);
+        once.steps = 32;
+        once.pulses = 1;
+        harness.send(Command::SetRhythm(rhythm(&[(0, once)])));
+        harness.send(Command::SetPlaying(true));
+        assert!(harness.peak(1024) > 0.4);
+        let mut muted = once;
+        muted.muted = true;
+        harness.send(Command::SetRhythm(rhythm(&[(0, muted)])));
+        // A 5 ms fade, then silence; unmuting doesn't bring the voice back.
+        harness.peak(1024);
+        assert_eq!(harness.peak(2048), 0.0);
+        harness.send(Command::SetRhythm(rhythm(&[(0, once)])));
+        assert_eq!(harness.peak(2048), 0.0);
+    }
+
+    #[test]
+    fn the_counter_sees_allocations() {
+        let events = heap_events_during(|| {
+            std::hint::black_box(vec![1u8; 64]);
+        });
+        assert!(events >= 2);
+    }
+
+    #[test]
+    fn the_callback_never_allocates_or_frees() {
+        let mut harness = Harness::new();
+        harness.send(Command::SetSample {
+            id: 0,
+            data: Some(sample(0.2)),
+        });
+        harness.send(Command::SetSample {
+            id: 1,
+            data: Some(sample(0.2)),
+        });
+        harness.send(Command::SetTrack(TrackUpdate {
+            track: 0,
+            notes: TrackNotes::from_notes(16, &[NoteEvent::new(0, 2, 3, 100), NoteEvent::new(4, 1, 7, 90)]),
+        }));
+        harness.send(Command::SetRhythm(rhythm(&[(0, every_step(0, 1.0)), (1, every_step(1, 0.5))])));
+        harness.send(Command::SetPlaying(true));
+        // Warm up outside the measurement (first-use lazies in std, if any).
+        harness.peak(4096);
+
+        // Queue a burst of edits that used to allocate or free in the callback.
+        let mut edited = every_step(1, 0.5);
+        edited.steps = 7;
+        edited.pulses = 3;
+        harness.send(Command::SetRhythm(rhythm(&[(0, every_step(0, 1.0)), (1, edited)])));
+        harness.send(Command::SetRhythm(rhythm(&[(1, edited)]))); // delete track 1
+        harness.send(Command::SetSample { id: 0, data: Some(sample(0.3)) });
+        harness.send(Command::SetTuning(TuningTable::new(&TuningSystem::EqualTemperament {
+            divisions: 31,
+            reference_hz: 261.6,
+        })));
+        harness.send(Command::PlayTake(sample(0.1)));
+        harness.send(Command::StopTake);
+        harness.send(Command::ResetClock);
+
+        let mut buffer = vec![0.0f32; 512];
+        let events = heap_events_during(|| {
+            for _ in 0..200 {
+                harness.processor.process(&mut buffer);
+            }
+        });
+        assert_eq!(events, 0, "allocations or frees in the audio callback");
+        // Everything replaced came back to be dropped here.
+        let mut returned = 0;
+        while harness.garbage.pop().is_ok() {
+            returned += 1;
+        }
+        assert!(returned >= 2);
+    }
+
+    #[test]
+    fn reset_restarts_rolls_with_the_rhythm_on_a_step() {
+        let mut harness = Harness::new();
+        harness.send(Command::SetTrack(TrackUpdate {
+            track: 0,
+            notes: TrackNotes::from_notes(16, &[]),
+        }));
+        harness.send(Command::SetRhythm(rhythm(&[(0, every_step(0, 1.0))])));
+        harness.send(Command::SetPlaying(true));
+        // 120 BPM at 48 kHz: 250 samples a tick, 6000 a 16th step.
+        harness.peak(6000 * 3 + 1000);
+        harness.send(Command::ResetClock);
+        harness.peak(512);
+        let shared = harness.processor.rhythm.shared();
+        assert!(shared.global_step() >= 3, "no reset until the step ends");
+        harness.peak(6000);
+        assert_eq!(shared.global_step(), 0);
+        assert_eq!(harness.processor.positions[0].load(Ordering::Relaxed), 0);
     }
 }

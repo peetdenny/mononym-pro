@@ -91,6 +91,21 @@ impl Sequencer {
         self.playing = playing;
     }
 
+    /// Starts every roll again from step 0, releasing anything still
+    /// sounding (used by Reset, which restarts the rolls with the Rhythm
+    /// tracks).
+    pub fn restart(&mut self, activity: &mut impl FnMut(StepActivity)) {
+        for sounding in &mut self.sounding {
+            if let Some(active) = sounding.take() {
+                activity(StepActivity::Release {
+                    track: active.track as usize,
+                    degree: active.degree,
+                });
+            }
+        }
+        self.step = [0; MAX_TRACKS];
+    }
+
     fn release_finished(&mut self, activity: &mut impl FnMut(StepActivity)) {
         for sounding in &mut self.sounding {
             let Some(active) = sounding else { continue };
@@ -223,6 +238,31 @@ mod tests {
                     });
             }
         }
+    }
+
+    #[test]
+    fn restart_releases_and_returns_to_step_zero() {
+        let mut harness = Harness::new();
+        let notes = [NoteEvent::new(0, 4, 3, 100), NoteEvent::new(2, 1, 9, 100)];
+        harness
+            .sequencer
+            .set_track(0, TrackNotes::from_notes(8, &notes));
+        harness.run(6000 * 2 + 10); // into step 2
+        let mut released = Vec::new();
+        harness.sequencer.restart(&mut |activity| {
+            if let StepActivity::Release { degree, .. } = activity {
+                released.push(degree);
+            }
+        });
+        assert_eq!(released, vec![3, 9]);
+        // The next boundary plays step 0 again.
+        let mut started = Vec::new();
+        harness.sequencer.process_tick(Some(0), &mut |activity| {
+            if let StepActivity::Onset { degree, .. } = activity {
+                started.push(degree);
+            }
+        });
+        assert_eq!(started, vec![3]);
     }
 
     #[test]

@@ -87,37 +87,87 @@ impl EuclidTrack {
 /// Least common multiple of the tracks' pattern lengths, or `None` if it
 /// exceeds `cap`.
 pub fn cycle_length(tracks: &[EuclidTrack], cap: u64) -> Option<u64> {
-    tracks
-        .iter()
-        .map(|track| track.steps.max(1) as u64)
-        .try_fold(1, |lcm, steps| {
-            let next = lcm / gcd(lcm, steps) * steps;
-            (next <= cap).then_some(next)
-        })
+    lcm_of(tracks.iter().map(|track| track.steps.max(1) as u64), cap)
 }
 
-/// The next tick at or after `from` on which every track is on its step 0
-/// (accounting for offsets), or `None` if no alignment is found within `cap`.
-pub fn next_alignment(tracks: &[EuclidTrack], from: u64, cap: u64) -> Option<u64> {
-    if tracks.is_empty() {
-        return Some(from);
-    }
-    let period = cycle_length(tracks, cap)?;
-    // Alignments repeat every `period` ticks, so one full period of scanning
-    // from `from` finds the next one if it exists.
-    let stop = from.saturating_add(period);
-    let mut candidate = from;
-    while candidate <= stop {
-        let aligned = tracks.iter().all(|track| {
-            candidate >= track.offset as u64
-                && (candidate - track.offset as u64) % track.steps.max(1) as u64 == 0
-        });
-        if aligned {
-            return Some(candidate);
+/// Least common multiple of `lengths`, or `None` if it exceeds `cap`.
+pub fn lcm_of(lengths: impl IntoIterator<Item = u64>, cap: u64) -> Option<u64> {
+    lengths.into_iter().try_fold(1, |lcm, steps| {
+        let steps = steps.max(1);
+        let next = lcm / gcd(lcm, steps) * steps;
+        (next <= cap).then_some(next)
+    })
+}
+
+/// Where a track's cycle starts, seen from "now" (step 0 of the search).
+///
+/// The track is on its step 0 at every `first_zero + k * steps` for
+/// `k >= 0`. A track that is already running has `first_zero < steps`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrackPhase {
+    pub first_zero: u64,
+    pub steps: u64,
+}
+
+impl TrackPhase {
+    /// The track's step `distance` steps from now, or `None` before it starts.
+    pub fn step_at(self, distance: i64) -> Option<u64> {
+        let steps = self.steps.max(1) as i64;
+        let relative = distance - self.first_zero as i64;
+        if self.first_zero < self.steps {
+            // Running: the pattern extends backwards too.
+            Some(relative.rem_euclid(steps) as u64)
+        } else if relative >= 0 {
+            Some((relative % steps) as u64)
+        } else {
+            None
         }
-        candidate += 1;
     }
-    None
+}
+
+/// When every track is next on its step 0 at the same time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Alignment {
+    /// In this many steps from now (0 = now).
+    In(u64),
+    /// The offsets mean the tracks can never all be on step 0 together.
+    Never,
+    /// The cycle is longer than the search cap.
+    BeyondCap,
+}
+
+/// The next step at or after now on which every track is on its step 0.
+/// Muted tracks count. The search is bounded by `cap` steps of cycle.
+pub fn next_alignment(phases: &[TrackPhase], cap: u64) -> Alignment {
+    if phases.is_empty() {
+        return Alignment::In(0);
+    }
+    let Some(period) = lcm_of(phases.iter().map(|phase| phase.steps), cap) else {
+        return Alignment::BeyondCap;
+    };
+    // Every track has started by the latest first step 0; from there the
+    // pattern of coincidences repeats every `period` steps.
+    let start = phases.iter().map(|phase| phase.first_zero).max().unwrap_or(0);
+    (start..start + period)
+        .find(|&candidate| {
+            phases.iter().all(|phase| {
+                (candidate - phase.first_zero) % phase.steps.max(1) == 0
+            })
+        })
+        .map_or(Alignment::Never, Alignment::In)
+}
+
+/// The phase of a track that starts from the master clock's step 0 (no
+/// edits since), seen from `global_step`. Used while stopped and in tests.
+pub fn phase_from_start(track: &EuclidTrack, global_step: u64) -> TrackPhase {
+    let steps = track.steps.max(1) as u64;
+    let offset = track.offset as u64;
+    let first_zero = if global_step <= offset {
+        offset - global_step
+    } else {
+        (steps - (global_step - offset) % steps) % steps
+    };
+    TrackPhase { first_zero, steps }
 }
 
 fn gcd(a: u64, b: u64) -> u64 {
@@ -177,26 +227,58 @@ mod tests {
         }
     }
 
+    fn phases(tracks: &[EuclidTrack], global_step: u64) -> Vec<TrackPhase> {
+        tracks
+            .iter()
+            .map(|track| phase_from_start(track, global_step))
+            .collect()
+    }
+
     #[test]
     fn eight_and_seven_realign_at_fifty_six() {
         let tracks = [track(8, 3, 0), track(7, 5, 0)];
         assert_eq!(cycle_length(&tracks, 128), Some(56));
-        assert_eq!(next_alignment(&tracks, 0, 128), Some(0));
-        assert_eq!(next_alignment(&tracks, 1, 128), Some(56));
+        assert_eq!(next_alignment(&phases(&tracks, 0), 128), Alignment::In(0));
+        // From step 1, the next alignment is 55 steps away (step 56).
+        assert_eq!(next_alignment(&phases(&tracks, 1), 128), Alignment::In(55));
+        for step in 1..56 {
+            assert_ne!(next_alignment(&phases(&tracks, step), 128), Alignment::In(0));
+        }
     }
 
     #[test]
     fn offsets_move_the_alignment() {
         let tracks = [track(8, 3, 1), track(7, 5, 0)];
         // t ≡ 1 (mod 8) and t ≡ 0 (mod 7): the first solution is 49.
-        assert_eq!(next_alignment(&tracks, 0, 128), Some(49));
-        assert_eq!(next_alignment(&tracks, 50, 128), Some(49 + 56));
+        assert_eq!(next_alignment(&phases(&tracks, 0), 128), Alignment::In(49));
+        assert_eq!(
+            next_alignment(&phases(&tracks, 50), 128),
+            Alignment::In(49 + 56 - 50)
+        );
     }
 
     #[test]
     fn caps_the_search() {
         let tracks = [track(31, 5, 0), track(32, 7, 0)];
         assert_eq!(cycle_length(&tracks, 128), None);
-        assert_eq!(next_alignment(&tracks, 0, 128), None);
+        assert_eq!(next_alignment(&phases(&tracks, 0), 128), Alignment::BeyondCap);
+    }
+
+    #[test]
+    fn incompatible_offsets_never_align() {
+        // An odd step for the 4-step track, an even one for the 2-step track.
+        let tracks = [track(4, 1, 1), track(2, 1, 0)];
+        assert_eq!(next_alignment(&phases(&tracks, 0), 4096), Alignment::Never);
+    }
+
+    #[test]
+    fn running_phase_extends_backwards() {
+        let phase = TrackPhase { first_zero: 3, steps: 8 };
+        assert_eq!(phase.step_at(3), Some(0));
+        assert_eq!(phase.step_at(0), Some(5));
+        assert_eq!(phase.step_at(-1), Some(4));
+        let waiting = TrackPhase { first_zero: 10, steps: 8 };
+        assert_eq!(waiting.step_at(9), None);
+        assert_eq!(waiting.step_at(11), Some(1));
     }
 }

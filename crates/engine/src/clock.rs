@@ -64,6 +64,12 @@ impl Clock {
         self.phase = 0.0;
     }
 
+    /// Makes the tick just returned by [`Clock::next_tick`] count as tick 0,
+    /// so a reset lands exactly on a step boundary without losing time.
+    pub fn restart_from_current_tick(&mut self) {
+        self.tick = 1;
+    }
+
     pub fn tick_count(&self) -> u64 {
         self.tick
     }
@@ -110,6 +116,45 @@ mod tests {
         clock.set_playing(true);
         let first = (0..1000).find_map(|_| clock.next_tick());
         assert_eq!(first, Some(0));
+    }
+
+    #[test]
+    fn restart_from_current_tick_keeps_time() {
+        let mut clock = Clock::new(48_000.0);
+        clock.set_playing(true);
+        let mut samples_between = 0;
+        let mut seen = 0;
+        let mut since_last = 0;
+        for _ in 0..10_000 {
+            since_last += 1;
+            if let Some(tick) = clock.next_tick() {
+                seen += 1;
+                if seen == 5 {
+                    clock.restart_from_current_tick();
+                } else if seen == 6 {
+                    assert_eq!(tick, 1, "the tick after a restart is 1");
+                    samples_between = since_last;
+                    break;
+                }
+                since_last = 0;
+            }
+        }
+        assert_eq!(samples_between, 250, "no time is lost at 120 BPM / 48 kHz");
+    }
+
+    #[test]
+    fn no_drift_over_five_minutes() {
+        // 140 BPM at 44.1 kHz for 5 minutes: exactly 96 * 140 * 5 ticks.
+        let mut clock = Clock::new(44_100.0);
+        clock.set_tempo(140.0);
+        clock.set_playing(true);
+        let mut ticks = 0u64;
+        for _ in 0..(44_100 * 300) {
+            if clock.next_tick().is_some() {
+                ticks += 1;
+            }
+        }
+        assert!((ticks as i64 - 96 * 140 * 5).abs() <= 1, "{ticks} ticks");
     }
 
     #[test]

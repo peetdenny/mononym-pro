@@ -1,9 +1,14 @@
-//! Polyphonic one-shot sample playback. Voices hold `Arc<SampleData>`, so
-//! triggering never allocates; resampling is linear interpolation from the
-//! sample's rate to the output rate.
+//! Polyphonic one-shot sample playback. Samples live in a fixed table
+//! indexed by id; voices hold `Arc<SampleData>`, so triggering never
+//! allocates. Resampling is linear interpolation from the sample's rate to
+//! the output rate.
+//!
+//! Nothing here frees memory: every `Arc` the sampler lets go of is handed
+//! to a `retire` callback, which the engine sends back to the UI thread.
 
 use std::sync::Arc;
 
+use crate::command::MAX_SAMPLES;
 use crate::samples::SampleData;
 
 const MAX_SAMPLE_VOICES: usize = 16;
@@ -35,7 +40,7 @@ impl Voice {
 
 pub struct Sampler {
     voices: [Voice; MAX_SAMPLE_VOICES],
-    bank: Vec<Arc<SampleData>>,
+    table: Box<[Option<Arc<SampleData>>]>,
     sample_rate: f32,
     age: u64,
 }
@@ -45,41 +50,42 @@ impl Sampler {
         let sample_rate = sample_rate.max(1.0);
         Self {
             voices: std::array::from_fn(|_| Voice::empty()),
-            bank: Vec::with_capacity(32),
+            table: (0..MAX_SAMPLES).map(|_| None).collect(),
             sample_rate,
             age: 0,
         }
     }
 
-    pub fn set_bank(&mut self, bank: Vec<Arc<SampleData>>) {
-        self.bank = bank;
+    /// Puts a sample into slot `id` (or clears it), returning what was there.
+    pub fn set_sample(
+        &mut self,
+        id: u16,
+        data: Option<Arc<SampleData>>,
+    ) -> Option<Arc<SampleData>> {
+        let slot = self.table.get_mut(id as usize)?;
+        std::mem::replace(slot, data)
     }
 
-    pub fn bank(&self) -> &[Arc<SampleData>] {
-        &self.bank
+    pub fn sample(&self, id: u16) -> Option<&Arc<SampleData>> {
+        self.table.get(id as usize).and_then(Option::as_ref)
     }
 
-    /// Starts one pad (an index into the bank) by name. `rate` scales
-    /// playback: 1.0 is the sample's own pitch, 2.0 an octave up.
-    pub fn trigger_named(&mut self, name: Option<&str>, rate: f64, velocity: f32) {
-        let Some(name) = name else { return };
-        if let Some(pad) = self.bank.iter().position(|sample| sample.name == name) {
-            self.trigger(pad, rate, velocity);
-        }
-    }
-
-    /// Starts one pad (an index into the bank). The oldest voice is stolen
-    /// when all are busy.
-    pub fn trigger(&mut self, pad: usize, rate: f64, velocity: f32) {
-        self.trigger_on_bus(0, pad, rate, velocity);
-    }
-
-    /// Triggers a pad on a track bus, so its gain can be ramped later.
-    pub fn trigger_on_bus(&mut self, bus: u8, pad: usize, rate: f64, velocity: f32) {
-        let Some(data) = self.bank.get(pad).cloned() else {
+    /// Starts sample `id` on a track bus. `rate` scales playback: 1.0 is the
+    /// sample's own pitch, 2.0 an octave up. The oldest voice is stolen when
+    /// all are busy.
+    pub fn trigger(
+        &mut self,
+        bus: u8,
+        id: u16,
+        rate: f64,
+        velocity: f32,
+        retire: &mut impl FnMut(Arc<SampleData>),
+    ) {
+        let Some(data) = self.sample(id).cloned() else {
             return;
         };
         if data.is_empty() {
+            retire(data);
             return;
         }
         self.age = self.age.wrapping_add(1);
@@ -101,24 +107,29 @@ impl Sampler {
         voice.velocity = velocity.clamp(0.0, 1.0);
         voice.bus = bus;
         voice.age = self.age;
-        voice.data = Some(data);
+        if let Some(previous) = voice.data.replace(data) {
+            retire(previous);
+        }
     }
 
     /// Drops every voice on a bus (after its mute fade has completed).
-    pub fn kill_bus(&mut self, bus: u8) {
+    pub fn kill_bus(&mut self, bus: u8, retire: &mut impl FnMut(Arc<SampleData>)) {
         for voice in &mut self.voices {
-            if voice.bus == bus {
-                voice.data = None;
+            if voice.bus == bus
+                && let Some(data) = voice.data.take()
+            {
+                retire(data);
             }
         }
     }
 
-    pub fn render_sample(&mut self) -> f32 {
-        self.render_with(&[1.0; 8])
-    }
-
-    /// Renders one frame, scaling each voice by its bus gain.
-    pub fn render_with(&mut self, bus_gains: &[f32]) -> f32 {
+    /// Renders one frame, scaling each voice by its bus gain. The sum isn't
+    /// clipped here: the master stage and the recorder see the true level.
+    pub fn render_with(
+        &mut self,
+        bus_gains: &[f32],
+        retire: &mut impl FnMut(Arc<SampleData>),
+    ) -> f32 {
         let mut mix = 0.0;
         for voice in &mut self.voices {
             let Some(data) = voice.data.as_ref() else {
@@ -126,7 +137,9 @@ impl Sampler {
             };
             let index = voice.position as usize;
             if index >= data.samples.len() {
-                voice.data = None;
+                if let Some(data) = voice.data.take() {
+                    retire(data);
+                }
                 continue;
             }
             let fraction = (voice.position - index as f64) as f32;
@@ -136,7 +149,7 @@ impl Sampler {
             mix += (current + (next - current) * fraction) * voice.velocity * gain;
             voice.position += voice.step;
         }
-        mix.clamp(-1.0, 1.0)
+        mix
     }
 
     pub fn is_idle(&self) -> bool {
@@ -157,24 +170,32 @@ mod tests {
         })
     }
 
+    fn sampler_with(data: Arc<SampleData>) -> Sampler {
+        let mut sampler = Sampler::new(48_000.0);
+        sampler.set_sample(0, Some(data));
+        sampler
+    }
+
+    fn render(sampler: &mut Sampler) -> f32 {
+        sampler.render_with(&[1.0; 8], &mut drop)
+    }
+
     #[test]
     fn plays_once_then_goes_silent() {
-        let mut sampler = Sampler::new(48_000.0);
-        sampler.set_bank(vec![sample(&[0.5, 0.25, 0.0, -0.25], 48_000)]);
-        sampler.trigger(0, 1.0, 1.0);
-        let rendered: Vec<f32> = (0..4).map(|_| sampler.render_sample()).collect();
+        let mut sampler = sampler_with(sample(&[0.5, 0.25, 0.0, -0.25], 48_000));
+        sampler.trigger(0, 0, 1.0, 1.0, &mut drop);
+        let rendered: Vec<f32> = (0..4).map(|_| render(&mut sampler)).collect();
         assert_eq!(rendered, vec![0.5, 0.25, 0.0, -0.25]);
-        assert_eq!(sampler.render_sample(), 0.0);
+        assert_eq!(render(&mut sampler), 0.0);
         assert!(sampler.is_idle());
     }
 
     #[test]
     fn resamples_from_the_source_rate() {
-        let mut sampler = Sampler::new(48_000.0);
         // Source at half the output rate: each frame is held for two output frames.
-        sampler.set_bank(vec![sample(&[1.0, 0.0], 24_000)]);
-        sampler.trigger(0, 1.0, 1.0);
-        let rendered: Vec<f32> = (0..4).map(|_| sampler.render_sample()).collect();
+        let mut sampler = sampler_with(sample(&[1.0, 0.0], 24_000));
+        sampler.trigger(0, 0, 1.0, 1.0, &mut drop);
+        let rendered: Vec<f32> = (0..4).map(|_| render(&mut sampler)).collect();
         assert!((rendered[0] - 1.0).abs() < 1e-6);
         assert!((rendered[1] - 0.5).abs() < 1e-6);
         assert!((rendered[2] - 0.0).abs() < 1e-6);
@@ -183,22 +204,43 @@ mod tests {
 
     #[test]
     fn rate_scales_pitch() {
-        let mut sampler = Sampler::new(48_000.0);
-        sampler.set_bank(vec![sample(&[0.0, 0.5, 1.0, 0.5, 0.0], 48_000)]);
+        let mut sampler = sampler_with(sample(&[0.0, 0.5, 1.0, 0.5, 0.0], 48_000));
         // Double rate reads every second frame.
-        sampler.trigger(0, 2.0, 1.0);
-        assert!((sampler.render_sample() - 0.0).abs() < 1e-6);
-        assert!((sampler.render_sample() - 1.0).abs() < 1e-6);
-        assert!((sampler.render_sample() - 0.0).abs() < 1e-6);
+        sampler.trigger(0, 0, 2.0, 1.0, &mut drop);
+        assert!((render(&mut sampler) - 0.0).abs() < 1e-6);
+        assert!((render(&mut sampler) - 1.0).abs() < 1e-6);
+        assert!((render(&mut sampler) - 0.0).abs() < 1e-6);
     }
 
     #[test]
-    fn voices_are_polyphonic() {
-        let mut sampler = Sampler::new(48_000.0);
-        sampler.set_bank(vec![sample(&[0.5; 8], 48_000)]);
-        sampler.trigger(0, 1.0, 1.0);
-        sampler.trigger(0, 1.0, 1.0);
-        // Two voices at 0.5 sum to 1.0 on the first frame.
-        assert!((sampler.render_sample() - 1.0).abs() < 1e-6);
+    fn voices_are_polyphonic_and_unclipped() {
+        let mut sampler = sampler_with(sample(&[0.75; 8], 48_000));
+        sampler.trigger(0, 0, 1.0, 1.0, &mut drop);
+        sampler.trigger(0, 0, 1.0, 1.0, &mut drop);
+        // Two voices at 0.75 sum to 1.5: the master stage decides on clipping.
+        assert!((render(&mut sampler) - 1.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn bus_gain_only_scales_its_own_voices() {
+        let mut sampler = sampler_with(sample(&[0.5; 8], 48_000));
+        sampler.trigger(0, 0, 1.0, 1.0, &mut drop);
+        sampler.trigger(3, 0, 1.0, 1.0, &mut drop);
+        let gains = [0.0, 1.0, 1.0, 0.5, 1.0, 1.0, 1.0, 1.0];
+        assert!((sampler.render_with(&gains, &mut drop) - 0.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn finished_samples_are_retired_not_dropped() {
+        let data = sample(&[0.5], 48_000);
+        let mut sampler = sampler_with(Arc::clone(&data));
+        sampler.trigger(0, 0, 1.0, 1.0, &mut drop);
+        let mut retired = Vec::new();
+        for _ in 0..3 {
+            sampler.render_with(&[1.0; 8], &mut |arc| retired.push(arc));
+        }
+        assert_eq!(retired.len(), 1);
+        let previous = sampler.set_sample(0, None);
+        assert!(previous.is_some());
     }
 }
