@@ -376,7 +376,7 @@ impl RollClip {
         self.name = self.name.as_deref().and_then(clean_name);
         self.steps = self.steps.clamp(1, 64);
         self.notes.retain(|note| note.start < 64);
-        self.notes.truncate(64);
+        self.notes.truncate(mononym_engine::MAX_NOTES);
         for note in &mut self.notes {
             note.length = note.length.max(1);
         }
@@ -842,6 +842,36 @@ pub fn read_recovery(path: &Path) -> Option<Project> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dense_roll_clip_keeps_every_note_on_reopening() {
+        // A note in every cell of a 64-step roll 32 rows tall: a full clip.
+        let notes: Vec<RollNote> = (0..64)
+            .flat_map(|start| {
+                (0..32).map(move |degree| RollNote {
+                    start,
+                    length: 1,
+                    degree,
+                    velocity: 100,
+                })
+            })
+            .collect();
+        let mut roll = Roll::default();
+        roll.clips[0] = Some(RollClip {
+            steps: 64,
+            notes: notes.clone(),
+            ..RollClip::default()
+        });
+        let project = Project {
+            rolls: vec![roll],
+            ..Project::default()
+        };
+        let reopened = Project::from_ron(&project.to_ron())
+            .unwrap()
+            .migrated()
+            .validated();
+        assert_eq!(reopened.rolls[0].clips[0].as_ref().unwrap().notes, notes);
+    }
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("mononym-{tag}-{}", std::process::id()));
