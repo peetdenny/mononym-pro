@@ -34,7 +34,7 @@ All use the notes of C major and A minor, plus a few borrowed ones, so any two w
 
 ## Making your own
 
-Click a chord's card to select it. Its settings are in the row underneath.
+Click a chord's card to select it. Its settings are in the row underneath, headed "Change Dm7" or whichever chord it is, so there's no hidden edit mode to find.
 
 - **Add a chord:** seven big pads (C Dm Em F G Am B°) that all fit together, so a child can't pick a wrong one. Click to hear one, double-click to add it to the end. **More** adds any root and kind. A clip holds 8 chords.
 - **Kind:** Major, Minor, and under More: Diminished, Sus 2, Sus 4.

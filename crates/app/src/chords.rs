@@ -780,6 +780,7 @@ impl MononymApp {
                 ui.id().with(("chord_card", index, place)),
                 egui::Sense::click(),
             );
+            let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
             if response.clicked() {
                 pressed = Some(place);
             }
@@ -823,11 +824,11 @@ impl MononymApp {
                 .clamp(12.0, NAME_SIZE);
             let name = one_line_font(ui, &chord.name(), font(size), TEXT, inside);
             painter.galley(card.left_top() + egui::vec2(10.0, 10.0), name, TEXT);
-            response.on_hover_text(format!(
-                "{}: {}",
-                chord.name(),
-                chord.note_names().join(" ")
-            ));
+            // A tooltip would cover the settings below, so only a name that's
+            // still cut off gets one.
+            if full * size > inside * NAME_SIZE {
+                response.on_hover_text(chord.name());
+            }
             let length = length_label(u32::from(chord.beats));
             for (text, up) in [(length, 48.0), (chord.note_names().join(" "), 28.0)] {
                 let galley = one_line(ui, &text, 13.0, SECONDARY, inside);
@@ -856,6 +857,20 @@ impl MononymApp {
         let track = &self.chords[index];
         let color = track_color(track.colour);
         let slot = track.selected;
+        let selected = track.clips[slot]
+            .as_ref()
+            .and_then(|chords| chords.get(track.selected_chord).or(chords.last()));
+        let (heading, hint) = match selected {
+            Some(chord) => (
+                format!("Change {}", chord.name()),
+                "click a chord above to change that one instead",
+            ),
+            None => (String::new(), ""),
+        };
+        ui.horizontal(|ui| {
+            ui.label(bold(&heading, 13.0));
+            ui.label(RichText::new(hint).color(SECONDARY).size(12.0));
+        });
         let Some(mut chords) = track.clips[slot].clone() else {
             ui.allocate_exact_size(row, egui::Sense::hover());
             return;
