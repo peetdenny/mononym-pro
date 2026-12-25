@@ -4,6 +4,8 @@
 
 use mononym_core::tuning::Cents;
 
+use crate::command::{TrackNotes, pad_pitch};
+
 /// Voices shared by every roll: room for two dense 16-note chords on each
 /// of two rolls, or one ringing out while the next starts.
 const MAX_VOICES: usize = 64;
@@ -43,6 +45,98 @@ impl Waveform {
             Self::Organ => "Organ",
             Self::Bell => "Bell",
         }
+    }
+}
+
+/// The sounds a chord lane can make: soft, held and slow to fade.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PadSound {
+    /// Three slightly detuned saws behind a low-pass filter.
+    #[default]
+    Warm,
+}
+
+impl PadSound {
+    pub const ALL: [Self; 1] = [Self::Warm];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Warm => "Warm",
+        }
+    }
+}
+
+/// Seconds a pad takes to fade in, and to fade out once released. The fade
+/// out is longer, so one chord melts into the next.
+const PAD_ATTACK_SECS: f32 = 0.30;
+const PAD_RELEASE_SECS: f32 = 1.0;
+/// How far the outer saws sit from the middle one, in cents.
+const PAD_DETUNE_CENTS: f64 = 6.0;
+const PAD_CUTOFF_HZ: f32 = 1100.0;
+
+/// What a voice needs to play a pad: three oscillators and a filter.
+#[derive(Clone, Copy)]
+struct Pad {
+    phases: [f32; 3],
+    increments: [f32; 3],
+    filter: LowPass,
+}
+
+impl Pad {
+    /// A pad at `pitch`. The oscillators start out of step, so they beat
+    /// gently from the first moment rather than starting with a buzz.
+    fn new(pitch: Cents, sample_rate: f32) -> Self {
+        let increment = |detune: f64| (pitch + Cents(detune)).hz() as f32 / sample_rate;
+        Self {
+            phases: [0.0, 0.37, 0.71],
+            increments: [-PAD_DETUNE_CENTS, 0.0, PAD_DETUNE_CENTS].map(increment),
+            filter: LowPass::new(PAD_CUTOFF_HZ, sample_rate),
+        }
+    }
+
+    fn next(&mut self) -> f32 {
+        let mut sum = 0.0;
+        for (phase, increment) in self.phases.iter_mut().zip(self.increments) {
+            sum += oscillate(Waveform::Saw, *phase, increment);
+            *phase = (*phase + increment).fract();
+        }
+        self.filter.next(sum / 3.0)
+    }
+}
+
+/// A gentle two-pole low-pass filter (a state-variable filter with no
+/// resonance), which stays stable whatever it's fed.
+#[derive(Clone, Copy)]
+struct LowPass {
+    a1: f32,
+    a2: f32,
+    a3: f32,
+    first: f32,
+    second: f32,
+}
+
+impl LowPass {
+    fn new(cutoff: f32, sample_rate: f32) -> Self {
+        let cutoff = cutoff.min(sample_rate * 0.45);
+        let g = (std::f32::consts::PI * cutoff / sample_rate).tan();
+        let a1 = 1.0 / (1.0 + g * (g + std::f32::consts::SQRT_2));
+        let a2 = g * a1;
+        Self {
+            a1,
+            a2,
+            a3: g * a2,
+            first: 0.0,
+            second: 0.0,
+        }
+    }
+
+    fn next(&mut self, input: f32) -> f32 {
+        let v3 = input - self.second;
+        let v1 = self.a1 * self.first + self.a2 * v3;
+        let v2 = self.second + self.a2 * self.first + self.a3 * v3;
+        self.first = 2.0 * v1 - self.first;
+        self.second = 2.0 * v2 - self.second;
+        v2
     }
 }
 
@@ -116,6 +210,27 @@ impl Envelope {
         }
     }
 
+    /// The shape of a pad: slow in, nearly full while held, slow out.
+    fn pad(sample_rate: f32) -> Self {
+        let sustain = 0.9;
+        Self {
+            attack_step: 1.0 / (PAD_ATTACK_SECS * sample_rate),
+            decay_step: (1.0 - sustain) / (0.5 * sample_rate),
+            sustain,
+            release_step: 1.0 / (PAD_RELEASE_SECS * sample_rate),
+            ..Self::new(sample_rate)
+        }
+    }
+
+    /// Takes on another shape without a jump in level.
+    fn reshape(&mut self, shape: Self) {
+        *self = Self {
+            stage: self.stage,
+            level: self.level,
+            ..shape
+        };
+    }
+
     fn trigger(&mut self) {
         self.stage = Stage::Attack;
     }
@@ -181,6 +296,8 @@ struct Voice {
     /// played by pitch.
     degree: Option<i16>,
     waveform: Waveform,
+    /// Set while the voice plays a pad instead of `waveform`.
+    pad: Option<Pad>,
     env: Envelope,
     /// When the voice was last triggered, from the synth's note counter, so
     /// a full pool gives up its oldest note first.
@@ -198,6 +315,7 @@ impl Voice {
             source: 0,
             degree: None,
             waveform: Waveform::Sine,
+            pad: None,
             env: Envelope::new(sample_rate),
             age: 0,
         }
@@ -216,6 +334,9 @@ impl Voice {
         self.pitch = pitch;
         self.velocity = velocity.clamp(0.0, 1.0);
         self.waveform = waveform;
+        if self.pad.take().is_some() {
+            self.env.reshape(Envelope::new(sample_rate));
+        }
         self.gate = true;
         self.phase_inc = pitch.hz() as f32 / sample_rate;
         // Keep the phase: retriggering shouldn't click.
@@ -235,6 +356,10 @@ impl Voice {
         let level = self.env.next();
         if !self.env.is_active() {
             return 0.0;
+        }
+        if let Some(pad) = &mut self.pad {
+            // Squared, so the fade out tails off instead of stopping dead.
+            return pad.next() * level * level * self.velocity;
         }
         let sample = oscillate(self.waveform, self.phase, self.phase_inc) * level * self.velocity;
         self.phase = (self.phase + self.phase_inc).fract();
@@ -346,6 +471,50 @@ impl Synth {
         self.notes_started += 1;
     }
 
+    /// Starts a chord note, found again by its degree like a roll note. A
+    /// note the last chord also held swells instead of starting over.
+    pub fn pad_on(
+        &mut self,
+        source: u8,
+        degree: i16,
+        pitch: Cents,
+        velocity: f32,
+        sound: PadSound,
+    ) {
+        let sample_rate = self.sample_rate;
+        let held = self.voices.iter().position(|voice| {
+            voice.is_active()
+                && voice.source == source
+                && voice.degree == Some(degree)
+                && voice.pad.is_some()
+        });
+        let index = held.unwrap_or_else(|| self.free_voice());
+        let voice = &mut self.voices[index];
+        if held.is_none() {
+            voice.pad = Some(match sound {
+                PadSound::Warm => Pad::new(pitch, sample_rate),
+            });
+            voice.env = Envelope::pad(sample_rate);
+        }
+        voice.source = source;
+        voice.degree = Some(degree);
+        voice.pitch = pitch;
+        voice.velocity = velocity.clamp(0.0, 1.0);
+        voice.gate = true;
+        voice.env.trigger();
+        voice.age = self.notes_started;
+        self.notes_started += 1;
+    }
+
+    /// Releases every note one track is holding.
+    pub fn release_source(&mut self, source: u8) {
+        for voice in &mut self.voices {
+            if voice.is_active() && voice.gate && voice.source == source {
+                voice.release();
+            }
+        }
+    }
+
     /// Releases a roll note started by [`Self::note_on_degree`].
     pub fn note_off_degree(&mut self, source: u8, degree: i16) {
         for voice in &mut self.voices {
@@ -440,9 +609,116 @@ impl Synth {
     }
 }
 
+/// Renders a chord clip once through, with its fade out, for listening to
+/// it before it's used. Slow, so it never runs on the audio thread.
+pub fn render_clip(notes: &TrackNotes, sound: PadSound, bpm: f64, sample_rate: u32) -> Vec<f32> {
+    let rate = f64::from(sample_rate.max(1));
+    // A 16th note is a quarter of a beat.
+    let step = rate * 15.0 / bpm.clamp(20.0, 400.0);
+    let at = |steps: usize| (steps as f64 * step) as usize;
+    let mut starts: Vec<_> = notes.iter().collect();
+    starts.sort_by_key(|note| note.start);
+    let mut ends = starts.clone();
+    ends.sort_by_key(|note| note.end());
+    let mut starts = starts.into_iter().peekable();
+    let mut ends = ends.into_iter().peekable();
+    let length = at(notes.steps as usize) + (PAD_RELEASE_SECS * sample_rate as f32) as usize;
+    let mut synth = Synth::new(rate as f32);
+    (0..length)
+        .map(|frame| {
+            while let Some(note) = ends.next_if(|note| at(note.end()) <= frame) {
+                synth.note_off_degree(0, note.degree);
+            }
+            while let Some(note) = starts.next_if(|note| at(note.start as usize) <= frame) {
+                let pitch = pad_pitch(note.degree);
+                synth.pad_on(0, note.degree, pitch, note.gain(), sound);
+            }
+            synth.render_sample()
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pad_fades_in_holds_and_fades_out() {
+        let mut synth = Synth::new(48_000.0);
+        synth.pad_on(3, 0, Cents::C4, 1.0, PadSound::Warm);
+        let mut peak = |frames: usize| {
+            (0..frames)
+                .map(|_| synth.render_sample().abs())
+                .fold(0.0, f32::max)
+        };
+        let first = peak(480);
+        peak(24_000);
+        let held = peak(4800);
+        assert!(first < held / 20.0, "starts softly ({first} of {held})");
+        synth.note_off_degree(3, 0);
+        let mut peak = |frames: usize| {
+            (0..frames)
+                .map(|_| synth.render_sample().abs())
+                .fold(0.0, f32::max)
+        };
+        let fading = peak(4800);
+        assert!(fading > held / 3.0, "still ringing ({fading} of {held})");
+        peak(48_000);
+        assert_eq!(peak(480), 0.0);
+    }
+
+    #[test]
+    fn a_note_two_chords_share_swells_without_a_jump() {
+        let mut synth = Synth::new(48_000.0);
+        synth.pad_on(3, 0, Cents::C4, 1.0, PadSound::Warm);
+        let mut last = 0.0;
+        for _ in 0..48_000 {
+            last = synth.render_sample();
+        }
+        synth.note_off_degree(3, 0);
+        synth.pad_on(3, 0, Cents::C4, 1.0, PadSound::Warm);
+        assert_eq!(synth.held_voices(), 1);
+        for _ in 0..4800 {
+            let next = synth.render_sample();
+            assert!((next - last).abs() < 0.05, "jumped from {last} to {next}");
+            last = next;
+        }
+    }
+
+    #[test]
+    fn a_rendered_clip_plays_each_chord_and_fades_out() {
+        use crate::command::NoteEvent;
+        let clip = TrackNotes::from_notes(
+            32,
+            &[
+                NoteEvent::new(0, 16, 0, 100),
+                NoteEvent::new(16, 16, 800, 100),
+            ],
+        );
+        // Two bars at 120 BPM, then a second of fade.
+        let sound = render_clip(&clip, PadSound::Warm, 120.0, 8000);
+        assert_eq!(sound.len(), 5 * 8000);
+        let peak = |from: usize, to: usize| {
+            sound[from * 800..to * 800]
+                .iter()
+                .fold(0.0f32, |peak, sample| peak.max(sample.abs()))
+        };
+        assert!(peak(5, 15) > 0.05 && peak(25, 35) > 0.05);
+        assert!(peak(49, 50) < peak(25, 35) / 20.0);
+    }
+
+    #[test]
+    fn a_pad_voice_can_be_reused_by_a_roll() {
+        let mut synth = Synth::new(48_000.0);
+        for degree in 0..MAX_VOICES as i16 {
+            synth.pad_on(3, degree, Cents::C4, 1.0, PadSound::Warm);
+        }
+        let _ = (0..480).map(|_| synth.render_sample()).count();
+        synth.note_on_degree(0, 500, Cents::A4, 1.0, Waveform::Sine);
+        assert_eq!(synth.voices.iter().filter(|v| v.pad.is_none()).count(), 1);
+        synth.release_source(3);
+        assert_eq!(synth.held_voices(), 1);
+    }
 
     #[test]
     fn note_produces_audio_then_silence_after_release() {

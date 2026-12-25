@@ -4,12 +4,14 @@ Mononym is a desktop sequencer written in Rust with egui, for exploring two thin
  
 - **Euclidean rhythms:** up to 8 tracks, each a k-of-n pattern that triggers a sample, running together in polymeter so you can hear how the patterns interact.
 - **Microtonality:** piano rolls in tunings such as 19-EDO.
+
+It also has **chord tracks**: ready-made chord sequences on a soft pad sound, so the kids have something to play along with.
  
 The users are Peet and his son (8). It's an instrument for playing around, not a commercial product. Clarity and fun come before feature count. Pieces are *performed* live by changing settings while the music plays, so anything that sounds wrong while playing is a bug.
  
 ## Where things are
  
-- `docs/`: feature specs for Euclidean rhythm tracks, save and open, and recording. They were written before or while the features were built by another agent, so **the code may differ from them**. When they disagree, check with Peet before changing behaviour. Then update the spec so it describes what was actually built.
+- `docs/`: feature specs for Euclidean rhythm tracks, chord pads, save and open, and recording. They were written before or while the features were built by another agent, so **the code may differ from them**. When they disagree, check with Peet before changing behaviour. Then update the spec so it describes what was actually built.
 - `docs/backlog.md`: future ideas, roughly in priority order.
 - Launches go through one app-level `PerformAction` so mouse, keyboard and (later) a Launchpad behave alike. Don't launch from inside a widget handler.
  
@@ -19,14 +21,14 @@ The users are Peet and his son (8). It's an instrument for playing around, not a
 - The audio callback never touches the disk, allocates memory, takes a lock, logs or blocks. It communicates through lock-free structures only (atomics, `rtrb` ring buffers).
 - Playback runs from the audio clock, not the UI. Hiding a view, switching tabs, opening a dialog or the UI stalling must never change what is heard.
 - Mute, solo, deleting a track and changing level ramp the gain over a few milliseconds (around 5 ms for mute and solo, 10 ms for level), on Rhythm tracks and rolls alike. Never hard-cut a signal.
-- Solo is one group across Rhythm tracks and rolls: if anything is soloed, only soloed tracks and rolls are heard.
+- Solo is one group across Rhythm tracks, rolls and chord tracks: if anything is soloed, only what's soloed is heard.
  
 ### Timing
 - There is one master clock at **PPQ = 96** ticks per quarter note.
 - Piano rolls step in 16ths (24 ticks).
 - Rhythm tracks share one step length: 8th = 48 ticks, 16th = 24, 32nd = 12, 16th triplet = 16. This applies to Rhythm tracks only.
 - Rhythm tracks are in **polymeter**: each moves forward one step per Rhythm step, and patterns realign every LCM of their step counts.
-- Each Rhythm track (lane) and each piano roll holds up to 8 **clips** (patterns, or notes for a roll) and plays at most one. A **scene** picks one clip, or stop, for each track and roll; launching it switches all of them on the same bar. In the Perform view, row n is scene n and each cell points at a clip; columns are the Rhythm tracks, then the rolls. A **bar** is 4 beats (384 ticks) counted from Play or Reset; every step length divides it.
+- Each Rhythm track (lane) and each piano roll holds up to 8 **clips** (patterns, or notes for a roll) and plays at most one. A **scene** picks one clip, or stop, for each track and roll; launching it switches all of them on the same bar. In the Perform view, row n is scene n and each cell points at a clip; columns are the Rhythm tracks, then the rolls, then the chord tracks. A **bar** is 4 beats (384 ticks) counted from Play or Reset; every step length divides it.
 - From Play (or Reset) with no edits, `step = (globalStep - offset) mod n`, and the track is silent while `globalStep < offset`. A clip launched while playing starts at its step 0 on the next bar, so then `step = (globalStep - launchStep - offset) mod n`. Rotation is applied as `pattern[i] = base[(i + r) mod n]`.
 - Each track keeps its own position, so a live edit doesn't snap it back to that formula:
   - **Steps** lands on the track's next step and carries on from the same place: on step 4 of 8, changing to 12 plays step 5 of 12 next. If the next step doesn't exist in the new length (step 6 of 8 changed to 4), the track starts a new cycle at step 0.
@@ -35,12 +37,18 @@ The users are Peet and his son (8). It's an instrument for playing around, not a
   - **Launching a clip** or **stopping a track** lands on the next bar, while playing. Editing a clip that isn't playing changes nothing that's heard. A track added while playing starts its first clip on the next bar.
 - **Step length** changes on the next bar, and every track keeps its place, so bars always fall on Rhythm steps.
 - **Roll clips** launch and stop on the next bar like Rhythm clips, start at their step 0, and loop on their own length. Stopping or switching releases held notes with their normal release. Editing the playing roll clip is heard from the next time those steps come round; a sounding note keeps the end it had at onset.
-- **Reset** happens on the next Rhythm step boundary while playing: the clock, every Rhythm track (with all edits and queued launches applied) and the piano rolls (likewise) restart together. While stopped, every edit applies at once.
+- **Chord clips** launch, stop and loop like roll clips. Editing the playing one lands on its **next chord** and carries on from the same place in the sequence, or from the start if that place is gone. Chord tracks share the roll sequencer's 8 lanes, filling them from the back.
+- **Changing the tempo** keeps a sounding note's length in steps, so a held chord still reaches the next one.
+- **Reset** happens on the next Rhythm step boundary while playing: the clock, every Rhythm track (with all edits and queued launches applied) and the piano rolls and chord tracks (likewise) restart together. While stopped, every edit applies at once.
 - The engine publishes what each track is actually playing (`RhythmShared`); the UI draws rings, lanes and the alignment readout from that, never from its own edited values.
  
 ### Euclidean patterns
 - `euclid(k, n, r) -> Vec<bool>` is a pure function: canonical Bjorklund, matching Toussaint (2005). Its tests are the contract and must keep passing. For example, E(5,7) = `x.xx.xx`, E(7,12) = `x.xx.x.xx.x.`, E(3,8) = `x..x..x.`, and E(3,8) with r=1 = `..x..x.x`.
 - The piano rolls have no Euclidean controls. Don't add any back without asking.
+ 
+### Chords
+- A chord clip stores chords, never notes. `chord::voice` arranges a sequence and `chord::pitch` tunes it, both pure functions with tests.
+- Write sharps and flats as `#` and `b`: the app's fonts have no ♯ or ♭.
  
 ### Projects and files
 - A project is a `.mononym` folder containing `project.ron`, `samples/` and `recordings/`. Paths inside it are always relative.

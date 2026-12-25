@@ -129,8 +129,8 @@ fn overlaps(a: NoteEvent, b: NoteEvent) -> bool {
 
 fn with(note: NoteEvent, start: i64, length: i64, degree: i16) -> NoteEvent {
     NoteEvent {
-        start: start.clamp(0, i64::from(u8::MAX)) as u8,
-        length: length.clamp(1, i64::from(u8::MAX)) as u8,
+        start: start.clamp(0, i64::from(u16::MAX)) as u16,
+        length: length.clamp(1, i64::from(u16::MAX)) as u16,
         degree,
         ..note
     }

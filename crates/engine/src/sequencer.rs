@@ -9,7 +9,7 @@
 //! without allocating.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::clock::{BAR_TICKS, ROLL_TICKS_PER_STEP};
 use crate::command::{MAX_CLIPS, MAX_STEPS, MAX_TRACKS, TrackNotes};
@@ -21,7 +21,7 @@ pub const NO_ROLL_STEP: usize = usize::MAX;
 /// What each roll is playing and what it does on the next bar, published by
 /// the audio thread for the UI.
 pub struct RollShared {
-    slots: [AtomicU16; MAX_TRACKS],
+    slots: [AtomicU32; MAX_TRACKS],
 }
 
 /// One roll's entry in [`RollShared`], decoded.
@@ -30,22 +30,25 @@ pub struct RollView {
     /// The clip slot playing; `None` when the roll is silent.
     pub playing: Option<u8>,
     pub queued: Option<Queued>,
+    /// On a chord lane: an edit to the playing clip is waiting for the next
+    /// chord, so the lane still plays the clip as it was.
+    pub edit_waiting: bool,
 }
 
 impl RollView {
-    fn encode(self) -> u16 {
-        let playing = self.playing.map_or(0xFF, |slot| slot as u16);
+    fn encode(self) -> u32 {
+        let playing = self.playing.map_or(0xFF, |slot| slot as u32);
         let queued = match self.queued {
             None => 0xFF,
             Some(Queued::Stop) => 0xFE,
-            Some(Queued::Clip(slot)) => slot as u16,
+            Some(Queued::Clip(slot)) => slot as u32,
         };
-        playing | queued << 8
+        playing | queued << 8 | u32::from(self.edit_waiting) << 16
     }
 
-    fn decode(value: u16) -> Self {
+    fn decode(value: u32) -> Self {
         let playing = (value & 0xFF) as u8;
-        let queued = (value >> 8) as u8;
+        let queued = (value >> 8 & 0xFF) as u8;
         Self {
             playing: (playing != 0xFF).then_some(playing),
             queued: match queued {
@@ -53,6 +56,7 @@ impl RollView {
                 0xFE => Some(Queued::Stop),
                 slot => Some(Queued::Clip(slot)),
             },
+            edit_waiting: value >> 16 & 1 != 0,
         }
     }
 }
@@ -61,7 +65,7 @@ impl Default for RollShared {
     fn default() -> Self {
         let none = RollView::default().encode();
         Self {
-            slots: std::array::from_fn(|_| AtomicU16::new(none)),
+            slots: std::array::from_fn(|_| AtomicU32::new(none)),
         }
     }
 }
@@ -81,6 +85,15 @@ const MAX_SOUNDING: usize = MAX_TRACKS * MAX_STEPS;
 /// never builds a large [`TrackNotes`] on its stack.
 fn copy_notes(into: &mut TrackNotes, from: &TrackNotes) {
     std::slice::from_mut(into).copy_from_slice(std::slice::from_ref(from));
+}
+
+/// The steps where a chord clip's chords start. Its notes are in order.
+fn chord_starts(notes: &TrackNotes) -> impl Iterator<Item = usize> + '_ {
+    let mut last = None;
+    notes.iter().filter_map(move |note| {
+        let start = note.start as usize;
+        (last.replace(start) != Some(start)).then_some(start)
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,6 +128,10 @@ pub struct Sequencer {
     filled: [[bool; MAX_CLIPS]; MAX_TRACKS],
     playing_clip: [Option<u8>; MAX_TRACKS],
     queued: [Option<Queued>; MAX_TRACKS],
+    /// Chord lanes: edits to the playing clip wait for the next chord.
+    chord_lane: [bool; MAX_TRACKS],
+    /// The playing clip has an edit in the bank that isn't playing yet.
+    edit_waiting: [bool; MAX_TRACKS],
     shared: Arc<RollShared>,
     step: [usize; MAX_TRACKS],
     /// Samples in one 16th-note roll step.
@@ -134,6 +151,8 @@ impl Sequencer {
             filled: [[false; MAX_CLIPS]; MAX_TRACKS],
             playing_clip: [None; MAX_TRACKS],
             queued: [None; MAX_TRACKS],
+            chord_lane: [false; MAX_TRACKS],
+            edit_waiting: [false; MAX_TRACKS],
             shared: Arc::new(RollShared::default()),
             step: [0; MAX_TRACKS],
             samples_per_step: 0.0,
@@ -172,6 +191,7 @@ impl Sequencer {
             let view = RollView {
                 playing: self.playing_clip[track],
                 queued: self.queued[track],
+                edit_waiting: self.edit_waiting[track],
             };
             slot.store(view.encode(), Ordering::Relaxed);
         }
@@ -191,6 +211,10 @@ impl Sequencer {
         }
         if self.playing_clip[track] == Some(slot as u8) {
             match notes {
+                Some(_) if self.chord_lane[track] && self.playing => {
+                    self.edit_waiting[track] = true;
+                    self.publish(track);
+                }
                 Some(notes) => self.set_track(track, notes),
                 None => self.stop(track),
             }
@@ -199,6 +223,35 @@ impl Sequencer {
             self.queued[track] = None;
             self.publish(track);
         }
+    }
+
+    /// Makes a lane play chords: edits to its playing clip wait for the
+    /// next chord instead of landing mid-chord.
+    pub fn set_chord_lane(&mut self, track: usize, chords: bool) {
+        if let Some(lane) = self.chord_lane.get_mut(track) {
+            *lane = chords;
+        }
+    }
+
+    /// Swaps in a waiting edit if a chord starts on this step. The clip
+    /// carries on from the same place in the list of chords, or from the
+    /// start if that place is gone.
+    fn land_edit(&mut self, track: usize) {
+        if !self.edit_waiting[track] {
+            return;
+        }
+        let Some(slot) = self.playing_clip[track] else {
+            return;
+        };
+        let step = self.step[track];
+        let Some(place) = chord_starts(&self.tracks[track]).position(|start| start == step) else {
+            return;
+        };
+        let clip = &self.clips[track * MAX_CLIPS + slot as usize];
+        copy_notes(&mut self.tracks[track], clip);
+        self.step[track] = chord_starts(clip).nth(place).unwrap_or(0);
+        self.edit_waiting[track] = false;
+        self.publish(track);
     }
 
     /// Starts a roll's clip from its step 0 on the next bar, or at once
@@ -254,6 +307,7 @@ impl Sequencer {
             return;
         };
         self.release_track(track, activity);
+        self.edit_waiting[track] = false;
         let next = match queued {
             Queued::Clip(slot) if self.filled[track][slot as usize] => Some(slot),
             _ => None,
@@ -283,6 +337,19 @@ impl Sequencer {
         }
     }
 
+    /// Lands every waiting edit now, for a restart from step 0.
+    fn apply_waiting_edits(&mut self) {
+        for track in 0..MAX_TRACKS {
+            if std::mem::take(&mut self.edit_waiting[track])
+                && let Some(slot) = self.playing_clip[track]
+            {
+                let clip = &self.clips[track * MAX_CLIPS + slot as usize];
+                copy_notes(&mut self.tracks[track], clip);
+                self.publish(track);
+            }
+        }
+    }
+
     fn release_track(&mut self, track: usize, activity: &mut impl FnMut(StepActivity)) {
         for sounding in &mut self.sounding {
             if let Some(active) = sounding
@@ -298,8 +365,16 @@ impl Sequencer {
     }
 
     pub fn set_tempo(&mut self, bpm: f64) {
+        let before = self.samples_per_step;
         self.bpm = bpm.clamp(20.0, 400.0);
         self.update_step_duration();
+        // Held notes keep their length in steps, so a long chord still
+        // reaches the next one.
+        let stretch = self.samples_per_step / before;
+        for sounding in self.sounding.iter_mut().flatten() {
+            let left = sounding.ends_at.saturating_sub(self.sample) as f64;
+            sounding.ends_at = self.sample.saturating_add((left * stretch) as u64);
+        }
     }
 
     pub fn set_playing(&mut self, playing: bool) {
@@ -308,6 +383,7 @@ impl Sequencer {
             // engine releases sounding notes itself on Stop.
             self.sounding = [None; MAX_SOUNDING];
             self.apply_all_queued(&mut |_| {});
+            self.apply_waiting_edits();
         }
         if playing && !self.playing {
             self.step = [0; MAX_TRACKS];
@@ -322,6 +398,7 @@ impl Sequencer {
     /// tracks).
     pub fn restart(&mut self, activity: &mut impl FnMut(StepActivity)) {
         self.apply_all_queued(activity);
+        self.apply_waiting_edits();
         for sounding in &mut self.sounding {
             if let Some(active) = sounding.take() {
                 activity(StepActivity::Release {
@@ -397,6 +474,9 @@ impl Sequencer {
         {
             if tick % BAR_TICKS as u64 == 0 {
                 self.apply_all_queued(activity);
+            }
+            for track in 0..MAX_TRACKS {
+                self.land_edit(track);
             }
             for (track, step) in self.step.iter().enumerate() {
                 let step = if self.playing_clip[track].is_some() {
@@ -608,6 +688,7 @@ mod tests {
             RollView {
                 playing: Some(0),
                 queued: Some(Queued::Clip(1)),
+                edit_waiting: false,
             }
         );
         harness.starts.clear();
@@ -671,7 +752,7 @@ mod tests {
             sequencer.shared().roll(2),
             RollView {
                 playing: Some(6),
-                queued: None,
+                ..RollView::default()
             }
         );
         // An empty slot can't be launched; a scene with it stops the roll.
@@ -690,13 +771,109 @@ mod tests {
             RollView {
                 playing: Some(7),
                 queued: Some(Queued::Stop),
+                edit_waiting: true,
             },
             RollView {
                 playing: None,
                 queued: Some(Queued::Clip(3)),
+                ..RollView::default()
             },
         ] {
             assert_eq!(RollView::decode(view.encode()), view);
         }
+    }
+
+    /// Chords of `beats` each, one note a chord: degrees 0, 1, 2...
+    fn chords(first: i16, beats: &[usize]) -> TrackNotes {
+        let mut start = 0;
+        let notes: Vec<NoteEvent> = beats
+            .iter()
+            .enumerate()
+            .map(|(index, beats)| {
+                let note = NoteEvent::new(start, beats * 4, first + index as i16, 100);
+                start += beats * 4;
+                note
+            })
+            .collect();
+        TrackNotes::from_notes(start, &notes)
+    }
+
+    fn chord_harness(clip: &TrackNotes) -> Harness {
+        let mut harness = Harness::new();
+        harness.sequencer.set_playing(false);
+        harness.sequencer.set_chord_lane(0, true);
+        harness.sequencer.set_clip(0, 0, Some(clip));
+        harness.sequencer.launch(0, 0);
+        harness.sequencer.set_playing(true);
+        harness
+    }
+
+    fn degrees(harness: &Harness) -> Vec<i16> {
+        harness.starts.iter().map(|(degree, _)| *degree).collect()
+    }
+
+    #[test]
+    fn a_chord_edit_lands_on_the_next_chord_and_keeps_its_place() {
+        let mut harness = chord_harness(&chords(0, &[4, 4, 4, 4]));
+        harness.run(STEP * 6);
+        // Mid-way through chord 0, every chord gets shorter.
+        harness
+            .sequencer
+            .set_clip(0, 0, Some(&chords(10, &[2, 2, 2, 2])));
+        assert!(harness.sequencer.shared().roll(0).edit_waiting);
+        harness.run(BAR - STEP * 6 - 10);
+        assert_eq!(degrees(&harness), [0], "chord 0 finishes first");
+        assert!(harness.ends.is_empty());
+        harness.run(BAR);
+        assert_eq!(degrees(&harness), [0, 11, 12], "then chords 1 and 2");
+        assert!(!harness.sequencer.shared().roll(0).edit_waiting);
+    }
+
+    #[test]
+    fn a_chord_edit_starts_again_if_its_place_is_gone() {
+        let mut harness = chord_harness(&chords(0, &[4, 4, 4, 4]));
+        harness.run(BAR * 2 + 10);
+        harness.sequencer.set_clip(0, 0, Some(&chords(10, &[4, 4])));
+        harness.run(BAR * 2);
+        assert_eq!(degrees(&harness), [0, 1, 2, 10, 11]);
+    }
+
+    #[test]
+    fn a_chord_edit_is_heard_from_the_start_after_reset() {
+        let mut harness = chord_harness(&chords(0, &[4, 4]));
+        harness.run(STEP);
+        harness.sequencer.set_clip(0, 0, Some(&chords(10, &[4, 4])));
+        harness.sequencer.restart(&mut |_| {});
+        assert!(!harness.sequencer.shared().roll(0).edit_waiting);
+        harness.starts.clear();
+        harness.run(BAR);
+        assert!(degrees(&harness).starts_with(&[10]));
+    }
+
+    #[test]
+    fn a_chord_clip_plays_past_64_steps() {
+        let mut harness = chord_harness(&chords(0, &[16, 16, 4]));
+        harness.run(BAR * 9 + 10);
+        assert_eq!(degrees(&harness), [0, 1, 2, 0]);
+    }
+
+    #[test]
+    fn a_held_chord_still_reaches_the_next_one_after_a_tempo_change() {
+        let mut harness = chord_harness(&chords(0, &[4, 4]));
+        harness.run(STEP * 8);
+        harness.sequencer.set_tempo(60.0);
+        // Half a bar is left, now at half speed: 16 of the old steps.
+        for _ in 0..STEP * 16 - 10 {
+            harness.sequencer.process_tick(None, &mut |activity| {
+                assert!(!matches!(activity, StepActivity::Release { .. }));
+            });
+        }
+        let mut released = 0;
+        for _ in 0..20 {
+            harness.sequencer.process_tick(None, &mut |activity| {
+                released += usize::from(matches!(activity, StepActivity::Release { .. }));
+            });
+        }
+        assert_eq!(released, 1);
     }
 }

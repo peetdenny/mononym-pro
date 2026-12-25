@@ -12,11 +12,14 @@ These were optional or "if cheap" in the specs. Check the code before treating t
  
 ## Next
 
+- **Chord pads, part 2:** edit chords (7, maj 7, 9, 11, 13), build your own sequences, save them to the list, and the Glass and Strings sounds. Approved; see the chord pads spec.
+- **Master reverb,** which would help the pads most: the output is mono and dry today.
 - **Undo** for clip, scene and track edits, so a stray delete during a jam is one keypress away from fixed.
 - **"Leave it playing"** as a scene choice, so a scene can change the drums without touching the bass. Wait until the kids ask for it.
 - **Launchpad Mini:** MIDI input (`midir`) into the same `PerformAction`s, LEDs from the engine's published state.
  
 - **Export for sharing:** convert a take to 16-bit WAV or MP3 so it's easy to send to family.
+- **Pulsing pads:** gate a chord with a k-of-n pattern.
 - **Accents:** a second k-of-n layer per Rhythm track that raises the level of matching hits.
 - **Render to piano roll:** copy a Euclidean pattern, or a full LCM cycle of several, into a piano roll as ordinary notes for hand editing.
 - **Polyrhythm mode:** a step length per track (×2, ×3/2, or fit n steps into one bar), on the same master clock.
