@@ -1,6 +1,6 @@
 # Mononym: chord pads
 
-Status: approved by Peet on 2026-12-25, with new parts starting on the next bar. **Part 1 (play ready-made sequences) is built.** Part 2 (make your own) isn't, and is marked below. Where this spec and the app differ, the app is right and this spec should be updated.
+Status: approved by Peet on 2026-12-25, with new parts starting on the next bar. Playing ready-made sequences and making your own are built. The Glass and Strings sounds aren't: they wait until Peet has heard Warm. Where this spec and the app differ, the app is right and this spec should be updated.
 
 ## Goal
 
@@ -30,15 +30,18 @@ All use the notes of C major and A minor, plus a few borrowed ones, so any two w
 | Blues | C7 (4 bars) F7 (2) C7 (2) G7 F7 C7 (2) |
 | Old canon | C G Am Em F C F G |
 
-**Part 2: Save clip to this list** adds your own sequence under its name. Your list belongs to the app, like the sample library, so it's there in every project. A clip holds its own copy, so changing the list never changes a project.
+**Save clip to this list** adds your own sequence and asks for its name. Right-click one of yours to rename or remove it; the ready-made ones always stay. Your list belongs to the app, like the sample library, so it's there in every project. A clip holds its own copy, so changing the list never changes a project.
 
-## Making your own (part 2)
+## Making your own
 
-The chords, their names and their notes are all in the code and the file format already. The controls aren't.
+Click a chord's card to select it. Its settings are in the row underneath.
 
-- **Add a chord:** seven big pads (C Dm Em F G Am B°) that all fit together, so a child can't pick a wrong one. **More** opens every root and kind.
+- **Add a chord:** seven big pads (C Dm Em F G Am B°) that all fit together, so a child can't pick a wrong one. Click to hear one, double-click to add it to the end. **More** adds any root and kind. A clip holds 8 chords.
 - **Kind:** Major, Minor, and under More: Diminished, Sus 2, Sus 4.
 - **Add:** 7, Maj 7, 9, 11 and 13 are switches. 7 and Maj 7 replace each other. The rest combine, and the chord's name and notes update as you click.
+- **A suspended chord already plays one of them:** 9 is off for Sus 2, and 11 for Sus 4.
+- **Length, order and Remove** are in the same row. The last chord can't be removed: deleting the clip does that.
+- **You hear what you change.** While the music is stopped, selecting or changing a chord plays it. While it's playing, the change is heard when that chord comes round.
 - **Two sevenths, because they sound very different.** C7 is bluesy and Cmaj7 is dreamy.
 - **11 on a major chord drops the 3rd.** The two clash badly otherwise. The card shows the notes actually played.
 
@@ -64,7 +67,7 @@ The sequences are written for 12 notes per octave, but new projects start in 19-
 
 The existing synth can't make a pad: it attacks in 4 ms, stops in 180 ms, and has no filter. This adds a pad voice with three slightly detuned oscillators, a low-pass filter, a slow attack and a release of about a second, so each chord melts into the next. Louder chords don't come from more notes: the level is scaled by the number playing.
 
-- **Three sounds:** Warm, then Glass and Strings in part 2. Until there's a choice, the view has no Sound menu.
+- **Three sounds:** Warm, then Glass and Strings later. Until there's a choice, the view has no Sound menu.
 - **Limit:** the output is mono and has no reverb, and reverb is much of what makes a pad sound big. This will sound warm but plain. A master reverb would be the best follow-up, and it would help everything else too.
 - **No samples in this version.** Samples don't loop, so they'd run out before a long chord ends.
 
@@ -79,12 +82,12 @@ The existing synth can't make a pad: it attacks in 4 ms, stops in 180 ms, and ha
 
 ## Chords view
 
-A new **Chords** tab between Rolls and Perform, with the clip strip and mix, the sequence as big cards with the playing one filling up in amber, and the sequence list. Part 2 adds the selected chord's settings and the chord pads between them.
+A new **Chords** tab between Rolls and Perform, with the clip strip and mix, the sequence as big cards with the playing one filling up in amber, the selected chord's settings, the chord pads, and the sequence list.
 
-- **An empty clip slot** goes straight to the sequence list, so choosing one is the first thing you do.
+- **An empty clip slot** shows only the pads and the list, so choosing something is the first thing you do.
 - **Click to hear, double-click to use,** as in the sample browser. Listening isn't recorded, as with samples. It plays over the music if the music is playing, and it waits a third of a second so a double-click doesn't set it off.
-- **Part 2: putting a sequence over chords you've changed** asks first, because there's no undo yet.
-- **A clip takes its sequence's name** unless you've named it yourself.
+- **Putting a sequence over chords that aren't in the list** asks first, because there's no undo yet.
+- **A clip takes its sequence's name** unless you've named it yourself. Change its chords and it goes by those instead.
 - **To make room for the tab,** the version label shows only the number, with the build on hover.
 
 ## Perform view
@@ -104,7 +107,8 @@ Chord spelling and names, voicing (range, movement, no muddy low notes), every r
 ## Build order
 
 1. **Play sequences (built):** the pad voice (Warm), voicing, tunings, the ready-made list, clips, scenes and Perform. The kids can use this on its own.
-2. **Make your own:** the chord editor, chord pads, your saved list, Glass and Strings.
+2. **Make your own (built):** the chord editor, chord pads and your saved list.
+3. **More sounds:** Glass and Strings, once Peet has heard Warm.
 
 ## Out of scope
 
