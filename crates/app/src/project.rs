@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 use mononym_engine::MAX_TRACKS;
 
 /// Version 7 added chord tracks.
-pub const PROJECT_VERSION: u32 = 7;
+pub const PROJECT_VERSION: u32 = 8;
 pub const PROJECT_FILE: &str = "project.ron";
 pub const RECOVERY_FILE: &str = "recovery.ron";
 pub const SAMPLES_DIR: &str = "samples";
@@ -395,8 +395,17 @@ impl RollClip {
 pub struct ChordTrack {
     pub name: String,
     pub colour: usize,
-    /// A pad sound id such as "warm".
+    /// A pad sound id such as "warm", or "sample" to play `sample`.
     pub sound: String,
+    /// The track's sample, by name in `Project::samples`. Kept while another
+    /// sound plays.
+    pub sample: Option<String>,
+    /// The pitch the sample was recorded at: a MIDI note, and how many cents
+    /// it's off by.
+    pub root_note: u8,
+    pub root_cents: f32,
+    /// Repeats the sample's middle for as long as a chord lasts.
+    pub hold: bool,
     /// [`CLIP_SLOTS`] slots, each empty or holding a sequence.
     pub clips: Vec<Option<ChordClip>>,
     /// The slot playing, or `None` for a silent track.
@@ -416,6 +425,10 @@ impl Default for ChordTrack {
             name: "Chords 1".to_string(),
             colour: 4,
             sound: "warm".to_string(),
+            sample: None,
+            root_note: DEFAULT_ROOT_NOTE,
+            root_cents: 0.0,
+            hold: false,
             clips: vec![None; CLIP_SLOTS],
             playing: None,
             scene_clips: default_scene_clips(),
@@ -552,6 +565,9 @@ impl Project {
         if self.version < 7 {
             self = migrate_v6_to_v7(self);
         }
+        if self.version < 8 {
+            self = migrate_v7_to_v8(self);
+        }
         self.version = PROJECT_VERSION;
         self
     }
@@ -628,6 +644,10 @@ impl Project {
                 *pick = pick.filter(|slot| *slot < CLIP_SLOTS);
             }
             track.level = (finite(f64::from(track.level), 0.8) as f32).clamp(0.0, 1.0);
+            track.root_note = track
+                .root_note
+                .clamp(*ROOT_NOTE_RANGE.start(), *ROOT_NOTE_RANGE.end());
+            track.root_cents = (finite(f64::from(track.root_cents), 0.0) as f32).clamp(-50.0, 50.0);
         }
         self.view.lanes_height =
             finite(f64::from(self.view.lanes_height), 200.0).clamp(70.0, 600.0) as f32;
@@ -724,6 +744,13 @@ fn migrate_v6_to_v7(mut project: Project) -> Project {
     if project.rolls.len() < MAX_TRACKS {
         project.chord_tracks = vec![ChordTrack::default()];
     }
+    project
+}
+
+/// Version 8 added samples to chord tracks. Older ones only played Warm,
+/// which the defaults for the new fields already describe; the bump keeps an
+/// older Mononym from quietly playing a sampled track as Warm.
+fn migrate_v7_to_v8(project: Project) -> Project {
     project
 }
 
@@ -1165,6 +1192,43 @@ mod tests {
         save_project(&mut project, &dir, &[], &[]).unwrap();
         assert_eq!(load_project(&dir).unwrap(), project);
         std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_version_7_chord_track_still_plays_warm() {
+        let text = "(version: 7, chord_tracks: [(sound: \"warm\", clips: [Some((chords: [(root: 5)]))], playing: Some(0))])";
+        let project = Project::from_ron(text).unwrap().migrated().validated();
+        assert_eq!(project.version, PROJECT_VERSION);
+        let track = &project.chord_tracks[0];
+        assert_eq!((track.sound.as_str(), &track.sample), ("warm", &None));
+        assert_eq!(track.clips[0].as_ref().unwrap().chords[0].root, 5);
+    }
+
+    #[test]
+    fn a_sampled_chord_track_round_trips_and_is_clamped() {
+        let mut project = Project {
+            chord_tracks: vec![ChordTrack {
+                sound: "sample".to_string(),
+                sample: Some("Aah".to_string()),
+                root_note: 57,
+                root_cents: -12.5,
+                hold: true,
+                ..ChordTrack::default()
+            }],
+            ..Project::default()
+        }
+        .validated();
+        let again = Project::from_ron(&project.to_ron())
+            .unwrap()
+            .migrated()
+            .validated();
+        assert_eq!(again.chord_tracks, project.chord_tracks);
+        assert_eq!(again.chord_tracks[0].root_cents, -12.5);
+        project.chord_tracks[0].root_note = 255;
+        project.chord_tracks[0].root_cents = f32::NAN;
+        let track = &project.validated().chord_tracks[0];
+        assert_eq!(track.root_note, *ROOT_NOTE_RANGE.end());
+        assert_eq!(track.root_cents, 0.0);
     }
 
     #[test]

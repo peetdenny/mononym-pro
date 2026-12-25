@@ -67,9 +67,8 @@ The sequences are written for 12 notes per octave, but new projects start in 19-
 
 The existing synth can't make a pad: it attacks in 4 ms, stops in 180 ms, and has no filter. This adds a pad voice with three slightly detuned oscillators, a low-pass filter, a slow attack and a release of about a second, so each chord melts into the next. Louder chords don't come from more notes: the level is scaled by the number playing.
 
-- **Three sounds:** Warm, then Glass and Strings later. Until there's a choice, the view has no Sound menu.
+- **Sounds:** Warm, or a sample (see the sampled chords spec). Glass and Strings come later.
 - **Limit:** the output is mono and has no reverb, and reverb is much of what makes a pad sound big. This will sound warm but plain. A master reverb would be the best follow-up, and it would help everything else too.
-- **No samples in this version.** Samples don't loop, so they'd run out before a long chord ends.
 
 ## Timing
 
@@ -108,7 +107,8 @@ Chord spelling and names, voicing (range, movement, no muddy low notes), every r
 
 1. **Play sequences (built):** the pad voice (Warm), voicing, tunings, the ready-made list, clips, scenes and Perform. The kids can use this on its own.
 2. **Make your own (built):** the chord editor, chord pads and your saved list.
-3. **More sounds:** Glass and Strings, once Peet has heard Warm.
+3. **Samples (built):** see the sampled chords spec.
+4. **More sounds:** Glass and Strings, once Peet has heard Warm.
 
 ## Out of scope
 

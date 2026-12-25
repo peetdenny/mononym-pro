@@ -4,8 +4,6 @@
 
 use mononym_core::tuning::Cents;
 
-use crate::command::{TrackNotes, pad_pitch};
-
 /// Voices shared by every roll: room for two dense 16-note chords on each
 /// of two rolls, or one ringing out while the next starts.
 const MAX_VOICES: usize = 64;
@@ -69,7 +67,7 @@ impl PadSound {
 /// Seconds a pad takes to fade in, and to fade out once released. The fade
 /// out is longer, so one chord melts into the next.
 const PAD_ATTACK_SECS: f32 = 0.30;
-const PAD_RELEASE_SECS: f32 = 1.0;
+pub(crate) const PAD_RELEASE_SECS: f32 = 1.0;
 /// How far the outer saws sit from the middle one, in cents.
 const PAD_DETUNE_CENTS: f64 = 6.0;
 const PAD_CUTOFF_HZ: f32 = 1100.0;
@@ -609,35 +607,6 @@ impl Synth {
     }
 }
 
-/// Renders a chord clip once through, with its fade out, for listening to
-/// it before it's used. Slow, so it never runs on the audio thread.
-pub fn render_clip(notes: &TrackNotes, sound: PadSound, bpm: f64, sample_rate: u32) -> Vec<f32> {
-    let rate = f64::from(sample_rate.max(1));
-    // A 16th note is a quarter of a beat.
-    let step = rate * 15.0 / bpm.clamp(20.0, 400.0);
-    let at = |steps: usize| (steps as f64 * step) as usize;
-    let mut starts: Vec<_> = notes.iter().collect();
-    starts.sort_by_key(|note| note.start);
-    let mut ends = starts.clone();
-    ends.sort_by_key(|note| note.end());
-    let mut starts = starts.into_iter().peekable();
-    let mut ends = ends.into_iter().peekable();
-    let length = at(notes.steps as usize) + (PAD_RELEASE_SECS * sample_rate as f32) as usize;
-    let mut synth = Synth::new(rate as f32);
-    (0..length)
-        .map(|frame| {
-            while let Some(note) = ends.next_if(|note| at(note.end()) <= frame) {
-                synth.note_off_degree(0, note.degree);
-            }
-            while let Some(note) = starts.next_if(|note| at(note.start as usize) <= frame) {
-                let pitch = pad_pitch(note.degree);
-                synth.pad_on(0, note.degree, pitch, note.gain(), sound);
-            }
-            synth.render_sample()
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -683,28 +652,6 @@ mod tests {
             assert!((next - last).abs() < 0.05, "jumped from {last} to {next}");
             last = next;
         }
-    }
-
-    #[test]
-    fn a_rendered_clip_plays_each_chord_and_fades_out() {
-        use crate::command::NoteEvent;
-        let clip = TrackNotes::from_notes(
-            32,
-            &[
-                NoteEvent::new(0, 16, 0, 100),
-                NoteEvent::new(16, 16, 800, 100),
-            ],
-        );
-        // Two bars at 120 BPM, then a second of fade.
-        let sound = render_clip(&clip, PadSound::Warm, 120.0, 8000);
-        assert_eq!(sound.len(), 5 * 8000);
-        let peak = |from: usize, to: usize| {
-            sound[from * 800..to * 800]
-                .iter()
-                .fold(0.0f32, |peak, sample| peak.max(sample.abs()))
-        };
-        assert!(peak(5, 15) > 0.05 && peak(25, 35) > 0.05);
-        assert!(peak(49, 50) < peak(25, 35) / 20.0);
     }
 
     #[test]

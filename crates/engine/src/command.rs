@@ -10,6 +10,7 @@ use std::sync::Arc;
 use mononym_core::euclid::MAX_EUCLID_TRACKS;
 use mononym_core::tuning::{Cents, TuningSystem};
 
+use crate::analysis::HoldLoop;
 use crate::recorder::Capture;
 use crate::samples::SampleData;
 use crate::synth::{PadSound, Waveform};
@@ -291,6 +292,21 @@ pub enum TrackVoice {
     /// [`pad_degree`]), and edits to its playing clip land on the next
     /// chord.
     Pad(PadSound),
+    /// A chord lane played with a sample recorded at `root`. With a `hold`
+    /// loop its notes last as long as the chord; without, they ring out.
+    /// Silent while `id` is `None`.
+    SamplePad {
+        id: Option<u16>,
+        root: Cents,
+        hold: Option<HoldLoop>,
+    },
+}
+
+impl TrackVoice {
+    /// Whether this plays a chord lane, with exact pitches.
+    pub fn is_chords(self) -> bool {
+        matches!(self, Self::Pad(_) | Self::SamplePad { .. })
+    }
 }
 
 /// Chord-lane degrees count eighths of a cent from C4.
