@@ -12,21 +12,25 @@ use mononym_core::tuning::{Cents, TuningSystem};
 
 use crate::recorder::Capture;
 use crate::samples::SampleData;
-use crate::synth::Waveform;
+use crate::synth::{PadSound, Waveform};
 
+/// The longest a roll clip gets in the editor, in 16th steps.
 pub const MAX_STEPS: usize = 64;
+/// The longest clip the sequencer plays: 8 chords of 4 bars each.
+pub const MAX_CLIP_STEPS: usize = 512;
 pub const MAX_VELOCITY: u8 = 127;
 /// Maximum number of tracks (piano rolls) the engine mixes.
 pub const MAX_TRACKS: usize = 8;
 /// Maximum Rhythm tracks.
 pub const MAX_RHYTHM: usize = MAX_EUCLID_TRACKS;
 
-/// A note on a track: a scale degree in the current tuning, a velocity, and a
-/// length in steps. A length of 1 fills its own step; longer notes sustain.
+/// A note on a track: a scale degree in the current tuning (or, on a chord
+/// lane, an exact pitch: see [`pad_degree`]), a velocity, and a length in
+/// steps. A length of 1 fills its own step; longer notes sustain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NoteEvent {
-    pub start: u8,
-    pub length: u8,
+    pub start: u16,
+    pub length: u16,
     pub degree: i16,
     pub velocity: u8,
 }
@@ -34,8 +38,8 @@ pub struct NoteEvent {
 impl NoteEvent {
     pub fn new(start: usize, length: usize, degree: i16, velocity: u8) -> Self {
         Self {
-            start: start as u8,
-            length: length.max(1) as u8,
+            start: start.min(u16::MAX as usize) as u16,
+            length: length.clamp(1, u16::MAX as usize) as u16,
             degree,
             velocity: velocity.min(MAX_VELOCITY),
         }
@@ -63,7 +67,7 @@ pub const MAX_NOTES: usize = 2048;
 /// already owns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TrackNotes {
-    pub steps: u8,
+    pub steps: u16,
     pub count: u16,
     pub notes: [NoteEvent; MAX_NOTES],
 }
@@ -71,14 +75,14 @@ pub struct TrackNotes {
 impl TrackNotes {
     pub fn empty(steps: usize) -> Self {
         Self {
-            steps: steps.clamp(1, MAX_STEPS) as u8,
+            steps: steps.clamp(1, MAX_CLIP_STEPS) as u16,
             count: 0,
             notes: [NoteEvent::new(0, 1, 0, 0); MAX_NOTES],
         }
     }
 
     pub fn from_notes(steps: usize, notes: &[NoteEvent]) -> Self {
-        let steps = steps.clamp(1, MAX_STEPS);
+        let steps = steps.clamp(1, MAX_CLIP_STEPS);
         let mut update = Self::empty(steps);
         // Notes past the end stay in the project but don't play.
         for &note in notes
@@ -87,7 +91,7 @@ impl TrackNotes {
             .take(MAX_NOTES)
         {
             // A note that runs past the end stops there, as drawn.
-            let room = (steps - note.start as usize).max(1) as u8;
+            let room = (steps - note.start as usize).max(1) as u16;
             update.notes[update.count as usize] = NoteEvent {
                 length: note.length.min(room),
                 ..note
@@ -283,6 +287,24 @@ pub enum TrackVoice {
         id: Option<u16>,
         root: Cents,
     },
+    /// A chord lane: soft held chords. Its notes carry exact pitches (see
+    /// [`pad_degree`]), and edits to its playing clip land on the next
+    /// chord.
+    Pad(PadSound),
+}
+
+/// Chord-lane degrees count eighths of a cent from C4.
+const PAD_UNITS_PER_CENT: f64 = 8.0;
+
+/// An exact pitch as a chord lane's note degree. Chords are tuned one by
+/// one, so their notes aren't always steps of the tuning.
+pub fn pad_degree(pitch: Cents) -> i16 {
+    ((pitch.0 - Cents::C4.0) * PAD_UNITS_PER_CENT).round() as i16
+}
+
+/// The pitch of a chord lane's note degree.
+pub fn pad_pitch(degree: i16) -> Cents {
+    Cents(Cents::C4.0 + f64::from(degree) / PAD_UNITS_PER_CENT)
 }
 
 impl Default for TrackVoice {
@@ -453,6 +475,14 @@ mod tests {
             .collect();
         let clip = TrackNotes::from_notes(64, &notes);
         assert_eq!(clip.iter().count(), notes.len());
+    }
+
+    #[test]
+    fn pad_degrees_hold_a_pitch_to_a_sixteenth_of_a_cent() {
+        for cents in [3600.0, 5432.1, 6000.0, 7600.06] {
+            let back = pad_pitch(pad_degree(Cents(cents)));
+            assert!((back.0 - cents).abs() <= 0.0625 + 1e-9);
+        }
     }
 
     #[test]

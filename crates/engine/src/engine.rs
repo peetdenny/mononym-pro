@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use crate::clock::Clock;
 use crate::command::{
     Command, Garbage, MAX_RHYTHM, MAX_TRACKS, RhythmUpdate, RollMix, SCENE_STOP, TrackNotes,
-    TrackVoice, TuningTable,
+    TrackVoice, TuningTable, pad_pitch,
 };
 use crate::master::PeakMeter;
 use crate::recorder::{self, Capture, Take};
@@ -529,6 +529,8 @@ impl AudioProcessor {
                 self.update_bus_targets();
             }
             Command::SetTrackVoice { track, voice } => {
+                self.sequencer
+                    .set_chord_lane(track as usize, matches!(voice, TrackVoice::Pad(_)));
                 // Notes already sounding finish on the voice they started on.
                 if let Some(slot) = self.voices.get_mut(track as usize) {
                     *slot = voice;
@@ -561,7 +563,7 @@ impl AudioProcessor {
             }
             Command::SetTuning(tuning) => {
                 self.tuning = tuning;
-                self.stop_notes();
+                self.release_rolls();
             }
             Command::SetSample { id, data } => {
                 if let Some(previous) = self.sampler.set_sample(id, data) {
@@ -647,6 +649,17 @@ impl AudioProcessor {
         }
     }
 
+    /// Releases roll notes, whose degrees mean new pitches in a new
+    /// tuning. Chords hold until the next one, which is in the new tuning.
+    fn release_rolls(&mut self) {
+        for (track, voice) in self.voices.iter().enumerate() {
+            if !matches!(voice, TrackVoice::Pad(_)) {
+                self.synth.release_source(track as u8);
+            }
+        }
+        self.sampler.release_rolls();
+    }
+
     fn stop_notes(&mut self) {
         self.synth.all_notes_off();
         self.sampler.release_rolls();
@@ -690,6 +703,9 @@ impl AudioProcessor {
                             );
                         }
                         TrackVoice::Sample { id: None, .. } => {}
+                        TrackVoice::Pad(sound) => {
+                            synth.pad_on(track as u8, degree, pad_pitch(degree), velocity, sound);
+                        }
                     }
                 }
                 StepActivity::Release { track, degree } => {
@@ -809,6 +825,7 @@ impl AudioProcessor {
 mod tests {
     use super::*;
     use crate::command::{NoteEvent, RhythmTrackParams};
+    use crate::synth::PadSound;
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::cell::Cell;
 
@@ -1315,5 +1332,78 @@ mod tests {
         harness.peak(6000);
         assert_eq!(rhythm.slot(0).and_then(|view| view.playing), Some(1));
         assert_eq!(rolls.roll(0).playing, Some(2));
+    }
+
+    /// Two bars of chords on lane 7: `low` then `high`, in pad degrees.
+    fn pad_clip(low: i16, high: i16) -> TrackNotes {
+        TrackNotes::from_notes(
+            32,
+            &[
+                NoteEvent::new(0, 16, low, 100),
+                NoteEvent::new(0, 16, low + 4000, 100),
+                NoteEvent::new(16, 16, high, 100),
+            ],
+        )
+    }
+
+    fn pad_lane(notes: TrackNotes) -> Vec<Command> {
+        let mut commands = vec![Command::SetTrackVoice {
+            track: 7,
+            voice: TrackVoice::Pad(PadSound::Warm),
+        }];
+        commands.extend(roll(7, notes));
+        commands
+    }
+
+    #[test]
+    fn a_chord_holds_through_a_tuning_change() {
+        let mut harness = Harness::new();
+        harness.send_all(pad_lane(pad_clip(0, 800)));
+        harness.send(Command::SetPlaying(true));
+        harness.peak(24_000);
+        harness.send(Command::SetTuning(TuningTable::new(
+            &TuningSystem::EqualTemperament {
+                divisions: 12,
+                reference_hz: 261.6,
+            },
+        )));
+        harness.peak(512);
+        assert_eq!(harness.processor.synth.held_voices(), 2);
+    }
+
+    #[test]
+    fn soloing_a_rhythm_track_silences_the_chords() {
+        let mut harness = Harness::new();
+        harness.send_all(pad_lane(pad_clip(0, 800)));
+        harness.send(Command::SetPlaying(true));
+        assert!(harness.peak(24_000) > 0.05);
+        let mut soloed = every_step(0, 1.0);
+        soloed.soloed = true;
+        harness.send_all(rhythm(&[(0, soloed)]));
+        harness.peak(1024);
+        assert_eq!(harness.peak(24_000), 0.0);
+    }
+
+    #[test]
+    fn chord_lanes_never_allocate_in_the_callback() {
+        let mut harness = Harness::new();
+        harness.send_all(pad_lane(pad_clip(0, 800)));
+        harness.send(Command::SetPlaying(true));
+        harness.peak(4096);
+        harness.send(Command::SetRollClip {
+            track: 7,
+            slot: 0,
+            notes: Some(Box::new(pad_clip(400, 1200))),
+        });
+        harness.send(Command::SetTempo { bpm: 300.0 });
+        harness.send(Command::StopRoll { track: 7 });
+        harness.send(Command::LaunchRollClip { track: 7, slot: 0 });
+        let mut buffer = vec![0.0f32; 512];
+        let events = heap_events_during(|| {
+            for _ in 0..200 {
+                harness.processor.process(&mut buffer);
+            }
+        });
+        assert_eq!(events, 0);
     }
 }
