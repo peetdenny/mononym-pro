@@ -1,6 +1,7 @@
 //! Mononym desktop shell: Rhythm view (rings, track rows, lanes), piano rolls
 //! and sample banks.
 
+mod chords;
 mod library;
 mod project;
 mod registry;
@@ -17,6 +18,7 @@ use eframe::egui;
 use egui::{Color32, RichText, Stroke};
 use egui_extras::{Column, Size, StripBuilder, TableBuilder};
 
+use chords::{ChordTrackState, chord_lane};
 use mononym_core::euclid::{self, EuclidTrack, MAX_EUCLID_TRACKS};
 use mononym_core::tuning::{Cents, TuningSystem};
 use mononym_engine::{
@@ -44,7 +46,13 @@ const SECONDARY: Color32 = Color32::from_rgb(0x97, 0xA0, 0xB2);
 const HINT: Color32 = Color32::from_rgb(0x5C, 0x66, 0x7A);
 const PLAYHEAD: Color32 = Color32::from_rgb(0xF2, 0xB8, 0x4B);
 /// The app version from Cargo.toml, and the commit it was built from.
-const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"), " · ", env!("MONONYM_BUILD"));
+const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
+const BUILD: &str = concat!(
+    "Mononym v",
+    env!("CARGO_PKG_VERSION"),
+    ", build ",
+    env!("MONONYM_BUILD")
+);
 const ERROR: Color32 = Color32::from_rgb(0xFF, 0x76, 0x76);
 const TRACK_COLORS: [Color32; 8] = [
     Color32::from_rgb(0x5A, 0xA9, 0xE6),
@@ -380,10 +388,11 @@ fn parse_note_name(text: &str) -> Option<u8> {
 /// The voice id a sampled roll saves as.
 const SAMPLE_VOICE_ID: &str = "sample";
 
-/// A MIDI note as a name, e.g. 60 is "C4" and 61 "C♯4".
+/// A MIDI note as a name, e.g. 60 is "C4" and 61 "C#4".
+/// The app's fonts have no ♯.
 fn note_name(note: u8) -> String {
     const NAMES: [&str; 12] = [
-        "C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B",
+        "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
     ];
     let octave = i32::from(note) / 12 - 1;
     format!("{}{octave}", NAMES[usize::from(note % 12)])
@@ -453,11 +462,13 @@ enum PerformAction {
     LaunchScene(usize),
 }
 
-/// A column of the Perform grid: a Rhythm track or a roll, by index.
+/// A column of the Perform grid: a Rhythm track, a roll or a chord track,
+/// by index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Lane {
     Rhythm(usize),
     Roll(usize),
+    Chords(usize),
 }
 
 /// What a rename box is renaming.
@@ -569,6 +580,13 @@ enum ClipIcon {
         steps: usize,
         notes: Vec<(usize, usize, i16)>,
     },
+    /// A chord clip: (start, beats, root) of each chord, the whole length in
+    /// beats, and the chords' names.
+    Chords {
+        bars: Vec<(u32, u32, u8)>,
+        beats: u32,
+        names: String,
+    },
 }
 
 /// One column of the Perform grid, read from a Rhythm track or a roll.
@@ -655,6 +673,28 @@ fn paint_clip_icon(
                         egui::vec2(width.min(inner.right() - x), 2.0),
                     ),
                     0.5,
+                    ink,
+                );
+            }
+            rect.right()
+        }
+        ClipIcon::Chords { bars, beats, .. } => {
+            // A block per chord: as wide as it's long, as tall as its root.
+            let rect = egui::Rect::from_min_size(
+                left - egui::vec2(0.0, radius),
+                egui::vec2(radius * 2.4, radius * 2.0),
+            );
+            let beats = (*beats).max(1) as f32;
+            for &(start, length, root) in bars {
+                let x = rect.left() + rect.width() * start as f32 / beats;
+                let width = (rect.width() * length as f32 / beats - 1.0).max(1.5);
+                let height = rect.height() * (0.35 + 0.65 * f32::from(root) / 11.0);
+                painter.rect_filled(
+                    egui::Rect::from_min_size(
+                        egui::pos2(x, rect.bottom() - height),
+                        egui::vec2(width, height),
+                    ),
+                    1.0,
                     ink,
                 );
             }
@@ -853,6 +893,8 @@ struct StripSlots {
     labels: [Option<String>; MAX_CLIPS],
     steps: [u32; MAX_CLIPS],
     selected: usize,
+    /// What clicking an empty slot does.
+    empty_hint: &'static str,
 }
 
 impl StripSlots {
@@ -863,6 +905,7 @@ impl StripSlots {
             }),
             steps: std::array::from_fn(|slot| track.clips[slot].map_or(1, |clip| clip.steps)),
             selected: track.selected,
+            empty_hint: "Click to make one",
         }
     }
 
@@ -875,6 +918,26 @@ impl StripSlots {
                 roll.clips[slot].as_ref().map_or(1, |clip| clip.steps)
             }),
             selected: roll.selected,
+            empty_hint: "Click to make one",
+        }
+    }
+
+    /// `position` is the playing clip's (step, steps), as it's sounding.
+    fn chords(
+        track: &ChordTrackState,
+        playing: Option<usize>,
+        position: Option<(usize, usize)>,
+    ) -> Self {
+        Self {
+            labels: std::array::from_fn(|slot| {
+                track.clips[slot].as_ref().map(|_| track.clip_label(slot))
+            }),
+            steps: std::array::from_fn(|slot| match position {
+                Some((_, steps)) if playing == Some(slot) => steps as u32,
+                _ => 1,
+            }),
+            selected: track.selected,
+            empty_hint: "Click to choose its chords",
         }
     }
 }
@@ -966,7 +1029,7 @@ fn clip_strip(
                     "Clip {}: {label}. Double-click to play it from the next bar",
                     slot + 1,
                 ),
-                None => format!("Clip {}: empty. Click to make one", slot + 1),
+                None => format!("Clip {}: empty. {}", slot + 1, track.empty_hint),
             };
             let response = response.on_hover_text(hover);
             if response.double_clicked() && clip.is_some() {
@@ -1229,6 +1292,7 @@ fn browser_file(
 enum View {
     Rhythm,
     Rolls,
+    Chords,
     /// The clip grid, for playing live.
     Perform,
 }
@@ -1270,6 +1334,9 @@ struct MononymApp {
     bpm: f64,
     tuning: Tuning,
     rolls: Vec<RollTrackState>,
+    chords: Vec<ChordTrackState>,
+    /// The ready-made sequence being listened to.
+    listening: Option<chords::Listening>,
     current_step: [Option<usize>; MAX_TRACKS],
     drag: Option<Drag>,
 
@@ -1371,6 +1438,10 @@ impl MononymApp {
                 RollTrackState::new("Roll 1", 0, Waveform::Sine, 2),
                 RollTrackState::new("Roll 2", 1, Waveform::Triangle, 1),
             ],
+            chords: vec![ChordTrackState::from_project(
+                &project::ChordTrack::default(),
+            )],
+            listening: None,
             current_step: [None; MAX_TRACKS],
             drag: None,
             library: library::LibrarySettings::default(),
@@ -1578,17 +1649,18 @@ impl MononymApp {
             }
 
             // Centre the Rhythm | Rolls switch in the bar.
-            let switch_width = 200.0;
+            let switch_width = 260.0;
             let target = ui.max_rect().center().x - switch_width / 2.0;
             let current = ui.cursor().left();
             ui.add_space((target - current).max(8.0));
             ui.selectable_value(&mut self.view, View::Rhythm, "Rhythm");
             ui.selectable_value(&mut self.view, View::Rolls, "Rolls");
+            ui.selectable_value(&mut self.view, View::Chords, "Chords");
             ui.selectable_value(&mut self.view, View::Perform, "Perform");
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(RichText::new(VERSION).color(HINT).monospace().size(10.0))
-                    .on_hover_text("Mononym version and build");
+                    .on_hover_text(BUILD);
                 ui.add_space(6.0);
                 let open = self.library.open;
                 if ui
@@ -1631,11 +1703,14 @@ impl MononymApp {
         }
     }
 
-    /// Sends every roll's mix: level, mute and solo.
+    /// Sends every roll's and chord track's mix: level, mute and solo.
     fn push_roll_mix(&mut self) {
         let mut mix = [RollMix::default(); MAX_TRACKS];
         for (entry, roll) in mix.iter_mut().zip(&self.rolls) {
             *entry = roll.mix();
+        }
+        for (index, track) in self.chords.iter().enumerate() {
+            mix[chord_lane(index)] = track.mix();
         }
         // Rolls that don't exist are silent, so they never count as soloed.
         if let Some(engine) = &mut self.engine
@@ -1667,8 +1742,8 @@ impl MononymApp {
         }
     }
 
-    /// Sends every roll's clips, voice and mix, and starts each roll's
-    /// launched clip (rolls past the last stop).
+    /// Sends every roll's and chord track's clips, voice and mix, and starts
+    /// each one's launched clip (lanes nothing uses stop).
     fn push_all_rolls(&mut self) {
         for track in 0..MAX_TRACKS {
             for slot in 0..MAX_CLIPS {
@@ -1692,6 +1767,7 @@ impl MononymApp {
                 }
             }
         }
+        self.push_all_chords();
         self.push_roll_mix();
     }
 
@@ -1721,6 +1797,7 @@ impl MononymApp {
         {
             self.status = Some(engine_error_message(&err));
         }
+        self.push_chord_clips();
     }
 
     fn roll_controls(&mut self, ui: &mut egui::Ui, track: usize) {
@@ -1755,35 +1832,14 @@ impl MononymApp {
                 beat_on,
             );
             ui.separator();
-            ui.label("Level");
-            mix_changed |= velocity_bar(ui, &mut self.rolls[track].level, color);
-            for solo in [false, true] {
-                let roll = &mut self.rolls[track];
-                let on = if solo { roll.soloed } else { roll.muted };
-                let button = egui::Button::new(
-                    RichText::new(if solo { "S" } else { "M" })
-                        .size(11.0)
-                        .color(if on { BG } else { TEXT }),
-                )
-                .fill(if on { PLAYHEAD } else { INPUT })
-                .min_size(egui::vec2(20.0, 20.0));
-                if ui
-                    .add(button)
-                    .on_hover_text(if solo {
-                        "Solo: only soloed rolls and tracks play"
-                    } else {
-                        "Mute"
-                    })
-                    .clicked()
-                {
-                    if solo {
-                        roll.soloed = !roll.soloed;
-                    } else {
-                        roll.muted = !roll.muted;
-                    }
-                    mix_changed = true;
-                }
-            }
+            let roll = &mut self.rolls[track];
+            mix_changed = mix_controls(
+                ui,
+                &mut roll.level,
+                &mut roll.muted,
+                &mut roll.soloed,
+                color,
+            );
         });
         ui.horizontal(|ui| {
             ui.label("Voice");
@@ -2408,6 +2464,8 @@ impl MononymApp {
                 .selected_roll
                 .filter(|index| *index < self.rolls.len())
                 .map(SampleTarget::Roll),
+            // Pads don't play samples.
+            View::Chords => None,
         }
     }
 
@@ -2509,6 +2567,7 @@ impl MononymApp {
                     "Select a track, then double-click a sample to use it"
                 }
                 View::Rolls => "Select a roll, then double-click a sample to use it",
+                View::Chords => "Chords don't use samples",
             })
             .color(SECONDARY),
         };
@@ -2640,19 +2699,20 @@ impl MononymApp {
                 self.browser_selected = Some(path.clone());
                 match self.browser_target() {
                     Some(target) => self.assign_sample(target, SamplePick::File(path)),
-                    None => {
-                        self.status = Some(
-                            match self.view {
-                                View::Rhythm | View::Perform => {
-                                    "Select a track first, then double-click the sample again."
-                                }
-                                View::Rolls => {
-                                    "Select a roll first, then double-click the sample again."
-                                }
+                    None => self.status = Some(
+                        match self.view {
+                            View::Rhythm | View::Perform => {
+                                "Select a track first, then double-click the sample again."
                             }
-                            .to_string(),
-                        )
-                    }
+                            View::Rolls => {
+                                "Select a roll first, then double-click the sample again."
+                            }
+                            View::Chords => {
+                                "Chords don’t use samples. Open Rhythm or Rolls to use this one."
+                            }
+                        }
+                        .to_string(),
+                    ),
                 }
             }
             Some(BrowserAction::Remove(index)) => self.remove_library_folder(index),
@@ -2667,6 +2727,8 @@ impl MononymApp {
             return;
         };
         let until = Instant::now() + Duration::from_secs_f32(data.seconds().max(0.0));
+        // Only one thing is listened to at a time.
+        self.listening = None;
         if let Some(engine) = &mut self.engine {
             match engine.preview(data) {
                 Ok(()) => self.audition = Some((pick, until)),
@@ -2864,6 +2926,30 @@ impl MononymApp {
                 self.engine.as_mut().map(|engine| engine.stop_roll(track))
             }
             PerformAction::LaunchClip {
+                lane: Lane::Chords(index),
+                slot,
+            } => {
+                let Some(track) = self.chords.get_mut(index) else {
+                    return;
+                };
+                if track.clips.get(slot).is_none_or(Option::is_none) {
+                    return;
+                }
+                track.launched = Some(slot);
+                self.engine
+                    .as_mut()
+                    .map(|engine| engine.launch_roll_clip(chord_lane(index), slot))
+            }
+            PerformAction::StopLane(Lane::Chords(index)) => {
+                let Some(track) = self.chords.get_mut(index) else {
+                    return;
+                };
+                track.launched = None;
+                self.engine
+                    .as_mut()
+                    .map(|engine| engine.stop_roll(chord_lane(index)))
+            }
+            PerformAction::LaunchClip {
                 lane: Lane::Rhythm(lane),
                 slot,
             } => {
@@ -2894,6 +2980,9 @@ impl MononymApp {
                 for roll in &mut self.rolls {
                     roll.launched = None;
                 }
+                for track in &mut self.chords {
+                    track.launched = None;
+                }
                 self.engine.as_mut().map(|engine| engine.stop_all_clips())
             }
             PerformAction::LaunchScene(scene) => {
@@ -2919,6 +3008,14 @@ impl MononymApp {
                         roll.selected = slot;
                     }
                     *entry = pick;
+                }
+                for (index, track) in self.chords.iter_mut().enumerate() {
+                    let pick = track.scene_pick(scene);
+                    track.launched = pick;
+                    if let Some(slot) = pick {
+                        track.selected = slot;
+                    }
+                    roll_picks[chord_lane(index)] = pick;
                 }
                 self.engine
                     .as_mut()
@@ -3099,14 +3196,17 @@ impl MononymApp {
         match lane {
             Lane::Rhythm(index) => self.clip_input(index, input),
             Lane::Roll(track) => self.roll_clip_input(track, input),
+            Lane::Chords(index) => self.chord_clip_input(index, input),
         }
     }
 
-    /// The lane's column in the Perform grid: Rhythm tracks, then rolls.
+    /// The lane's column in the Perform grid: Rhythm tracks, then
+    /// rolls, then chord tracks.
     fn column_of(&self, lane: Lane) -> usize {
         match lane {
             Lane::Rhythm(index) => index,
             Lane::Roll(track) => self.rhythm.len() + track,
+            Lane::Chords(index) => self.rhythm.len() + self.rolls.len() + index,
         }
     }
 
@@ -3114,6 +3214,7 @@ impl MononymApp {
         match lane {
             Lane::Rhythm(index) => self.rhythm.get(index).map(|track| track.name.clone()),
             Lane::Roll(track) => self.rolls.get(track).map(|_| format!("Roll {}", track + 1)),
+            Lane::Chords(index) => self.chords.get(index).map(|track| track.name.clone()),
         }
         .unwrap_or_default()
     }
@@ -3122,6 +3223,7 @@ impl MononymApp {
         match lane {
             Lane::Rhythm(index) => self.rhythm.get(index)?.clip_name(slot).map(str::to_string),
             Lane::Roll(track) => self.rolls.get(track)?.clip_name(slot).map(str::to_string),
+            Lane::Chords(index) => self.chords.get(index)?.clip_name(slot).map(str::to_string),
         }
     }
 
@@ -3132,6 +3234,10 @@ impl MononymApp {
                 .get_mut(index)
                 .map(|track| &mut track.clip_names),
             Lane::Roll(track) => self.rolls.get_mut(track).map(|roll| &mut roll.clip_names),
+            Lane::Chords(index) => self
+                .chords
+                .get_mut(index)
+                .map(|track| &mut track.clip_names),
         }
     }
 
@@ -3139,6 +3245,7 @@ impl MononymApp {
         match lane {
             Lane::Rhythm(index) => self.rhythm.get(index).map(|track| track.scenes_using(slot)),
             Lane::Roll(track) => self.rolls.get(track).map(|roll| roll.scenes_using(slot)),
+            Lane::Chords(index) => self.chords.get(index).map(|track| track.scenes_using(slot)),
         }
         .unwrap_or_default()
     }
@@ -3150,6 +3257,10 @@ impl MononymApp {
                 .get_mut(index)
                 .map(|track| &mut track.scene_clips),
             Lane::Roll(track) => self.rolls.get_mut(track).map(|roll| &mut roll.scene_clips),
+            Lane::Chords(index) => self
+                .chords
+                .get_mut(index)
+                .map(|track| &mut track.scene_clips),
         }
     }
 
@@ -3163,6 +3274,10 @@ impl MononymApp {
                     roll.delete_clip(slot);
                     self.push_roll_clip(track, slot);
                 }
+                return;
+            }
+            Lane::Chords(index) => {
+                self.delete_chord_clip(index, slot);
                 return;
             }
         };
@@ -3190,9 +3305,10 @@ impl MononymApp {
 
     /// Tracks audible right now (mute and solo applied).
     fn audible(&self, index: usize) -> bool {
-        // Solo is one group across Rhythm tracks and rolls.
+        // Solo is one group across Rhythm tracks, rolls and chords.
         let any_solo = self.rhythm.iter().any(|track| track.soloed)
-            || self.rolls.iter().any(|roll| roll.soloed);
+            || self.rolls.iter().any(|roll| roll.soloed)
+            || self.chords.iter().any(|track| track.soloed);
         let track = &self.rhythm[index];
         !track.muted && (!any_solo || track.soloed)
     }
@@ -4046,7 +4162,8 @@ impl MononymApp {
         }
     }
 
-    /// The Perform grid's columns: every Rhythm track, then every roll.
+    /// The Perform grid's columns: every Rhythm track, then every roll,
+    /// then every chord track.
     fn perform_columns(&self) -> Vec<PerformColumn> {
         let mut columns = Vec::new();
         for (index, track) in self.rhythm.iter().enumerate() {
@@ -4115,6 +4232,23 @@ impl MononymApp {
                 }),
             });
         }
+        for (index, track) in self.chords.iter().enumerate() {
+            let (playing, queued) = self.chord_lane_state(index);
+            columns.push(PerformColumn {
+                lane: Lane::Chords(index),
+                name: track.name.clone(),
+                colour: track.colour,
+                muted: track.muted,
+                soloed: track.soloed,
+                playing,
+                queued,
+                position: self.chord_position(index).map(|(_, _, position)| position),
+                picks: std::array::from_fn(|scene| track.scene_pick(scene)),
+                clips: std::array::from_fn(|slot| {
+                    Some((track.clip_label(slot), track.icon(slot)?))
+                }),
+            });
+        }
         columns
     }
 
@@ -4124,12 +4258,17 @@ impl MononymApp {
         let columns = self.perform_columns();
         let count = columns.len();
         let rhythm_count = self.rhythm.len();
-        // A little more room between the Rhythm tracks and the rolls.
-        let group_gap = if self.rolls.is_empty() || rhythm_count == 0 {
-            0.0
-        } else {
-            10.0
+        let chords_from = rhythm_count + self.rolls.len();
+        // A little more room between the Rhythm tracks, the rolls and the
+        // chords.
+        let gap_before = |index: usize| {
+            [rhythm_count, chords_from]
+                .into_iter()
+                .filter(|first| *first > 0 && *first <= index && *first < count)
+                .count() as f32
+                * 10.0
         };
+        let group_gap = gap_before(count.saturating_sub(1));
         let scene_width = 150.0;
         let scene_gap = 18.0;
         let header = 46.0;
@@ -4145,14 +4284,7 @@ impl MononymApp {
         let (area, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
         let left = area.left();
         let top = area.top();
-        let column_x = |index: usize| {
-            left + index as f32 * (column + gap)
-                + if index >= rhythm_count {
-                    group_gap
-                } else {
-                    0.0
-                }
-        };
+        let column_x = |index: usize| left + index as f32 * (column + gap) + gap_before(index);
         let scenes_left = left + count as f32 * (column + gap) + group_gap + scene_gap;
         let beat_on = !self.playing || self.engine_tick() / PPQ as u64 % 2 == 0;
         let scene_rect = |scene: usize| {
@@ -4378,7 +4510,12 @@ impl MononymApp {
                         if lit { BG.gamma_multiply(0.6) } else { color },
                     );
                 }
-                let response = response.on_hover_text(format!("{address}  {label}"));
+                let response = response.on_hover_text(match icon {
+                    ClipIcon::Chords { names, .. } if names != label => {
+                        format!("{address}  {label}: {names}")
+                    }
+                    _ => format!("{address}  {label}"),
+                });
                 if response.clicked() {
                     action = Some(PerformAction::LaunchClip { lane, slot });
                 }
@@ -4555,6 +4692,10 @@ impl MononymApp {
                     .rolls
                     .get(track)
                     .and_then(|roll| roll.clips.iter().position(Option::is_none)),
+                Lane::Chords(index) => self
+                    .chords
+                    .get(index)
+                    .and_then(|track| track.clips.iter().position(Option::is_none)),
             };
             if let Some(free) = free {
                 self.lane_clip_input(lane, ClipInput::Create(free));
@@ -4578,6 +4719,12 @@ impl MononymApp {
                 }
                 self.view = View::Rolls;
             }
+            Some((Lane::Chords(index), slot)) => {
+                if let Some(track) = self.chords.get_mut(index) {
+                    track.selected = slot;
+                }
+                self.view = View::Chords;
+            }
             None => {}
         }
         match scene_menu {
@@ -4599,12 +4746,15 @@ impl MononymApp {
                 for roll in &mut self.rolls {
                     roll.scene_clips[scene] = None;
                 }
+                for track in &mut self.chords {
+                    track.scene_clips[scene] = None;
+                }
             }
             None => {}
         }
     }
 
-    /// Mute or solo on a Rhythm track or a roll.
+    /// Mute or solo on any lane.
     fn toggle_mix(&mut self, lane: Lane, solo: bool) {
         match lane {
             Lane::Rhythm(index) => {
@@ -4627,6 +4777,16 @@ impl MononymApp {
                     self.push_roll_mix();
                 }
             }
+            Lane::Chords(index) => {
+                if let Some(track) = self.chords.get_mut(index) {
+                    if solo {
+                        track.soloed = !track.soloed;
+                    } else {
+                        track.muted = !track.muted;
+                    }
+                    self.push_roll_mix();
+                }
+            }
         }
     }
 
@@ -4638,6 +4798,9 @@ impl MononymApp {
         }
         for roll in &mut self.rolls {
             roll.save_scene(scene);
+        }
+        for track in &mut self.chords {
+            track.save_scene(scene);
         }
     }
 
@@ -4826,8 +4989,9 @@ impl MononymApp {
                                     .notes
                                     .iter()
                                     .map(|note| RollNote {
-                                        start: note.start,
-                                        length: note.length,
+                                        // Rolls end at step 64.
+                                        start: note.start.min(255) as u8,
+                                        length: note.length.min(255) as u8,
                                         degree: note.degree,
                                         velocity: note.velocity,
                                     })
@@ -4843,11 +5007,17 @@ impl MononymApp {
                     ..Roll::default()
                 })
                 .collect(),
+            chord_tracks: self
+                .chords
+                .iter()
+                .map(ChordTrackState::to_project)
+                .collect(),
             samples: self.registry.to_project(&self.samples_in_use()),
             view: ProjectView {
                 view: match self.view {
                     View::Rhythm => "rhythm",
                     View::Rolls => "rolls",
+                    View::Chords => "chords",
                     View::Perform => "perform",
                 }
                 .to_string(),
@@ -4970,8 +5140,15 @@ impl MononymApp {
                 }
             })
             .collect();
+        self.stop_listening();
+        self.chords = project
+            .chord_tracks
+            .iter()
+            .map(ChordTrackState::from_project)
+            .collect();
         self.view = match project.view.view.as_str() {
             "rolls" => View::Rolls,
+            "chords" => View::Chords,
             "perform" => View::Perform,
             _ => View::Rhythm,
         };
@@ -5560,6 +5737,7 @@ fn default_project() -> Project {
             ..Roll::default()
         },
     ];
+    project.chord_tracks = vec![project::ChordTrack::default()];
     project
 }
 
@@ -6439,6 +6617,37 @@ fn velocity_bar(ui: &mut egui::Ui, velocity: &mut f32, color: Color32) -> bool {
     changed
 }
 
+/// A roll's or chord track's level, mute and solo. Returns whether any
+/// changed.
+fn mix_controls(
+    ui: &mut egui::Ui,
+    level: &mut f32,
+    muted: &mut bool,
+    soloed: &mut bool,
+    color: Color32,
+) -> bool {
+    ui.label("Level");
+    let mut changed = velocity_bar(ui, level, color);
+    for (on, label, hint) in [
+        (muted, "M", "Mute"),
+        (soloed, "S", "Solo: only what's soloed plays"),
+    ] {
+        let button =
+            egui::Button::new(
+                RichText::new(label)
+                    .size(11.0)
+                    .color(if *on { BG } else { TEXT }),
+            )
+            .fill(if *on { PLAYHEAD } else { INPUT })
+            .min_size(egui::vec2(20.0, 20.0));
+        if ui.add(button).on_hover_text(hint).clicked() {
+            *on = !*on;
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// Strips the prefix shared by every sample in a bank, e.g.
 /// "30 Strings To Tape TOM 1501 F#0" -> "F#0".
 fn short_sample_names(names: &[String]) -> Vec<String> {
@@ -6499,6 +6708,8 @@ impl eframe::App for MononymApp {
             // Every sample menu has closed: the audition stops with it.
             self.stop_audition();
         }
+        self.settle_chord_edits();
+        self.poll_listening();
         if self.audition.is_some() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
@@ -6657,6 +6868,17 @@ impl eframe::App for MononymApp {
                     )
                     .show(ctx, |ui| {
                         self.rolls_view(ui);
+                    });
+            }
+            View::Chords => {
+                egui::CentralPanel::default()
+                    .frame(
+                        egui::Frame::new()
+                            .fill(BG)
+                            .inner_margin(egui::Margin::symmetric(12, 8)),
+                    )
+                    .show(ctx, |ui| {
+                        self.chords_view(ui);
                     });
             }
             View::Perform => {
@@ -7003,7 +7225,7 @@ mod roll_voice_tests {
     #[test]
     fn note_names_round_trip() {
         assert_eq!(note_name(60), "C4");
-        assert_eq!(note_name(61), "C♯4");
+        assert_eq!(note_name(61), "C#4");
         assert_eq!(note_name(57), "A3");
         assert_eq!(note_name(24), "C1");
         for note in project::ROOT_NOTE_RANGE {

@@ -56,9 +56,10 @@ impl Default for Chord {
     }
 }
 
-/// Root names, spelled the way chord charts usually do.
+/// Root names, spelled the way chord charts usually do. Flats and sharps
+/// are plain letters because the app's fonts have no ♭ or ♯.
 const ROOTS: [&str; 12] = [
-    "C", "D♭", "D", "E♭", "E", "F", "F♯", "G", "A♭", "A", "B♭", "B",
+    "C", "Db", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B",
 ];
 const LETTERS: [(char, i32); 7] = [
     ('C', 0),
@@ -112,7 +113,7 @@ impl Chord {
         let (kind, suspension) = match self.kind {
             ChordKind::Major => ("", ""),
             ChordKind::Minor => ("m", ""),
-            ChordKind::Diminished if self.seventh == Some(Seventh::Minor) => ("m", "♭5"),
+            ChordKind::Diminished if self.seventh == Some(Seventh::Minor) => ("m", "b5"),
             ChordKind::Diminished => ("°", ""),
             ChordKind::Sus2 => ("", "sus2"),
             ChordKind::Sus4 => ("", "sus4"),
@@ -195,7 +196,7 @@ impl Chord {
     }
 
     /// The names of the notes the chord sounds, spelled from its root: E
-    /// major is E G♯ B, not E A♭ B.
+    /// major is E G# B, not E Ab B.
     pub fn note_names(&self) -> Vec<String> {
         let root = ROOTS[usize::from(self.root % 12)];
         let letter = LETTERS
@@ -218,7 +219,7 @@ impl Chord {
                 let wanted = i32::from(self.root) + i32::from(interval);
                 // How far the natural note is from the one wanted, -6 to 5.
                 let accidental = (wanted - natural + 6).rem_euclid(12) - 6;
-                let sign = if accidental < 0 { "♭" } else { "♯" };
+                let sign = if accidental < 0 { "b" } else { "#" };
                 format!("{name}{}", sign.repeat(accidental.unsigned_abs() as usize))
             })
             .collect()
@@ -601,7 +602,7 @@ mod tests {
         for (chord, name) in [
             (C, "C"),
             (AM, "Am"),
-            (B_FLAT, "B♭"),
+            (B_FLAT, "Bb"),
             (C7, "C7"),
             (C_MAJ7, "Cmaj7"),
             (ninth(C), "Cadd9"),
@@ -609,7 +610,7 @@ mod tests {
             (ninth(F_MAJ7), "Fmaj9"),
             (AM.with_seventh(Seventh::Major), "Am(maj7)"),
             (b_dim, "B°"),
-            (b_dim.with_seventh(Seventh::Minor), "Bm7♭5"),
+            (b_dim.with_seventh(Seventh::Minor), "Bm7b5"),
             (
                 Chord::new(7, ChordKind::Sus4).with_seventh(Seventh::Minor),
                 "G7sus4",
@@ -636,12 +637,12 @@ mod tests {
 
     #[test]
     fn notes_are_spelled_from_the_root() {
-        assert_eq!(E.note_names(), ["E", "G♯", "B"]);
-        assert_eq!(B_FLAT.note_names(), ["B♭", "D", "F"]);
-        assert_eq!(C7.note_names(), ["C", "E", "G", "B♭"]);
+        assert_eq!(E.note_names(), ["E", "G#", "B"]);
+        assert_eq!(B_FLAT.note_names(), ["Bb", "D", "F"]);
+        assert_eq!(C7.note_names(), ["C", "E", "G", "Bb"]);
         assert_eq!(
             Chord::new(3, ChordKind::Minor).note_names(),
-            ["E♭", "G♭", "B♭"]
+            ["Eb", "Gb", "Bb"]
         );
     }
 

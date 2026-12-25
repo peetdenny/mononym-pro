@@ -8,11 +8,14 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use mononym_core::chord::{Chord, MAX_CHORDS};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-/// Version 2 added sampled roll voices (`Roll::sample` and `root_note`).
-pub const PROJECT_VERSION: u32 = 6;
+use mononym_engine::MAX_TRACKS;
+
+/// Version 7 added chord tracks.
+pub const PROJECT_VERSION: u32 = 7;
 pub const PROJECT_FILE: &str = "project.ron";
 pub const RECOVERY_FILE: &str = "recovery.ron";
 pub const SAMPLES_DIR: &str = "samples";
@@ -124,6 +127,7 @@ pub struct Project {
     /// [`CLIP_SLOTS`] scenes; scene n is clip slot n on every track.
     pub scenes: Vec<Scene>,
     pub rolls: Vec<Roll>,
+    pub chord_tracks: Vec<ChordTrack>,
     pub samples: Vec<ProjectSample>,
     pub view: ProjectView,
 }
@@ -140,6 +144,7 @@ impl Default for Project {
             rhythm_tracks: Vec::new(),
             scenes: vec![Scene::default(); CLIP_SLOTS],
             rolls: Vec::new(),
+            chord_tracks: Vec::new(),
             samples: Vec::new(),
             view: ProjectView::default(),
         }
@@ -384,6 +389,63 @@ impl RollClip {
     }
 }
 
+/// A chord track: its sound, its mix and up to [`CLIP_SLOTS`] sequences.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChordTrack {
+    pub name: String,
+    pub colour: usize,
+    /// A pad sound id such as "warm".
+    pub sound: String,
+    /// [`CLIP_SLOTS`] slots, each empty or holding a sequence.
+    pub clips: Vec<Option<ChordClip>>,
+    /// The slot playing, or `None` for a silent track.
+    pub playing: Option<usize>,
+    /// Entry n is this track's choice in scene n: a clip slot, or `None` to
+    /// stop. A slot that's still empty is kept: it's silent until it gets a
+    /// sequence.
+    pub scene_clips: Vec<Option<usize>>,
+    pub level: f32,
+    pub muted: bool,
+    pub soloed: bool,
+}
+
+impl Default for ChordTrack {
+    fn default() -> Self {
+        Self {
+            name: "Chords 1".to_string(),
+            colour: 4,
+            sound: "warm".to_string(),
+            clips: vec![None; CLIP_SLOTS],
+            playing: None,
+            scene_clips: default_scene_clips(),
+            level: 0.8,
+            muted: false,
+            soloed: false,
+        }
+    }
+}
+
+/// One chord sequence. It stores chords, not notes, so the app can arrange
+/// them for whatever tuning is chosen.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChordClip {
+    pub name: Option<String>,
+    pub chords: Vec<Chord>,
+}
+
+impl ChordClip {
+    fn clamped(mut self) -> Self {
+        self.name = self.name.as_deref().and_then(clean_name);
+        self.chords.truncate(MAX_CHORDS);
+        for chord in &mut self.chords {
+            *chord = chord.clamped();
+        }
+        self
+    }
+}
+
 /// C4, which is degree 0 of every built-in tuning.
 pub const DEFAULT_ROOT_NOTE: u8 = 60;
 /// Root notes run from C1 to C8.
@@ -487,6 +549,9 @@ impl Project {
         if self.version < 6 {
             self = migrate_v5_to_v6(self);
         }
+        if self.version < 7 {
+            self = migrate_v6_to_v7(self);
+        }
         self.version = PROJECT_VERSION;
         self
     }
@@ -542,6 +607,27 @@ impl Project {
                 *pick = pick.filter(|slot| clips.get(*slot).is_some_and(Option::is_some));
             }
             roll.level = (finite(f64::from(roll.level), 1.0) as f32).clamp(0.0, 1.0);
+        }
+        // Chord tracks and rolls share the engine's 8 roll lanes.
+        self.chord_tracks
+            .truncate(MAX_TRACKS.saturating_sub(self.rolls.len()));
+        for track in &mut self.chord_tracks {
+            track.clips.resize(CLIP_SLOTS, None);
+            for slot in &mut track.clips {
+                // A sequence with no chords is an empty slot.
+                *slot = slot
+                    .take()
+                    .map(ChordClip::clamped)
+                    .filter(|clip| !clip.chords.is_empty());
+            }
+            track.playing = track
+                .playing
+                .filter(|slot| track.clips.get(*slot).is_some_and(Option::is_some));
+            track.scene_clips.resize(CLIP_SLOTS, None);
+            for pick in &mut track.scene_clips {
+                *pick = pick.filter(|slot| *slot < CLIP_SLOTS);
+            }
+            track.level = (finite(f64::from(track.level), 0.8) as f32).clamp(0.0, 1.0);
         }
         self.view.lanes_height =
             finite(f64::from(self.view.lanes_height), 200.0).clamp(70.0, 600.0) as f32;
@@ -628,6 +714,15 @@ fn migrate_v5_to_v6(mut project: Project) -> Project {
         // The legacy fields are spent; reset them so a migrated project
         // equals the same project loaded back from version 6.
         roll.steps = Roll::default().steps;
+    }
+    project
+}
+
+/// Version 7 added chord tracks. An older project gets one with no
+/// sequences, so it sounds the same (if the rolls left a lane for it).
+fn migrate_v6_to_v7(mut project: Project) -> Project {
+    if project.rolls.len() < MAX_TRACKS {
+        project.chord_tracks = vec![ChordTrack::default()];
     }
     project
 }
@@ -871,6 +966,71 @@ mod tests {
             .migrated()
             .validated();
         assert_eq!(reopened.rolls[0].clips[0].as_ref().unwrap().notes, notes);
+    }
+
+    #[test]
+    fn a_version_6_project_gets_a_silent_chord_track() {
+        let mut project = example_project();
+        project.version = 6;
+        project.chord_tracks.clear();
+        let text = project.to_ron();
+        let opened = Project::from_ron(&text).unwrap().migrated().validated();
+        assert_eq!(opened.version, PROJECT_VERSION);
+        assert_eq!(opened.chord_tracks, vec![ChordTrack::default()]);
+        assert_eq!(opened.chord_tracks[0].playing, None);
+        assert!(opened.chord_tracks[0].clips.iter().all(Option::is_none));
+        assert_eq!(opened.rolls, project.rolls);
+    }
+
+    #[test]
+    fn chord_sequences_round_trip() {
+        let mut project = Project::default();
+        let mut track = ChordTrack::default();
+        for (slot, preset) in mononym_core::chord::PRESETS
+            .iter()
+            .take(CLIP_SLOTS)
+            .enumerate()
+        {
+            track.clips[slot] = Some(ChordClip {
+                name: Some(preset.name.to_string()),
+                chords: preset.chords.to_vec(),
+            });
+        }
+        track.playing = Some(1);
+        track.scene_clips[3] = Some(2);
+        project.chord_tracks.push(track);
+        let opened = Project::from_ron(&project.to_ron())
+            .unwrap()
+            .migrated()
+            .validated();
+        assert_eq!(opened, project);
+    }
+
+    #[test]
+    fn damaged_chord_tracks_are_cleaned_up() {
+        let text = "(version: 7, chord_tracks: [(playing: Some(1), level: 9.0, clips: [
+            Some((chords: [(root: 14, beats: 5), (kind: minor, seventh: Some(minor), beats: 200)])),
+            Some((chords: [])),
+        ], scene_clips: [Some(0), Some(99)])])";
+        let project = Project::from_ron(text).unwrap().migrated().validated();
+        let track = &project.chord_tracks[0];
+        let clip = track.clips[0].as_ref().unwrap();
+        assert_eq!(mononym_core::chord::sequence_names(&clip.chords), "D Cm7");
+        assert_eq!((clip.chords[0].beats, clip.chords[1].beats), (4, 16));
+        assert_eq!(track.clips[1], None);
+        assert_eq!((track.playing, track.level), (None, 1.0));
+        assert_eq!(track.scene_clips[..2], [Some(0), None]);
+        assert_eq!(track.clips.len(), CLIP_SLOTS);
+    }
+
+    #[test]
+    fn chord_tracks_leave_room_for_the_rolls() {
+        let project = Project {
+            rolls: vec![Roll::default(); 7],
+            chord_tracks: vec![ChordTrack::default(); 3],
+            ..Project::default()
+        };
+        assert_eq!(project.validated().chord_tracks.len(), 1);
     }
 
     fn temp_dir(tag: &str) -> PathBuf {
