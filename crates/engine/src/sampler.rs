@@ -2,9 +2,9 @@
 //! voices hold `Arc<SampleData>`, so triggering never allocates. Resampling is
 //! linear interpolation from the sample's rate to the output rate.
 //!
-//! Three kinds of voice share the pool: Rhythm hits (one-shot, scaled by
-//! their track's bus gain), roll notes (held until released, then faded out)
-//! and auditions (previews of a sample before it is chosen).
+//! Four kinds of voice share the pool: Rhythm hits (one-shot, scaled by
+//! their track's bus gain), roll notes and chord notes (held until released,
+//! then faded out) and auditions (previews of a sample before it is chosen).
 //!
 //! Nothing here frees memory: every `Arc` the sampler lets go of is handed
 //! to a `retire` callback, which the engine sends back to the UI thread.
@@ -13,16 +13,21 @@ use std::sync::Arc;
 
 use mononym_core::tuning::Cents;
 
+use crate::analysis::HoldLoop;
 use crate::command::MAX_SAMPLES;
 use crate::samples::SampleData;
 
 const MAX_SAMPLE_VOICES: usize = 64;
 /// Fade after a roll note ends, so a long sample never clicks off.
 pub const ROLL_RELEASE_SECS: f32 = 0.050;
+/// Fade after a chord ends, like a pad's, so it melts into the next one.
+pub const CHORD_RELEASE_SECS: f32 = 1.0;
 /// Fade when an audition is stopped or replaced.
 pub const PREVIEW_FADE_SECS: f32 = 0.005;
 /// Roll notes are chords: leave headroom for several at once.
 const ROLL_GAIN: f32 = 0.5;
+/// Chords hold up to six notes at once, for bars at a time.
+const CHORD_GAIN: f32 = 0.25;
 /// Auditions play at a Rhythm track's default level.
 const PREVIEW_GAIN: f32 = 0.8;
 /// How far a roll note may bend a sample: four octaves either way.
@@ -47,6 +52,8 @@ enum Owner {
     Rhythm(u8),
     /// A roll note, held until released.
     Roll { track: u8, degree: i16 },
+    /// A chord note, held until released.
+    Chord { track: u8, degree: i16 },
     /// An audition.
     Preview,
 }
@@ -59,6 +66,8 @@ struct Voice {
     step: f64,
     velocity: f32,
     owner: Owner,
+    /// The part that repeats until the voice has faded out.
+    hold: Option<HoldLoop>,
     age: u64,
     /// 1.0 while the voice plays, falling to 0.0 once it's released.
     fade: f32,
@@ -74,6 +83,7 @@ impl Voice {
             step: 1.0,
             velocity: 0.0,
             owner: Owner::Rhythm(0),
+            hold: None,
             age: 0,
             fade: 1.0,
             fade_step: 0.0,
@@ -89,6 +99,43 @@ impl Voice {
             self.fade_step = 1.0 / samples.max(1.0);
         }
     }
+}
+
+/// The sample's value `frames` in, between two stored frames.
+fn value_at(samples: &[f32], frames: f64) -> f32 {
+    let index = frames as usize;
+    let at = |index: usize| samples.get(index).copied().unwrap_or(0.0);
+    let current = at(index);
+    current + (at(index + 1) - current) * (frames - index as f64) as f32
+}
+
+/// The value while holding: near the loop's end, the sound blends into the
+/// part before its start.
+fn held_value(samples: &[f32], position: f64, hold: &HoldLoop) -> f32 {
+    let value = value_at(samples, position);
+    let left = f64::from(hold.end) - position;
+    if left >= f64::from(hold.blend) {
+        return value;
+    }
+    let fade_in = 1.0 - (left / f64::from(hold.blend)) as f32;
+    let fade_out = 1.0 - fade_in;
+    let earlier = value_at(samples, position - f64::from(hold.end - hold.start));
+    // Two alike sounds add up in full, two unlike ones by power.
+    let level =
+        fade_in * fade_in + fade_out * fade_out + 2.0 * fade_in * fade_out * hold.match_quality;
+    (value * fade_out + earlier * fade_in) / level.max(0.25).sqrt()
+}
+
+/// A chord note for [`Sampler::chord_on`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ChordNote {
+    pub track: u8,
+    pub degree: i16,
+    pub id: u16,
+    pub rate: f64,
+    pub velocity: f32,
+    /// The part to repeat, or `None` to play the sample once.
+    pub hold: Option<HoldLoop>,
 }
 
 /// One rendered frame, split so an audition can be heard but not recorded.
@@ -163,11 +210,39 @@ impl Sampler {
         }
     }
 
-    /// Ends a roll note with a short fade.
+    /// Starts a chord note, held until [`Self::note_off`].
+    pub fn chord_on(&mut self, note: ChordNote, retire: &mut impl FnMut(Arc<SampleData>)) {
+        let Some(data) = self.sample(note.id).cloned() else {
+            return;
+        };
+        let hold = note.hold.filter(|hold| hold.fits(data.len()));
+        let owner = Owner::Chord {
+            track: note.track,
+            degree: note.degree,
+        };
+        if let Some(index) = self.start(owner, data, note.rate, note.velocity, retire) {
+            self.voices[index].hold = hold;
+        }
+    }
+
+    /// Ends a roll or chord note with a fade.
     pub fn note_off(&mut self, track: u8, degree: i16) {
-        let samples = ROLL_RELEASE_SECS * self.sample_rate;
+        let roll = ROLL_RELEASE_SECS * self.sample_rate;
+        let chord = CHORD_RELEASE_SECS * self.sample_rate;
         for voice in &mut self.voices {
             if voice.owner == (Owner::Roll { track, degree }) {
+                voice.release(roll);
+            } else if voice.owner == (Owner::Chord { track, degree }) {
+                voice.release(chord);
+            }
+        }
+    }
+
+    /// Ends every chord note (on Stop).
+    pub fn release_chords(&mut self) {
+        let samples = CHORD_RELEASE_SECS * self.sample_rate;
+        for voice in &mut self.voices {
+            if matches!(voice.owner, Owner::Chord { .. }) {
                 voice.release(samples);
             }
         }
@@ -201,7 +276,7 @@ impl Sampler {
     }
 
     /// Puts a sample on a voice: a free one, else the oldest one already
-    /// fading, else the oldest.
+    /// fading, else the oldest. Returns which.
     fn start(
         &mut self,
         owner: Owner,
@@ -209,10 +284,10 @@ impl Sampler {
         rate: f64,
         velocity: f32,
         retire: &mut impl FnMut(Arc<SampleData>),
-    ) {
+    ) -> Option<usize> {
         if data.is_empty() {
             retire(data);
-            return;
+            return None;
         }
         self.age = self.age.wrapping_add(1);
         let oldest = |releasing_only: bool| {
@@ -235,12 +310,14 @@ impl Sampler {
         voice.position = 0.0;
         voice.velocity = velocity.clamp(0.0, 1.0);
         voice.owner = owner;
+        voice.hold = None;
         voice.age = self.age;
         voice.fade = 1.0;
         voice.fade_step = 0.0;
         if let Some(previous) = voice.data.replace(data) {
             retire(previous);
         }
+        Some(index)
     }
 
     /// Drops every voice on a Rhythm bus (after its mute fade has completed).
@@ -275,10 +352,11 @@ impl Sampler {
                 }
                 continue;
             }
-            let fraction = (voice.position - index as f64) as f32;
-            let current = data.samples[index];
-            let next = data.samples.get(index + 1).copied().unwrap_or(0.0);
-            let value = (current + (next - current) * fraction) * voice.velocity * voice.fade;
+            let value = match &voice.hold {
+                Some(hold) => held_value(&data.samples, voice.position, hold),
+                None => value_at(&data.samples, voice.position),
+            };
+            let value = value * voice.velocity * voice.fade;
             match voice.owner {
                 Owner::Rhythm(bus) => {
                     let gain = bus_gains.get(bus as usize).copied().unwrap_or(1.0);
@@ -288,9 +366,20 @@ impl Sampler {
                     let gain = roll_gains.get(track as usize).copied().unwrap_or(1.0);
                     frame.mix += value * ROLL_GAIN * gain;
                 }
+                Owner::Chord { track, .. } => {
+                    let gain = roll_gains.get(track as usize).copied().unwrap_or(1.0);
+                    frame.mix += value * CHORD_GAIN * gain;
+                }
                 Owner::Preview => frame.preview += value,
             }
             voice.position += voice.step;
+            if let Some(hold) = &voice.hold {
+                let end = f64::from(hold.end);
+                if voice.position >= end {
+                    let length = f64::from(hold.end - hold.start);
+                    voice.position = f64::from(hold.start) + (voice.position - end) % length;
+                }
+            }
             if voice.fade_step > 0.0 {
                 voice.fade = (voice.fade - voice.fade_step).max(0.0);
             }
@@ -324,6 +413,82 @@ mod tests {
             sample_rate: rate,
             source: None,
         })
+    }
+
+    fn chord(hold: Option<HoldLoop>, rate: f64) -> ChordNote {
+        ChordNote {
+            track: 7,
+            degree: 0,
+            id: 0,
+            rate,
+            velocity: 1.0,
+            hold,
+        }
+    }
+
+    #[test]
+    fn a_held_chord_outlasts_its_sample_without_a_jump() {
+        use crate::analysis::{analyse, tests};
+        // Half a second of sound, held for four, at every size of shift.
+        let data = tests::data(44_100, 0.5, |time| tests::tone(220.0, time));
+        let hold = analyse(&data).hold;
+        assert!(hold.is_some());
+        for rate in [0.25, 0.8, 1.0, 1.7, 4.0] {
+            let mut sampler = sampler_with(Arc::new(data.clone()));
+            sampler.chord_on(chord(hold, rate), &mut |_| {});
+            let sound: Vec<f32> = (0..4 * 48_000)
+                .map(|_| sampler.render_frame(&[], &[], &mut |_| {}).mix)
+                .collect();
+            let peaks: Vec<f32> = sound
+                .chunks(2400)
+                .map(|part| {
+                    part.iter()
+                        .fold(0.0, |peak: f32, value| peak.max(value.abs()))
+                })
+                .collect();
+            let (low, high) = peaks.iter().fold((f32::MAX, 0.0f32), |(low, high), peak| {
+                (low.min(*peak), high.max(*peak))
+            });
+            assert!(
+                low > high * 0.8,
+                "level stays even at {rate}: {low}..{high}"
+            );
+            let step = |part: &[f32]| {
+                part.windows(2)
+                    .fold(0.0f32, |most, pair| most.max((pair[1] - pair[0]).abs()))
+            };
+            // The first tenth of a second is before any repeat.
+            assert!(
+                step(&sound) < step(&sound[..4800]) * 1.2,
+                "a click at {rate}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_chord_fades_slowly_and_without_hold_rings_out() {
+        let mut sampler = sampler_with(sample(&vec![0.8; 4 * 48_000], 48_000));
+        let peak = |sampler: &mut Sampler, frames: usize| {
+            (0..frames)
+                .map(|_| sampler.render_frame(&[], &[], &mut |_| {}).mix.abs())
+                .fold(0.0, f32::max)
+        };
+        sampler.chord_on(chord(None, 1.0), &mut |_| {});
+        let held = peak(&mut sampler, 480);
+        // A tuning change ends roll notes, not chords.
+        sampler.release_rolls();
+        peak(&mut sampler, 4800);
+        assert_eq!(peak(&mut sampler, 480), held);
+        sampler.note_off(7, 0);
+        peak(&mut sampler, 24_000);
+        let halfway = peak(&mut sampler, 1);
+        assert!((halfway - held / 2.0).abs() < 0.01);
+        peak(&mut sampler, 24_100);
+        assert!(sampler.is_idle());
+
+        sampler.chord_on(chord(None, 4.0), &mut |_| {});
+        peak(&mut sampler, 48_010);
+        assert!(sampler.is_idle(), "played once");
     }
 
     fn sampler_with(data: Arc<SampleData>) -> Sampler {

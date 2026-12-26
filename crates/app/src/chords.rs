@@ -7,7 +7,7 @@ use mononym_core::chord::{
     CHORD_BEATS, Chord, ChordKind, Extra, FAMILY, KINDS, MAX_CHORDS, PRESETS, ROOTS, VoicedNote,
     pitch, sequence_beats, sequence_names, voice,
 };
-use mononym_engine::{PadSound, pad_degree, render_clip};
+use mononym_engine::{ClipSound, HoldLoop, PadSound, analyse, pad_degree, render_clip};
 
 use super::*;
 use crate::sequences::Sequence;
@@ -89,7 +89,19 @@ fn length_label(beats: u32) -> String {
 pub struct ChordTrackState {
     pub name: String,
     pub colour: usize,
+    /// The sound, unless `sampled`. Both are kept, so switching back and
+    /// forth loses neither.
     pub sound: PadSound,
+    pub sampled: bool,
+    pub sample: Option<String>,
+    /// The pitch the sample was recorded at: a MIDI note, and how many cents
+    /// it's off by.
+    pub root_note: u8,
+    pub root_cents: f32,
+    /// Repeats the sample's middle for as long as a chord lasts.
+    pub hold: bool,
+    /// The part of a sample to repeat, with the audio it was worked out for.
+    hold_loop: Option<(Arc<Vec<f32>>, Option<HoldLoop>)>,
     /// The track's sequences; the view shows `selected`.
     pub clips: [Option<Vec<Chord>>; MAX_CLIPS],
     pub clip_names: [Option<String>; MAX_CLIPS],
@@ -115,6 +127,12 @@ impl ChordTrackState {
             name: track.name.clone(),
             colour: track.colour,
             sound: sound_from_id(&track.sound),
+            sampled: track.sound == SAMPLE_VOICE_ID,
+            sample: track.sample.clone(),
+            root_note: track.root_note,
+            root_cents: track.root_cents,
+            hold: track.hold,
+            hold_loop: None,
             clips: std::array::from_fn(|slot| clip(slot).map(|clip| clip.chords.clone())),
             clip_names: std::array::from_fn(|slot| clip(slot).and_then(|clip| clip.name.clone())),
             selected: track.playing.unwrap_or(0),
@@ -134,7 +152,15 @@ impl ChordTrackState {
         project::ChordTrack {
             name: self.name.clone(),
             colour: self.colour,
-            sound: sound_id(self.sound),
+            sound: if self.sampled {
+                SAMPLE_VOICE_ID.to_string()
+            } else {
+                sound_id(self.sound)
+            },
+            sample: self.sample.clone(),
+            root_note: self.root_note,
+            root_cents: self.root_cents,
+            hold: self.hold,
             clips: self
                 .clips
                 .iter()
@@ -151,6 +177,70 @@ impl ChordTrackState {
             level: self.level,
             muted: self.muted,
             soloed: self.soloed,
+        }
+    }
+
+    /// The sample's root as an exact pitch.
+    fn root(&self) -> Cents {
+        Cents::from_midi_note(f64::from(self.root_note) + f64::from(self.root_cents) / 100.0)
+    }
+
+    /// Sets the root to a pitch: the nearest note and the cents left over.
+    fn set_root(&mut self, pitch: Cents) {
+        let (low, high) = project::ROOT_NOTE_RANGE.into_inner();
+        let note = pitch
+            .midi_note()
+            .round()
+            .clamp(f64::from(low), f64::from(high));
+        self.root_note = note as u8;
+        let cents = pitch.0 - Cents::from_midi_note(note).0;
+        self.root_cents = cents.clamp(-50.0, 50.0).round() as f32;
+    }
+
+    /// What the engine plays the track with. A track set to Sample with
+    /// none chosen yet stays on its pad, so it doesn't fall silent.
+    fn voice(&mut self, registry: &SampleRegistry) -> TrackVoice {
+        let Some(name) = self.sample.as_deref().filter(|_| self.sampled) else {
+            return TrackVoice::Pad(self.sound);
+        };
+        let data = registry.get(name).and_then(|entry| entry.data.as_ref());
+        TrackVoice::SamplePad {
+            id: registry.playable_id(name),
+            root: self.root(),
+            hold: data.and_then(|data| self.hold_loop(data)),
+        }
+    }
+
+    /// The same sound for a clip that's only being listened to.
+    fn clip_sound(&mut self, registry: &SampleRegistry) -> ClipSound {
+        let data = self
+            .sample
+            .as_deref()
+            .filter(|_| self.sampled)
+            .and_then(|name| registry.get(name)?.data.as_ref());
+        match data {
+            Some(data) => ClipSound::Sample {
+                data: Arc::clone(data),
+                root: self.root(),
+                hold: self.hold_loop(data),
+            },
+            None => ClipSound::Pad(self.sound),
+        }
+    }
+
+    /// The part of the sample to repeat, if Hold is on. Working it out takes
+    /// a moment, so it's kept.
+    fn hold_loop(&mut self, data: &SampleData) -> Option<HoldLoop> {
+        if !self.hold {
+            return None;
+        }
+        match &self.hold_loop {
+            Some((samples, hold)) if Arc::ptr_eq(samples, &data.samples) => *hold,
+            _ => {
+                let hold = analyse(data).hold;
+                self.hold_loop = Some((Arc::clone(&data.samples), hold));
+                hold
+            }
         }
     }
 
@@ -337,17 +427,48 @@ impl MononymApp {
         }
     }
 
+    pub(super) fn push_chord_voice(&mut self, index: usize) {
+        let Some(track) = self.chords.get_mut(index) else {
+            return;
+        };
+        let voice = track.voice(&self.registry);
+        if let Some(engine) = &mut self.engine
+            && let Err(err) = engine.set_track_voice(chord_lane(index), voice)
+        {
+            self.status = Some(engine_error_message(&err));
+        }
+    }
+
+    /// Gives a chord track a sample and starts playing it, with its root and
+    /// Hold set to suit it.
+    pub(super) fn set_chord_sample(&mut self, index: usize, name: Option<String>) {
+        let Some(track) = self.chords.get_mut(index) else {
+            return;
+        };
+        track.sampled |= name.is_some();
+        let data = name
+            .as_deref()
+            .and_then(|name| self.registry.get(name)?.data.clone());
+        if let Some(data) = data {
+            let analysis = analyse(&data);
+            track.hold = analysis.steady && analysis.hold.is_some();
+            track.hold_loop = Some((Arc::clone(&data.samples), analysis.hold));
+            track.set_root(analysis.pitch.unwrap_or(Cents::C4));
+            self.status = analysis.pitch.is_none().then(|| {
+                "Couldn’t hear a clear note in that sample, so its root is set to C4. If the chords sound out of tune, change Root."
+                    .to_string()
+            });
+        }
+        track.sample = name;
+        self.push_chord_voice(index);
+    }
+
     /// Sends every chord track's sound and clips, and starts what each one
     /// has launched.
     pub(super) fn push_all_chords(&mut self) {
         for index in 0..self.chords.len() {
             self.chords[index].heard = None;
-            let sound = self.chords[index].sound;
-            if let Some(engine) = &mut self.engine
-                && let Err(err) = engine.set_track_voice(chord_lane(index), TrackVoice::Pad(sound))
-            {
-                self.status = Some(engine_error_message(&err));
-            }
+            self.push_chord_voice(index);
         }
         self.push_chord_clips();
         for index in 0..self.chords.len() {
@@ -565,15 +686,17 @@ impl MononymApp {
         let notes = Box::new(notes);
         let sound = self
             .chords
-            .first()
-            .map_or(PadSound::default(), |track| track.sound);
+            .first_mut()
+            .map_or(ClipSound::Pad(PadSound::default()), |track| {
+                track.clip_sound(&self.registry)
+            });
         let (sender, rendering) = channel();
         let ctx = self.egui_ctx.clone();
         // Off the UI thread: a slow twelve bars takes a moment to make.
         let spawned = std::thread::Builder::new()
             .name("mononym-chord-listen".to_string())
             .spawn(move || {
-                let _ = sender.send(render_clip(&notes, sound, bpm, rate));
+                let _ = sender.send(render_clip(&notes, &sound, bpm, rate));
                 ctx.request_repaint();
             });
         match spawned {
@@ -653,11 +776,16 @@ impl MononymApp {
 
     pub(super) fn chords_view(&mut self, ui: &mut egui::Ui) {
         ui.add_space(4.0);
+        let area = ui.available_rect_before_wrap();
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 for index in 0..self.chords.len() {
                     self.chord_controls(ui, index);
+                    if self.chords[index].sampled {
+                        ui.add_space(4.0);
+                        self.chord_sample_controls(ui, index);
+                    }
                     ui.add_space(8.0);
                     self.chord_cards(ui, index);
                     ui.add_space(4.0);
@@ -674,6 +802,109 @@ impl MononymApp {
                         .size(12.0),
                 );
             });
+        if !self.chords.is_empty() {
+            self.chord_sample_drop(ui, area);
+        }
+    }
+
+    /// A sample dropped anywhere on the view becomes the track's sound.
+    fn chord_sample_drop(&mut self, ui: &egui::Ui, area: egui::Rect) {
+        let Some(dragged) = egui::DragAndDrop::payload::<PathBuf>(ui.ctx()) else {
+            return;
+        };
+        if !ui.rect_contains_pointer(area) {
+            return;
+        }
+        let color = track_color(self.chords[0].colour);
+        ui.painter().rect_stroke(
+            area.expand(4.0),
+            6.0,
+            Stroke::new(1.5_f32, color),
+            egui::StrokeKind::Inside,
+        );
+        if ui.input(|input| input.pointer.any_released()) {
+            egui::DragAndDrop::clear_payload(ui.ctx());
+            self.assign_sample(
+                SampleTarget::Chords(0),
+                SamplePick::File((*dragged).clone()),
+            );
+        }
+    }
+
+    /// The sample a chord track plays, the pitch it was recorded at, and
+    /// whether it holds.
+    fn chord_sample_controls(&mut self, ui: &mut egui::Ui, index: usize) {
+        let items = self.sample_menu_items();
+        let current = self.chords[index].sample.clone();
+        let label = current.as_deref().map(|name| self.sample_label(name));
+        ui.horizontal(|ui| {
+            ui.label("Sample");
+            let outcome = sample_menu(
+                ui,
+                ("chord_sample", index),
+                160.0,
+                current.as_deref(),
+                label.as_deref(),
+                &items,
+            );
+            self.sample_menu_open |= outcome.open;
+            if let Some(choice) = outcome.audition {
+                self.toggle_audition(choice);
+            }
+            if let Some(choice) = outcome.pick {
+                self.assign_sample(SampleTarget::Chords(index), choice);
+            }
+            if current.is_none() {
+                ui.label(
+                    RichText::new("Choose a sample here or in the Samples panel. Warm plays until you do.")
+                        .color(SECONDARY)
+                        .size(12.0),
+                );
+                return;
+            }
+            let track = &mut self.chords[index];
+            let color = track_color(track.colour);
+            let mut changed = false;
+            ui.label("Root");
+            changed |= number_field(
+                ui,
+                egui::DragValue::new(&mut track.root_note)
+                    .range(project::ROOT_NOTE_RANGE)
+                    .speed(0.1)
+                    .custom_formatter(|value, _| note_name(value as u8))
+                    .custom_parser(|text| parse_note_name(text).map(f64::from)),
+            )
+            .on_hover_text("The note the sample plays at its own speed. Mononym listens for it when you choose a sample")
+            .changed();
+            changed |= number_field(
+                ui,
+                egui::DragValue::new(&mut track.root_cents)
+                    .range(-50.0..=50.0)
+                    .speed(0.2)
+                    .custom_formatter(|value, _| format!("{:+.0}¢", value + 0.0))
+                    .custom_parser(|text| text.trim().trim_end_matches('¢').trim().parse().ok()),
+            )
+            .on_hover_text("How far the sample is from that note")
+            .changed();
+            let hold = egui::Button::new(RichText::new("Hold").color(if track.hold {
+                BG
+            } else {
+                TEXT
+            }))
+            .fill(if track.hold { color } else { INPUT })
+            .min_size(egui::vec2(26.0, 22.0));
+            if ui
+                .add(hold)
+                .on_hover_text("On: the middle of the sample repeats until the chord ends. Off: it plays once and rings out")
+                .clicked()
+            {
+                track.hold = !track.hold;
+                changed = true;
+            }
+            if changed {
+                self.push_chord_voice(index);
+            }
+        });
     }
 
     fn chord_controls(&mut self, ui: &mut egui::Ui, index: usize) {
@@ -683,6 +914,7 @@ impl MononymApp {
         let position = self.chord_position(index).map(|(_, _, position)| position);
         let mut clip_input = None;
         let mut mix_changed = false;
+        let mut sound_changed = false;
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(self.chords[index].name.clone())
@@ -709,6 +941,30 @@ impl MononymApp {
                 color,
             );
             ui.separator();
+            ui.label("Sound");
+            egui::ComboBox::from_id_salt(("chord_sound", index))
+                .selected_text(if track.sampled {
+                    "Sample"
+                } else {
+                    track.sound.label()
+                })
+                .width(76.0)
+                .show_ui(ui, |ui| {
+                    for sound in PadSound::ALL {
+                        let chosen = !track.sampled && track.sound == sound;
+                        if ui.selectable_label(chosen, sound.label()).clicked() {
+                            track.sound = sound;
+                            track.sampled = false;
+                            sound_changed = true;
+                        }
+                    }
+                    ui.separator();
+                    if ui.selectable_label(track.sampled, "Sample").clicked() && !track.sampled {
+                        track.sampled = true;
+                        sound_changed = true;
+                    }
+                });
+            ui.separator();
             let slot = track.selected;
             let text = match &track.clips[slot] {
                 Some(chords) => format!(
@@ -723,6 +979,13 @@ impl MononymApp {
         });
         if mix_changed {
             self.push_roll_mix();
+        }
+        if sound_changed {
+            self.push_chord_voice(index);
+            let track = &self.chords[index];
+            if track.sampled && track.sample.is_none() {
+                self.set_browser_open(true);
+            }
         }
         match clip_input {
             // An empty slot shows what there is to fill it with.
@@ -1373,6 +1636,32 @@ mod tests {
         track.set_chords(0, preset("Blues"), &choices());
         assert_eq!(track.clip_name(0), Some("A part"));
         assert_eq!(track.clips[0], Some(preset("Blues")));
+    }
+
+    #[test]
+    fn a_root_is_the_nearest_note_and_the_cents_left() {
+        let mut track = track();
+        track.set_root(Cents(5678.0));
+        assert_eq!((track.root_note, track.root_cents), (57, -22.0));
+        assert!((track.root().0 - 5678.0).abs() < 1e-6);
+        track.set_root(Cents(-5000.0));
+        assert_eq!(track.root_note, *project::ROOT_NOTE_RANGE.start());
+    }
+
+    #[test]
+    fn sample_with_none_chosen_keeps_playing_the_pad() {
+        let mut track = track();
+        track.sampled = true;
+        let registry = SampleRegistry::default();
+        assert_eq!(track.voice(&registry), TrackVoice::Pad(PadSound::Warm));
+        // A missing sample is silent, like a roll's.
+        track.sample = Some("Lost".to_string());
+        assert!(matches!(
+            track.voice(&registry),
+            TrackVoice::SamplePad { id: None, .. }
+        ));
+        let again = ChordTrackState::from_project(&track.to_project());
+        assert!(again.sampled && again.sample == track.sample);
     }
 
     #[test]

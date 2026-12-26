@@ -18,7 +18,7 @@ use crate::command::{
 use crate::master::PeakMeter;
 use crate::recorder::{self, Capture, Take};
 use crate::rhythm::{Rhythm, RhythmShared};
-use crate::sampler::{Sampler, pitch_rate};
+use crate::sampler::{ChordNote, Sampler, pitch_rate};
 use crate::samples::SampleData;
 use crate::sequencer::{RollShared, Sequencer, StepActivity};
 use crate::synth::Synth;
@@ -530,7 +530,7 @@ impl AudioProcessor {
             }
             Command::SetTrackVoice { track, voice } => {
                 self.sequencer
-                    .set_chord_lane(track as usize, matches!(voice, TrackVoice::Pad(_)));
+                    .set_chord_lane(track as usize, voice.is_chords());
                 // Notes already sounding finish on the voice they started on.
                 if let Some(slot) = self.voices.get_mut(track as usize) {
                     *slot = voice;
@@ -653,7 +653,7 @@ impl AudioProcessor {
     /// tuning. Chords hold until the next one, which is in the new tuning.
     fn release_rolls(&mut self) {
         for (track, voice) in self.voices.iter().enumerate() {
-            if !matches!(voice, TrackVoice::Pad(_)) {
+            if !voice.is_chords() {
                 self.synth.release_source(track as u8);
             }
         }
@@ -663,6 +663,7 @@ impl AudioProcessor {
     fn stop_notes(&mut self) {
         self.synth.all_notes_off();
         self.sampler.release_rolls();
+        self.sampler.release_chords();
         for position in &self.positions {
             position.store(NO_STEP, Ordering::Relaxed);
         }
@@ -706,6 +707,23 @@ impl AudioProcessor {
                         TrackVoice::Pad(sound) => {
                             synth.pad_on(track as u8, degree, pad_pitch(degree), velocity, sound);
                         }
+                        TrackVoice::SamplePad {
+                            id: Some(id),
+                            root,
+                            hold,
+                        } => {
+                            let note = ChordNote {
+                                track: track as u8,
+                                degree,
+                                id,
+                                rate: pitch_rate(pad_pitch(degree), root),
+                                velocity,
+                                hold,
+                            };
+                            sampler
+                                .chord_on(note, &mut |old| retire(garbage, Garbage::Sample(old)));
+                        }
+                        TrackVoice::SamplePad { id: None, .. } => {}
                     }
                 }
                 StepActivity::Release { track, degree } => {
@@ -1369,6 +1387,47 @@ mod tests {
         )));
         harness.peak(512);
         assert_eq!(harness.processor.synth.held_voices(), 2);
+    }
+
+    #[test]
+    fn chords_play_a_sample_for_as_long_as_they_last() {
+        use crate::analysis::{analyse, tests};
+        let data = Arc::new(tests::data(48_000, 0.5, |time| tests::tone(261.6, time)));
+        for (hold, sounds) in [(analyse(&data).hold, true), (None, false)] {
+            let mut harness = Harness::new();
+            harness.send(Command::SetSample {
+                id: 3,
+                data: Some(Arc::clone(&data)),
+            });
+            let mut commands = pad_lane(pad_clip(0, 800));
+            commands[0] = Command::SetTrackVoice {
+                track: 7,
+                voice: TrackVoice::SamplePad {
+                    id: Some(3),
+                    root: Cents::C4,
+                    hold,
+                },
+            };
+            harness.send_all(commands);
+            harness.send(Command::SetPlaying(true));
+            assert!(harness.peak(4800) > 0.05);
+            harness.peak(48_000);
+            assert_eq!(harness.peak(4800) > 0.05, sounds, "a second in");
+            // Launching, editing and looping it never allocates.
+            harness.send(Command::SetRollClip {
+                track: 7,
+                slot: 0,
+                notes: Some(Box::new(pad_clip(400, 1200))),
+            });
+            harness.send(Command::SetTempo { bpm: 300.0 });
+            let mut buffer = vec![0.0f32; 512];
+            let events = heap_events_during(|| {
+                for _ in 0..400 {
+                    harness.processor.process(&mut buffer);
+                }
+            });
+            assert_eq!(events, 0);
+        }
     }
 
     #[test]

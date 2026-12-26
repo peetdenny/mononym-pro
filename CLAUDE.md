@@ -5,7 +5,7 @@ Mononym is a desktop sequencer written in Rust with egui, for exploring two thin
 - **Euclidean rhythms:** up to 8 tracks, each a k-of-n pattern that triggers a sample, running together in polymeter so you can hear how the patterns interact.
 - **Microtonality:** piano rolls in tunings such as 19-EDO.
 
-It also has **chord tracks**: ready-made chord sequences, or your own, on a soft pad sound, so the kids have something to play along with.
+It also has **chord tracks**: ready-made chord sequences, or your own, on a soft pad sound or a sample, so the kids have something to play along with.
  
 The users are Peet and his son (8). It's an instrument for playing around, not a commercial product. Clarity and fun come before feature count. Pieces are *performed* live by changing settings while the music plays, so anything that sounds wrong while playing is a bug.
  
@@ -49,6 +49,7 @@ The users are Peet and his son (8). It's an instrument for playing around, not a
 ### Chords
 - A chord clip stores chords, never notes. `chord::voice` arranges a sequence and `chord::pitch` tunes it, both pure functions with tests.
 - The person's own sequences (`sequences.ron` in the app's settings folder) belong to the app, not a project. A clip keeps its own copy of the chords.
+- A chord track can play a sample. With Hold on, part of it repeats until the chord ends. Where to repeat is worked out on the UI thread by `analyse` and never saved in the project.
 - Write sharps and flats as `#` and `b`: the app's fonts have no ♯ or ♭.
  
 ### Projects and files

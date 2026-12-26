@@ -1124,6 +1124,7 @@ enum SamplePick {
 enum SampleTarget {
     Rhythm(usize),
     Roll(usize),
+    Chords(usize),
 }
 
 /// What every sample menu lists this frame.
@@ -1797,6 +1798,9 @@ impl MononymApp {
     /// Sends every roll's voice again, after a sample became playable or
     /// went away.
     fn push_all_voices(&mut self) {
+        for index in 0..self.chords.len() {
+            self.push_chord_voice(index);
+        }
         for track in 0..self.rolls.len() {
             self.push_voice(track);
         }
@@ -2351,6 +2355,7 @@ impl MononymApp {
             .iter()
             .filter_map(|track| track.sample.clone())
             .chain(self.rolls.iter().filter_map(|roll| roll.sample.clone()))
+            .chain(self.chords.iter().filter_map(|track| track.sample.clone()))
             .collect();
         used.sort();
         used.dedup();
@@ -2465,6 +2470,7 @@ impl MononymApp {
                     self.push_voice(index);
                 }
             }
+            SampleTarget::Chords(index) => self.set_chord_sample(index, name),
         }
     }
 
@@ -2472,6 +2478,8 @@ impl MononymApp {
         match target {
             SampleTarget::Rhythm(index) => self.selected_track = Some(index),
             SampleTarget::Roll(index) => self.selected_roll = Some(index),
+            // The Chords view aims at its only track.
+            SampleTarget::Chords(_) => {}
         }
     }
 
@@ -2487,8 +2495,7 @@ impl MononymApp {
                 .selected_roll
                 .filter(|index| *index < self.rolls.len())
                 .map(SampleTarget::Roll),
-            // Pads don't play samples.
-            View::Chords => None,
+            View::Chords => (!self.chords.is_empty()).then_some(SampleTarget::Chords(0)),
         }
     }
 
@@ -2503,6 +2510,11 @@ impl MononymApp {
                 .rolls
                 .get(index)
                 .map(|roll| (roll.name.clone(), track_color(roll.colour)))
+                .unwrap_or_default(),
+            SampleTarget::Chords(index) => self
+                .chords
+                .get(index)
+                .map(|track| (track.name.clone(), track_color(track.colour)))
                 .unwrap_or_default(),
         }
     }
@@ -2590,7 +2602,7 @@ impl MononymApp {
                     "Select a track, then double-click a sample to use it"
                 }
                 View::Rolls => "Select a roll, then double-click a sample to use it",
-                View::Chords => "Chords don't use samples",
+                View::Chords => "This project has no chord track to use a sample on",
             })
             .color(SECONDARY),
         };
@@ -2731,7 +2743,7 @@ impl MononymApp {
                                 "Select a roll first, then double-click the sample again."
                             }
                             View::Chords => {
-                                "Chords don’t use samples. Open Rhythm or Rolls to use this one."
+                                "This project has no chord track. Open Rhythm or Rolls to use this sample."
                             }
                         }
                         .to_string(),

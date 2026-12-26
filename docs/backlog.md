@@ -12,6 +12,7 @@ These were optional or "if cheap" in the specs. Check the code before treating t
  
 ## Next
 
+- **Find a roll sample's root** the way chord tracks do.
 - **Glass and Strings sounds** for chord tracks. Approved; waiting until Peet has heard Warm. See the chord pads spec.
 - **Master reverb,** which would help the pads most: the output is mono and dry today.
 - **Undo** for clip, scene and track edits, so a stray delete during a jam is one keypress away from fixed.
