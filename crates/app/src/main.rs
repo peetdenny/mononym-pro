@@ -6,6 +6,7 @@ mod library;
 mod project;
 mod registry;
 mod roll_edit;
+mod sequences;
 mod timeline;
 mod tuning_choice;
 
@@ -474,8 +475,18 @@ enum Lane {
 /// What a rename box is renaming.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RenameTarget {
-    Clip { lane: Lane, slot: usize },
+    Clip {
+        lane: Lane,
+        slot: usize,
+    },
     Scene(usize),
+    /// One of the person's own chord sequences.
+    Sequence(usize),
+    /// A chord clip about to be saved to their sequences.
+    NewSequence {
+        index: usize,
+        slot: usize,
+    },
 }
 
 /// How a clip shows in the grid: its name, or its pattern ("5/7 r2 +1").
@@ -1337,6 +1348,11 @@ struct MononymApp {
     chords: Vec<ChordTrackState>,
     /// The ready-made sequence being listened to.
     listening: Option<chords::Listening>,
+    /// The person's own chord sequences.
+    sequences: sequences::SavedSequences,
+    /// (track, slot, place in the list): a sequence waiting for the user's
+    /// OK, because it would replace chords of their own.
+    confirm_sequence: Option<(usize, usize, usize)>,
     current_step: [Option<usize>; MAX_TRACKS],
     drag: Option<Drag>,
 
@@ -1442,6 +1458,8 @@ impl MononymApp {
                 &project::ChordTrack::default(),
             )],
             listening: None,
+            sequences: sequences::SavedSequences::default(),
+            confirm_sequence: None,
             current_step: [None; MAX_TRACKS],
             drag: None,
             library: library::LibrarySettings::default(),
@@ -1510,6 +1528,11 @@ impl MononymApp {
         app.recent = load_recent(&app.config_dir);
         app.library = library::LibrarySettings::load(&app.config_dir);
         app.rescan_library();
+        let (sequences, message) = sequences::SavedSequences::load(&app.config_dir);
+        app.sequences = sequences;
+        if message.is_some() {
+            app.status = message;
+        }
         app.saved_project = app.to_project();
         let recovery = app.config_dir.join(project::RECOVERY_FILE);
         if let Some(project) = project::read_recovery(&recovery) {
@@ -4106,6 +4129,9 @@ impl MononymApp {
                 format!("Name clip {} on {}", slot + 1, self.lane_name(lane))
             }
             RenameTarget::Scene(scene) => format!("Name scene {}", scene + 1),
+            RenameTarget::Sequence(_) | RenameTarget::NewSequence { .. } => {
+                "Name this sequence".to_string()
+            }
         };
         let mut done = None;
         egui::Window::new(title)
@@ -4153,6 +4179,18 @@ impl MononymApp {
                     RenameTarget::Scene(scene) => {
                         if let Some(entry) = self.scene_names.get_mut(scene) {
                             *entry = name;
+                        }
+                    }
+                    RenameTarget::NewSequence { index, slot } => {
+                        self.save_clip_to_list(index, slot, name);
+                    }
+                    RenameTarget::Sequence(own) => {
+                        // A listed sequence always has a name.
+                        if let Some(entry) = self.sequences.sequences.get_mut(own)
+                            && let Some(name) = name
+                        {
+                            entry.name = name;
+                            self.save_sequences();
                         }
                     }
                 }
@@ -5045,6 +5083,7 @@ impl MononymApp {
         self.rename = None;
         self.confirm_scene_save = None;
         self.confirm_clip_delete = None;
+        self.confirm_sequence = None;
         self.rhythm = project
             .rhythm_tracks
             .iter()
@@ -6896,6 +6935,7 @@ impl eframe::App for MononymApp {
         self.rename_window(ctx);
         self.scene_save_window(ctx);
         self.clip_delete_window(ctx);
+        self.sequence_window(ctx);
 
         self.prompts(ctx);
         self.takes_window(ctx);

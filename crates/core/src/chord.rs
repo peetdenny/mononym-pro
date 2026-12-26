@@ -9,6 +9,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::tuning::{Cents, TuningSystem};
 
+/// The chords that belong to C major and A minor, so any of them fit
+/// together.
+pub const FAMILY: [Chord; 7] = [C, DM, EM, F, G, AM, Chord::new(11, ChordKind::Diminished)];
+
 /// Most chords in one sequence.
 pub const MAX_CHORDS: usize = 8;
 /// How long a chord may last, in beats: half a bar to four bars.
@@ -56,9 +60,60 @@ impl Default for Chord {
     }
 }
 
+/// Every kind of chord, in the order they're offered.
+pub const KINDS: [ChordKind; 5] = [
+    ChordKind::Major,
+    ChordKind::Minor,
+    ChordKind::Diminished,
+    ChordKind::Sus2,
+    ChordKind::Sus4,
+];
+
+impl ChordKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Major => "Major",
+            Self::Minor => "Minor",
+            Self::Diminished => "Diminished",
+            Self::Sus2 => "Sus 2",
+            Self::Sus4 => "Sus 4",
+        }
+    }
+}
+
+/// A note that can be added to a chord.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Extra {
+    Seventh,
+    MajorSeventh,
+    Ninth,
+    Eleventh,
+    Thirteenth,
+}
+
+impl Extra {
+    pub const ALL: [Self; 5] = [
+        Self::Seventh,
+        Self::MajorSeventh,
+        Self::Ninth,
+        Self::Eleventh,
+        Self::Thirteenth,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Seventh => "7",
+            Self::MajorSeventh => "Maj 7",
+            Self::Ninth => "9",
+            Self::Eleventh => "11",
+            Self::Thirteenth => "13",
+        }
+    }
+}
+
 /// Root names, spelled the way chord charts usually do. Flats and sharps
 /// are plain letters because the app's fonts have no ♭ or ♯.
-const ROOTS: [&str; 12] = [
+pub const ROOTS: [&str; 12] = [
     "C", "Db", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B",
 ];
 const LETTERS: [(char, i32); 7] = [
@@ -93,6 +148,47 @@ impl Chord {
     const fn lasting(mut self, beats: u8) -> Self {
         self.beats = beats;
         self
+    }
+
+    pub fn has(&self, extra: Extra) -> bool {
+        match extra {
+            Extra::Seventh => self.seventh == Some(Seventh::Minor),
+            Extra::MajorSeventh => self.seventh == Some(Seventh::Major),
+            Extra::Ninth => self.ninth,
+            Extra::Eleventh => self.eleventh,
+            Extra::Thirteenth => self.thirteenth,
+        }
+    }
+
+    /// Whether an extra adds a note. A suspension already plays the 9 or
+    /// the 11.
+    pub fn can_have(&self, extra: Extra) -> bool {
+        !matches!(
+            (self.kind, extra),
+            (ChordKind::Sus2, Extra::Ninth) | (ChordKind::Sus4, Extra::Eleventh)
+        )
+    }
+
+    /// Adds an extra, or takes it away. The two sevenths replace each other.
+    pub fn toggle(&mut self, extra: Extra) {
+        let on = !self.has(extra) && self.can_have(extra);
+        match extra {
+            Extra::Seventh => self.seventh = on.then_some(Seventh::Minor),
+            Extra::MajorSeventh => self.seventh = on.then_some(Seventh::Major),
+            Extra::Ninth => self.ninth = on,
+            Extra::Eleventh => self.eleventh = on,
+            Extra::Thirteenth => self.thirteenth = on,
+        }
+    }
+
+    /// Changes the kind, dropping an extra the new kind already plays.
+    pub fn set_kind(&mut self, kind: ChordKind) {
+        self.kind = kind;
+        for extra in Extra::ALL {
+            if self.has(extra) && !self.can_have(extra) {
+                self.toggle(extra);
+            }
+        }
     }
 
     /// Clamps a chord from a file: the root into the octave, and the length
@@ -644,6 +740,34 @@ mod tests {
             Chord::new(3, ChordKind::Minor).note_names(),
             ["Eb", "Gb", "Bb"]
         );
+    }
+
+    #[test]
+    fn extras_switch_on_and_off() {
+        let mut chord = C;
+        chord.toggle(Extra::Seventh);
+        assert_eq!(chord.name(), "C7");
+        chord.toggle(Extra::MajorSeventh);
+        assert_eq!(chord.name(), "Cmaj7");
+        chord.toggle(Extra::Ninth);
+        assert_eq!(chord.name(), "Cmaj9");
+        chord.toggle(Extra::MajorSeventh);
+        assert_eq!(chord.name(), "Cadd9");
+        // A sus 2 is already playing the 9.
+        chord.set_kind(ChordKind::Sus2);
+        assert_eq!(chord.name(), "Csus2");
+        chord.toggle(Extra::Ninth);
+        assert_eq!(chord.name(), "Csus2");
+        chord.set_kind(ChordKind::Major);
+        assert_eq!(chord, C);
+    }
+
+    #[test]
+    fn the_family_uses_only_white_keys() {
+        for chord in FAMILY {
+            assert!(chord.note_names().iter().all(|note| note.len() == 1));
+        }
+        assert_eq!(sequence_names(&FAMILY), "C Dm Em F G Am B°");
     }
 
     #[test]

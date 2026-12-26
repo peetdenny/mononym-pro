@@ -3,10 +3,14 @@
 
 use std::sync::mpsc::{Receiver, channel};
 
-use mononym_core::chord::{Chord, PRESETS, Preset, pitch, sequence_beats, sequence_names, voice};
+use mononym_core::chord::{
+    CHORD_BEATS, Chord, ChordKind, Extra, FAMILY, KINDS, MAX_CHORDS, PRESETS, ROOTS, VoicedNote,
+    pitch, sequence_beats, sequence_names, voice,
+};
 use mononym_engine::{PadSound, pad_degree, render_clip};
 
 use super::*;
+use crate::sequences::Sequence;
 
 /// 16th steps in a beat.
 const STEPS_PER_BEAT: usize = 4;
@@ -27,20 +31,33 @@ fn sound_from_id(id: &str) -> PadSound {
         .unwrap_or_default()
 }
 
+/// One arranged chord as notes for the engine, starting at step `start`.
+fn chord_notes(
+    chord: &Chord,
+    voiced: Vec<VoicedNote>,
+    start: usize,
+    tuning: &TuningSystem,
+) -> Vec<NoteEvent> {
+    let length = usize::from(chord.beats) * STEPS_PER_BEAT;
+    // Bigger chords play each note softer, so they aren't louder.
+    let gain = (4.0 / voiced.len().max(4) as f32).sqrt();
+    let velocity = (gain * f32::from(mononym_engine::MAX_VELOCITY)) as u8;
+    voiced
+        .into_iter()
+        .map(|note| {
+            let degree = pad_degree(pitch(tuning, chord, note));
+            NoteEvent::new(start, length, degree, velocity)
+        })
+        .collect()
+}
+
 /// A sequence arranged and tuned, as the notes the engine plays.
 fn engine_notes(chords: &[Chord], tuning: &TuningSystem) -> TrackNotes {
     let mut notes = Vec::new();
     let mut start = 0;
     for (chord, voiced) in chords.iter().zip(voice(chords)) {
-        let length = usize::from(chord.beats) * STEPS_PER_BEAT;
-        // Bigger chords play each note softer, so they aren't louder.
-        let gain = (4.0 / voiced.len().max(4) as f32).sqrt();
-        let velocity = (gain * f32::from(mononym_engine::MAX_VELOCITY)) as u8;
-        for note in voiced {
-            let degree = pad_degree(pitch(tuning, chord, note));
-            notes.push(NoteEvent::new(start, length, degree, velocity));
-        }
-        start += length;
+        notes.extend(chord_notes(chord, voiced, start, tuning));
+        start += usize::from(chord.beats) * STEPS_PER_BEAT;
     }
     TrackNotes::from_notes(start, &notes)
 }
@@ -77,6 +94,8 @@ pub struct ChordTrackState {
     pub clips: [Option<Vec<Chord>>; MAX_CLIPS],
     pub clip_names: [Option<String>; MAX_CLIPS],
     pub selected: usize,
+    /// The chord of that clip the editor shows.
+    pub selected_chord: usize,
     /// The slot last launched: playing, or starting on the next bar.
     pub launched: Option<usize>,
     /// Entry n is this track's choice in scene n: a clip slot, or `None`.
@@ -99,6 +118,7 @@ impl ChordTrackState {
             clips: std::array::from_fn(|slot| clip(slot).map(|clip| clip.chords.clone())),
             clip_names: std::array::from_fn(|slot| clip(slot).and_then(|clip| clip.name.clone())),
             selected: track.playing.unwrap_or(0),
+            selected_chord: 0,
             launched: track.playing,
             scene_clips: std::array::from_fn(|scene| {
                 track.scene_clips.get(scene).copied().flatten()
@@ -191,16 +211,27 @@ impl ChordTrackState {
         }
     }
 
-    /// Puts a ready-made sequence in a slot. The clip takes the sequence's
-    /// name unless the user gave it one of their own.
-    fn put_sequence(&mut self, slot: usize, preset: &Preset) {
+    /// Changes a slot's chords. A clip goes by the name of the listed
+    /// sequence it holds, or by its chords if it isn't one, unless the
+    /// person gave it a name of their own.
+    fn set_chords(&mut self, slot: usize, chords: Vec<Chord>, choices: &[Sequence]) {
         let own_name = self
             .clip_name(slot)
-            .is_some_and(|name| PRESETS.iter().all(|preset| preset.name != name));
+            .is_some_and(|name| choices.iter().all(|choice| choice.name != name));
         if !own_name {
-            self.clip_names[slot] = project::clean_name(preset.name);
+            self.clip_names[slot] = choices
+                .iter()
+                .find(|choice| choice.chords == chords)
+                .and_then(|choice| project::clean_name(&choice.name));
         }
-        self.clips[slot] = Some(preset.chords.to_vec());
+        self.clips[slot] = Some(chords);
+    }
+
+    /// Whether filling a slot would lose chords that exist nowhere else.
+    fn holds_own_chords(&self, slot: usize, choices: &[Sequence]) -> bool {
+        self.clips[slot]
+            .as_ref()
+            .is_some_and(|chords| choices.iter().all(|choice| choice.chords != *chords))
     }
 
     /// A clip's picture for the Perform grid.
@@ -222,14 +253,57 @@ impl ChordTrackState {
     }
 }
 
-/// A sequence being listened to before it's used, by its place in
-/// [`PRESETS`].
+/// Something being listened to outside the music.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Heard {
+    /// A sequence, by its place in the list.
+    Sequence(usize),
+    /// A single chord.
+    Chord,
+}
+
 pub struct Listening {
-    preset: usize,
+    what: Heard,
     /// The rendered sound, while it's still being made.
     rendering: Option<Receiver<Vec<f32>>>,
     /// When it starts while `rendering`, and then when it ends.
     until: Instant,
+}
+
+/// What was done in the chord editor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChordEdit {
+    Set(Chord),
+    MoveLeft,
+    MoveRight,
+    Remove,
+}
+
+/// Applies an edit to the chord at `place`. Returns where that chord is now,
+/// or `None` if nothing changes.
+fn edit_chords(chords: &mut Vec<Chord>, place: usize, edit: ChordEdit) -> Option<usize> {
+    match edit {
+        ChordEdit::Set(chord) => {
+            let slot = chords.get_mut(place).filter(|slot| **slot != chord)?;
+            *slot = chord;
+            Some(place)
+        }
+        ChordEdit::MoveLeft if place > 0 && place < chords.len() => {
+            chords.swap(place - 1, place);
+            Some(place - 1)
+        }
+        ChordEdit::MoveRight if place + 1 < chords.len() => {
+            chords.swap(place, place + 1);
+            Some(place + 1)
+        }
+        // The last chord stays: a clip with none is an empty slot, and
+        // that's what deleting the clip is for.
+        ChordEdit::Remove if chords.len() > 1 && place < chords.len() => {
+            chords.remove(place);
+            Some(place.min(chords.len() - 1))
+        }
+        _ => None,
+    }
 }
 
 /// The engine lane a chord track plays on. Rolls fill the 8 lanes from the
@@ -336,29 +410,59 @@ impl MononymApp {
         }
     }
 
-    /// Fills a slot with a ready-made sequence. A silent track starts
-    /// playing it, so choosing one is enough to hear it.
-    fn use_sequence(&mut self, index: usize, slot: usize, preset: &Preset) {
+    /// Changes a clip's chords. If it's playing, the change is heard from
+    /// the next chord. A silent track starts playing a slot that was empty,
+    /// so filling one is enough to hear it.
+    fn change_clip(&mut self, index: usize, slot: usize, chords: Vec<Chord>) {
+        let choices = self.sequences.choices();
         let (playing, _) = self.chord_lane_state(index);
         let sounding = self.playing && playing == Some(slot);
         let Some(track) = self.chords.get_mut(index) else {
             return;
         };
-        if sounding
-            && track.heard.is_none()
-            && let Some(chords) = track.clips[slot].clone()
-        {
-            track.heard = Some((chords, Instant::now()));
+        if sounding && let Some(before) = track.clips[slot].clone() {
+            match &mut track.heard {
+                Some((_, edited)) => *edited = Instant::now(),
+                None => track.heard = Some((before, Instant::now())),
+            }
         }
-        track.put_sequence(slot, preset);
-        let silent = track.launched.is_none();
+        let start = track.clips[slot].is_none() && track.launched.is_none();
+        track.set_chords(slot, chords, &choices);
         self.push_chord_clip(index, slot);
-        if silent {
+        if start {
             self.perform(PerformAction::LaunchClip {
                 lane: Lane::Chords(index),
                 slot,
             });
         }
+    }
+
+    /// Fills a slot with a listed sequence.
+    fn use_sequence(&mut self, index: usize, slot: usize, place: usize) {
+        let choices = self.sequences.choices();
+        let (Some(choice), Some(track)) = (choices.get(place), self.chords.get_mut(index)) else {
+            return;
+        };
+        track.selected_chord = 0;
+        self.change_clip(index, slot, choice.chords.clone());
+    }
+
+    /// Adds a chord to the end of the selected clip, making one if the slot
+    /// is empty.
+    fn add_chord(&mut self, index: usize, chord: Chord) {
+        let track = &mut self.chords[index];
+        let slot = track.selected;
+        let mut chords = track.clips[slot].clone().unwrap_or_default();
+        if chords.len() >= MAX_CHORDS {
+            self.status = Some(format!(
+                "A clip holds {MAX_CHORDS} chords. Remove one to make room for {}.",
+                chord.name()
+            ));
+            return;
+        }
+        chords.push(chord);
+        track.selected_chord = chords.len() - 1;
+        self.change_clip(index, slot, chords);
     }
 
     pub(super) fn chord_clip_input(&mut self, index: usize, input: ClipInput) {
@@ -367,7 +471,10 @@ impl MononymApp {
             return;
         };
         match input {
-            ClipInput::Select(slot) => track.selected = slot,
+            ClipInput::Select(slot) => {
+                track.selected = slot;
+                track.selected_chord = 0;
+            }
             ClipInput::Create(slot) => {
                 // A copy of the playing clip, or the first ready-made one.
                 let source = track.launched.filter(|playing| track.has_clip(*playing));
@@ -383,7 +490,10 @@ impl MononymApp {
                         track.clips[slot] = track.clips[playing].clone();
                         track.clip_names[slot] = name;
                     }
-                    None => track.put_sequence(slot, &PRESETS[0]),
+                    None => {
+                        let choices = self.sequences.choices();
+                        track.set_chords(slot, PRESETS[0].chords.to_vec(), &choices);
+                    }
                 }
                 track.selected = slot;
                 self.push_chord_clip(index, slot);
@@ -416,28 +526,47 @@ impl MononymApp {
 
     // ------------------------------------------------------- listening
 
-    /// Plays a ready-made sequence once through so it can be heard before
-    /// it's used, or stops it if it's the one playing. Like a sample
-    /// audition, it isn't recorded.
-    fn listen(&mut self, preset: usize) {
+    /// Plays a listed sequence once through so it can be heard before it's
+    /// used, or stops it if it's the one playing.
+    fn listen_to_sequence(&mut self, place: usize, chords: &[Chord]) {
+        let what = Heard::Sequence(place);
         let again = self
             .listening
             .as_ref()
-            .is_some_and(|listening| listening.preset == preset);
-        self.stop_listening();
+            .is_some_and(|listening| listening.what == what);
         if again {
+            self.stop_listening();
             return;
         }
-        let (Some(engine), Some(sequence)) = (&self.engine, PRESETS.get(preset)) else {
+        let notes = engine_notes(chords, &self.tuning.system);
+        self.listen(what, notes, self.bpm, LISTEN_DELAY);
+    }
+
+    /// Plays one chord of a sequence, arranged as it is there.
+    fn listen_to_chord(&mut self, chords: &[Chord], place: usize) {
+        let Some((chord, voiced)) = chords.iter().zip(voice(chords)).nth(place) else {
+            return;
+        };
+        // One bar at a middling tempo, however long the chord lasts.
+        let chord = Chord { beats: 4, ..*chord };
+        let notes = chord_notes(&chord, voiced, 0, &self.tuning.system);
+        let notes = TrackNotes::from_notes(4 * STEPS_PER_BEAT, &notes);
+        self.listen(Heard::Chord, notes, 120.0, Duration::ZERO);
+    }
+
+    /// Plays something outside the music, replacing whatever was being
+    /// listened to. Like a sample audition, it isn't recorded.
+    fn listen(&mut self, what: Heard, notes: TrackNotes, bpm: f64, delay: Duration) {
+        self.stop_listening();
+        let Some(engine) = &self.engine else {
             return;
         };
         let rate = engine.sample_rate() as u32;
-        let notes = Box::new(engine_notes(sequence.chords, &self.tuning.system));
+        let notes = Box::new(notes);
         let sound = self
             .chords
             .first()
             .map_or(PadSound::default(), |track| track.sound);
-        let bpm = self.bpm;
         let (sender, rendering) = channel();
         let ctx = self.egui_ctx.clone();
         // Off the UI thread: a slow twelve bars takes a moment to make.
@@ -450,16 +579,13 @@ impl MononymApp {
         match spawned {
             Ok(_) => {
                 self.listening = Some(Listening {
-                    preset,
+                    what,
                     rendering: Some(rendering),
-                    until: Instant::now() + LISTEN_DELAY,
+                    until: Instant::now() + delay,
                 });
             }
             Err(err) => {
-                self.status = Some(format!(
-                    "Couldn’t play {}: {err}. Try again.",
-                    sequence.name
-                ));
+                self.status = Some(format!("Couldn’t play that: {err}. Try again."));
             }
         }
     }
@@ -508,7 +634,7 @@ impl MononymApp {
             return;
         };
         let data = Arc::new(SampleData {
-            name: PRESETS[listening.preset].name.to_string(),
+            name: "Chords".to_string(),
             samples: Arc::new(samples),
             sample_rate: engine.sample_rate() as u32,
             source: None,
@@ -534,7 +660,11 @@ impl MononymApp {
                     self.chord_controls(ui, index);
                     ui.add_space(8.0);
                     self.chord_cards(ui, index);
-                    ui.add_space(14.0);
+                    ui.add_space(4.0);
+                    self.chord_editor(ui, index);
+                    ui.add_space(10.0);
+                    self.chord_palette(ui, index);
+                    ui.add_space(10.0);
                     self.sequence_list(ui, index);
                 }
                 ui.add_space(12.0);
@@ -595,16 +725,19 @@ impl MononymApp {
             self.push_roll_mix();
         }
         match clip_input {
-            // An empty slot shows the list of sequences to choose from.
-            Some((index, ClipInput::Create(slot))) => self.chords[index].selected = slot,
+            // An empty slot shows what there is to fill it with.
+            Some((index, ClipInput::Create(slot))) => {
+                self.chord_clip_input(index, ClipInput::Select(slot))
+            }
             Some((index, input)) => self.chord_clip_input(index, input),
             None => {}
         }
     }
 
     /// The selected clip's chords as a row of cards, each as wide as it is
-    /// long. The one playing fills up.
+    /// long. The one playing fills up, and clicking one edits it.
     fn chord_cards(&mut self, ui: &mut egui::Ui, index: usize) {
+        const NAME_SIZE: f32 = 26.0;
         const HEIGHT: f32 = 118.0;
         const GAP: f32 = 8.0;
         let track = &self.chords[index];
@@ -620,7 +753,7 @@ impl MononymApp {
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
                 format!(
-                    "Clip {} is empty. Double-click a sequence below to fill it.",
+                    "Clip {} is empty. Double-click a chord or a sequence below to fill it.",
                     slot + 1
                 ),
                 egui::FontId::proportional(14.0),
@@ -635,12 +768,22 @@ impl MononymApp {
         let room = rect.width() - GAP * (chords.len() as f32 - 1.0);
         let beat_width = room / sequence_beats(chords).max(1) as f32;
         let mut left = rect.left();
+        let mut pressed = None;
         for (place, chord) in chords.iter().enumerate() {
             let card = egui::Rect::from_min_size(
                 egui::pos2(left, rect.top()),
                 egui::vec2(beat_width * f32::from(chord.beats), HEIGHT),
             );
             left = card.right() + GAP;
+            let response = ui.interact(
+                card,
+                ui.id().with(("chord_card", index, place)),
+                egui::Sense::click(),
+            );
+            let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+            if response.clicked() {
+                pressed = Some(place);
+            }
             let through = now
                 .filter(|(current, _, _)| *current == place)
                 .map(|(_, through, _)| through);
@@ -661,15 +804,31 @@ impl MononymApp {
                     egui::StrokeKind::Inside,
                 );
             }
+            if place == track.selected_chord {
+                painter.rect_stroke(
+                    card.shrink(if through.is_some() { 2.0 } else { 0.0 }),
+                    6.0,
+                    Stroke::new(1.5_f32, TEXT),
+                    egui::StrokeKind::Inside,
+                );
+            }
             let inside = card.width() - 20.0;
-            let name = one_line_font(
-                ui,
-                &chord.name(),
-                egui::FontId::new(26.0, bold_family()),
-                TEXT,
-                inside,
-            );
+            // A long name on a narrow card gets smaller rather than cut off.
+            let font = |size: f32| egui::FontId::new(size, bold_family());
+            let full = ui.fonts(|fonts| {
+                let name = fonts.layout_no_wrap(chord.name(), font(NAME_SIZE), TEXT);
+                name.size().x
+            });
+            let size = (NAME_SIZE * inside / full.max(1.0))
+                .floor()
+                .clamp(12.0, NAME_SIZE);
+            let name = one_line_font(ui, &chord.name(), font(size), TEXT, inside);
             painter.galley(card.left_top() + egui::vec2(10.0, 10.0), name, TEXT);
+            // A tooltip would cover the settings below, so only a name that's
+            // still cut off gets one.
+            if full * size > inside * NAME_SIZE {
+                response.on_hover_text(chord.name());
+            }
             let length = length_label(u32::from(chord.beats));
             for (text, up) in [(length, 48.0), (chord.note_names().join(" "), 28.0)] {
                 let galley = one_line(ui, &text, 13.0, SECONDARY, inside);
@@ -680,9 +839,233 @@ impl MononymApp {
                 );
             }
         }
+        if let Some(place) = pressed {
+            let chords = chords.clone();
+            self.chords[index].selected_chord = place;
+            // While the music plays, it's heard when it comes round.
+            if !self.playing {
+                self.listen_to_chord(&chords, place);
+            }
+        }
     }
 
-    /// The ready-made sequences: click to hear one, double-click to use it.
+    /// The selected chord's settings. An empty clip leaves the row blank, so
+    /// the pads below don't move when its first chord goes in.
+    fn chord_editor(&mut self, ui: &mut egui::Ui, index: usize) {
+        const HEIGHT: f32 = 24.0;
+        let row = egui::vec2(ui.available_width(), HEIGHT);
+        let track = &self.chords[index];
+        let color = track_color(track.colour);
+        let slot = track.selected;
+        let selected = track.clips[slot]
+            .as_ref()
+            .and_then(|chords| chords.get(track.selected_chord).or(chords.last()));
+        let (heading, hint) = match selected {
+            Some(chord) => (
+                format!("Change {}", chord.name()),
+                "click a chord above to change that one instead",
+            ),
+            None => (String::new(), ""),
+        };
+        ui.horizontal(|ui| {
+            ui.label(bold(&heading, 13.0));
+            ui.label(RichText::new(hint).color(SECONDARY).size(12.0));
+        });
+        let Some(mut chords) = track.clips[slot].clone() else {
+            ui.allocate_exact_size(row, egui::Sense::hover());
+            return;
+        };
+        let place = track.selected_chord.min(chords.len() - 1);
+        let chord = chords[place];
+        let mut changed = chord;
+        let mut edit = None;
+        let choice = |ui: &mut egui::Ui, label: &str, on: bool, enabled: bool| {
+            let button = egui::Button::new(RichText::new(label).color(if on { BG } else { TEXT }))
+                .fill(if on { color } else { INPUT })
+                .min_size(egui::vec2(26.0, 22.0));
+            ui.add_enabled(enabled, button)
+        };
+        let left_to_right = egui::Layout::left_to_right(egui::Align::Center);
+        ui.allocate_ui_with_layout(row, left_to_right, |ui| {
+            egui::ComboBox::from_id_salt(("chord_root", index))
+                .selected_text(ROOTS[usize::from(chord.root)])
+                .width(48.0)
+                .height(320.0)
+                .show_ui(ui, |ui| {
+                    for (root, name) in ROOTS.iter().enumerate() {
+                        ui.selectable_value(&mut changed.root, root as u8, *name);
+                    }
+                });
+            for kind in [ChordKind::Major, ChordKind::Minor] {
+                if choice(ui, kind.label(), chord.kind == kind, true).clicked() {
+                    changed.set_kind(kind);
+                }
+            }
+            let rare = !matches!(chord.kind, ChordKind::Major | ChordKind::Minor);
+            egui::ComboBox::from_id_salt(("chord_kind", index))
+                .selected_text(if rare { chord.kind.label() } else { "More" })
+                .width(86.0)
+                .show_ui(ui, |ui| {
+                    for kind in &KINDS[2..] {
+                        if ui
+                            .selectable_label(chord.kind == *kind, kind.label())
+                            .clicked()
+                        {
+                            changed.set_kind(*kind);
+                        }
+                    }
+                });
+            ui.add_space(6.0);
+            ui.label(RichText::new("Add").color(SECONDARY));
+            for extra in Extra::ALL {
+                let hint = match extra {
+                    Extra::Seventh => "The bluesy 7th",
+                    Extra::MajorSeventh => "The dreamy 7th",
+                    Extra::Ninth => "Adds sparkle on top",
+                    Extra::Eleventh if chord.kind == ChordKind::Major => {
+                        "Takes the 3rd’s place, because the two clash"
+                    }
+                    Extra::Eleventh => "Open and floating",
+                    Extra::Thirteenth => "Warm and jazzy",
+                };
+                if choice(ui, extra.label(), chord.has(extra), chord.can_have(extra))
+                    .on_hover_text(hint)
+                    .on_disabled_hover_text("This kind of chord already plays that note")
+                    .clicked()
+                {
+                    changed.toggle(extra);
+                }
+            }
+            ui.add_space(6.0);
+            ui.label(RichText::new("Bars").color(SECONDARY));
+            for beats in CHORD_BEATS {
+                let label = match beats {
+                    2 => "½".to_string(),
+                    beats => (beats / 4).to_string(),
+                };
+                if choice(ui, &label, chord.beats == beats, true).clicked() {
+                    changed.beats = beats;
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if choice(ui, "Remove", false, chords.len() > 1)
+                    .on_disabled_hover_text(
+                        "A clip needs at least one chord. To delete the clip, right-click its square above",
+                    )
+                    .clicked()
+                {
+                    edit = Some(ChordEdit::Remove);
+                }
+                if choice(ui, "▶", false, place + 1 < chords.len())
+                    .on_hover_text("Move this chord later")
+                    .clicked()
+                {
+                    edit = Some(ChordEdit::MoveRight);
+                }
+                if choice(ui, "◀", false, place > 0)
+                    .on_hover_text("Move this chord earlier")
+                    .clicked()
+                {
+                    edit = Some(ChordEdit::MoveLeft);
+                }
+            });
+        });
+        if changed != chord {
+            edit = Some(ChordEdit::Set(changed));
+        }
+        if let Some(edit) = edit
+            && let Some(place) = edit_chords(&mut chords, place, edit)
+        {
+            self.chords[index].selected_chord = place;
+            // Changing only its length doesn't change how it sounds.
+            changed.beats = chord.beats;
+            if changed != chord && !self.playing {
+                self.listen_to_chord(&chords, place);
+            }
+            self.change_clip(index, slot, chords);
+        }
+    }
+
+    /// Seven chords that all fit together, and every other one under More.
+    fn chord_palette(&mut self, ui: &mut egui::Ui, index: usize) {
+        const HEIGHT: f32 = 46.0;
+        const GAP: f32 = 8.0;
+        ui.horizontal(|ui| {
+            ui.label(bold("Add a chord", 13.0));
+            ui.label(
+                RichText::new("click to hear it, double-click to add it")
+                    .color(SECONDARY)
+                    .size(12.0),
+            );
+        });
+        ui.add_space(2.0);
+        let (area, _) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), HEIGHT),
+            egui::Sense::hover(),
+        );
+        let count = FAMILY.len() + 1;
+        let width = (area.width() - GAP * (count as f32 - 1.0)) / count as f32;
+        let pad = |place: usize| {
+            egui::Rect::from_min_size(
+                area.min + egui::vec2(place as f32 * (width + GAP), 0.0),
+                egui::vec2(width, HEIGHT),
+            )
+        };
+        let mut hear = None;
+        let mut add = None;
+        for (place, chord) in FAMILY.into_iter().enumerate() {
+            let rect = pad(place);
+            let response = ui
+                .interact(
+                    rect,
+                    ui.id().with(("chord_pad", index, place)),
+                    egui::Sense::click(),
+                )
+                .on_hover_text(chord.note_names().join(" "));
+            let fill = if response.hovered() { INPUT } else { RAISED };
+            ui.painter().rect_filled(rect, 6.0, fill);
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                chord.name(),
+                egui::FontId::new(17.0, bold_family()),
+                TEXT,
+            );
+            if response.double_clicked() {
+                add = Some(chord);
+            } else if response.clicked() {
+                hear = Some(chord);
+            }
+        }
+        ui.scope_builder(egui::UiBuilder::new().max_rect(pad(FAMILY.len())), |ui| {
+            ui.centered_and_justified(|ui| {
+                ui.menu_button("More", |ui| {
+                    for (root, name) in ROOTS.iter().enumerate() {
+                        ui.menu_button(*name, |ui| {
+                            for kind in KINDS {
+                                let chord = Chord::new(root as u8, kind);
+                                if ui
+                                    .button(format!("{}  {}", chord.name(), kind.label()))
+                                    .clicked()
+                                {
+                                    add = Some(chord);
+                                    ui.close();
+                                }
+                            }
+                        });
+                    }
+                });
+            });
+        });
+        if let Some(chord) = add {
+            self.add_chord(index, chord);
+        } else if let Some(chord) = hear {
+            self.listen_to_chord(&[chord], 0);
+        }
+    }
+
+    /// The sequences to choose from: the ready-made ones, then the
+    /// person's own. Click to hear one, double-click to use it.
     fn sequence_list(&mut self, ui: &mut egui::Ui, index: usize) {
         const COLUMNS: usize = 4;
         const HEIGHT: f32 = 50.0;
@@ -701,7 +1084,9 @@ impl MononymApp {
             );
         });
         ui.add_space(2.0);
-        let rows = PRESETS.len().div_ceil(COLUMNS);
+        let choices = self.sequences.choices();
+        // One more tile saves the clip.
+        let rows = (choices.len() + 1).div_ceil(COLUMNS);
         let (area, _) = ui.allocate_exact_size(
             egui::vec2(ui.available_width(), rows as f32 * (HEIGHT + GAP) - GAP),
             egui::Sense::hover(),
@@ -709,22 +1094,27 @@ impl MononymApp {
         let width = (area.width() - GAP * (COLUMNS as f32 - 1.0)) / COLUMNS as f32;
         let mut hear = None;
         let mut take = None;
-        for (place, preset) in PRESETS.iter().enumerate() {
+        let mut rename = None;
+        let mut remove = None;
+        let tile_at = |place: usize| {
             let corner = egui::vec2(
                 (place % COLUMNS) as f32 * (width + GAP),
                 (place / COLUMNS) as f32 * (HEIGHT + GAP),
             );
-            let tile = egui::Rect::from_min_size(area.min + corner, egui::vec2(width, HEIGHT));
+            egui::Rect::from_min_size(area.min + corner, egui::vec2(width, HEIGHT))
+        };
+        for (place, choice) in choices.iter().enumerate() {
+            let tile = tile_at(place);
             let response = ui.interact(
                 tile,
                 ui.id().with(("sequence", index, place)),
                 egui::Sense::click(),
             );
-            let chosen = self.chords[index].clips[slot].as_deref() == Some(preset.chords);
+            let chosen = self.chords[index].clips[slot].as_ref() == Some(&choice.chords);
             let heard = self
                 .listening
                 .as_ref()
-                .is_some_and(|listening| listening.preset == place);
+                .is_some_and(|listening| listening.what == Heard::Sequence(place));
             let fill = if response.hovered() { INPUT } else { RAISED };
             ui.painter().rect_filled(tile, 6.0, fill);
             if chosen || heard {
@@ -735,12 +1125,12 @@ impl MononymApp {
                     egui::StrokeKind::Inside,
                 );
             }
-            let name = one_line(ui, preset.name, 13.0, TEXT, width - 40.0);
+            let name = one_line(ui, &choice.name, 13.0, TEXT, width - 40.0);
             ui.painter()
                 .galley(tile.min + egui::vec2(10.0, 7.0), name, TEXT);
             let names = one_line(
                 ui,
-                &sequence_names(preset.chords),
+                &sequence_names(&choice.chords),
                 12.0,
                 SECONDARY,
                 width - 20.0,
@@ -758,20 +1148,163 @@ impl MononymApp {
             }
             let response = response.on_hover_text(format!(
                 "{}, {}",
-                sequence_names(preset.chords),
-                length_label(sequence_beats(preset.chords))
+                sequence_names(&choice.chords),
+                length_label(sequence_beats(&choice.chords))
             ));
             if response.double_clicked() {
-                take = Some(preset);
+                take = Some(place);
             } else if response.clicked() {
                 hear = Some(place);
             }
+            // The ready-made ones always stay.
+            if let Some(own) = place.checked_sub(PRESETS.len()) {
+                response.context_menu(|ui| {
+                    if ui.button("Rename").clicked() {
+                        rename = Some(own);
+                        ui.close();
+                    }
+                    if ui.button("Remove from this list").clicked() {
+                        remove = Some(own);
+                        ui.close();
+                    }
+                });
+            }
         }
-        if let Some(preset) = take {
+        let save = self.save_tile(ui, index, tile_at(choices.len()), &choices);
+
+        if let Some(place) = take {
             self.stop_listening();
-            self.use_sequence(index, slot, preset);
+            let track = &self.chords[index];
+            if track.holds_own_chords(slot, &choices) {
+                self.confirm_sequence = Some((index, slot, place));
+            } else {
+                self.use_sequence(index, slot, place);
+            }
         } else if let Some(place) = hear {
-            self.listen(place);
+            self.listen_to_sequence(place, &choices[place].chords);
+        }
+        if let Some(own) = remove {
+            self.stop_listening();
+            self.sequences.sequences.remove(own);
+            // Both point at places in the list, which have just moved.
+            self.rename = None;
+            self.confirm_sequence = None;
+            self.save_sequences();
+        }
+        if save {
+            let track = &self.chords[index];
+            let chords = track.clips[slot].as_deref().unwrap_or_default();
+            let name = track
+                .clip_name(slot)
+                .map_or_else(|| sequence_names(chords), str::to_string);
+            self.start_rename(RenameTarget::NewSequence { index, slot }, name);
+        } else if let Some(own) = rename {
+            let current = self.sequences.sequences[own].name.clone();
+            self.start_rename(RenameTarget::Sequence(own), current);
+        }
+    }
+
+    /// The last tile of the list, which saves the selected clip to it.
+    /// Returns whether it was clicked.
+    fn save_tile(
+        &self,
+        ui: &mut egui::Ui,
+        index: usize,
+        tile: egui::Rect,
+        choices: &[Sequence],
+    ) -> bool {
+        let track = &self.chords[index];
+        let slot = track.selected;
+        let can_save = track.holds_own_chords(slot, choices);
+        let response = ui.interact(
+            tile,
+            ui.id().with(("save_sequence", index)),
+            egui::Sense::click(),
+        );
+        let hovered = can_save && response.hovered();
+        dashed_rect(ui.painter(), tile, if hovered { SECONDARY } else { BORDER });
+        ui.painter().text(
+            tile.center(),
+            egui::Align2::CENTER_CENTER,
+            format!("+ Save clip {} to this list", slot + 1),
+            egui::FontId::proportional(13.0),
+            if can_save { TEXT } else { HINT },
+        );
+        let response = response.on_hover_text(if can_save {
+            "Keeps these chords for every project"
+        } else if track.has_clip(slot) {
+            "These chords are already in the list"
+        } else {
+            "This clip is empty"
+        });
+        can_save && response.clicked()
+    }
+
+    /// Saves a clip to the person's own sequences. A clip without a name
+    /// takes the one just given.
+    pub(super) fn save_clip_to_list(&mut self, index: usize, slot: usize, name: Option<String>) {
+        let Some(track) = self.chords.get_mut(index) else {
+            return;
+        };
+        let chords = track.clips[slot].clone().unwrap_or_default();
+        if self.sequences.add(name.as_deref(), &chords).is_none() {
+            return;
+        }
+        // A list of its chords isn't a name: it would go stale.
+        let by_chords = project::clean_name(&sequence_names(&chords));
+        if track.clip_name(slot).is_none() && name != by_chords {
+            track.clip_names[slot] = name;
+        }
+        self.save_sequences();
+    }
+
+    pub(super) fn save_sequences(&mut self) {
+        if self.sequences.save(&self.config_dir).is_err() {
+            self.status = Some(
+                "Couldn’t save your chord sequences, so changes to the list may be gone next time. Check there’s free space on your disk."
+                    .to_string(),
+            );
+        }
+    }
+
+    /// Asks before a listed sequence replaces chords that aren't in the
+    /// list.
+    pub(super) fn sequence_window(&mut self, ctx: &egui::Context) {
+        let Some((index, slot, place)) = self.confirm_sequence else {
+            return;
+        };
+        let choices = self.sequences.choices();
+        let Some(choice) = choices.get(place) else {
+            self.confirm_sequence = None;
+            return;
+        };
+        let mut done = None;
+        egui::Window::new("Replace your chords")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.label(format!(
+                    "Replace the chords in clip {} with {}? To keep them, cancel and save the clip to the list first.",
+                    slot + 1,
+                    choice.name
+                ));
+                ui.horizontal(|ui| {
+                    if ui.button("Replace").clicked() {
+                        done = Some(true);
+                    }
+                    if ui.button("Cancel").clicked()
+                        || ui.input(|input| input.key_pressed(egui::Key::Escape))
+                    {
+                        done = Some(false);
+                    }
+                });
+            });
+        if let Some(replace) = done {
+            self.confirm_sequence = None;
+            if replace {
+                self.use_sequence(index, slot, place);
+            }
         }
     }
 }
@@ -780,8 +1313,13 @@ impl MononymApp {
 mod tests {
     use super::*;
 
-    fn preset(name: &str) -> &'static Preset {
-        PRESETS.iter().find(|preset| preset.name == name).unwrap()
+    fn choices() -> Vec<Sequence> {
+        crate::sequences::SavedSequences::default().choices()
+    }
+
+    fn preset(name: &str) -> Vec<Chord> {
+        let preset = PRESETS.iter().find(|preset| preset.name == name);
+        preset.unwrap().chords.to_vec()
     }
 
     fn track() -> ChordTrackState {
@@ -817,7 +1355,7 @@ mod tests {
     #[test]
     fn the_playing_chord_follows_the_step() {
         // Dm7 and G7 for a bar, then Cmaj7 for two.
-        let chords = preset("Jazz walk").chords;
+        let chords = &preset("Jazz walk");
         assert_eq!(chord_at(chords, 0).map(|(chord, _)| chord), Some(0));
         assert_eq!(chord_at(chords, 16).map(|(chord, _)| chord), Some(1));
         assert_eq!(chord_at(chords, 63), Some((2, 1.0)));
@@ -827,21 +1365,52 @@ mod tests {
     #[test]
     fn a_clip_takes_a_sequences_name_but_never_overwrites_yours() {
         let mut track = track();
-        track.put_sequence(0, preset("Rock"));
+        track.set_chords(0, preset("Rock"), &choices());
         assert_eq!(track.clip_name(0), Some("Rock"));
-        track.put_sequence(0, preset("Fifties"));
+        track.set_chords(0, preset("Fifties"), &choices());
         assert_eq!(track.clip_name(0), Some("Fifties"));
         track.clip_names[0] = Some("A part".to_string());
-        track.put_sequence(0, preset("Blues"));
+        track.set_chords(0, preset("Blues"), &choices());
         assert_eq!(track.clip_name(0), Some("A part"));
-        assert_eq!(track.clips[0].as_deref(), Some(preset("Blues").chords));
+        assert_eq!(track.clips[0], Some(preset("Blues")));
+    }
+
+    #[test]
+    fn a_changed_sequence_loses_its_name_and_gets_it_back() {
+        let mut track = track();
+        track.set_chords(0, preset("Rock"), &choices());
+        assert!(!track.holds_own_chords(0, &choices()));
+        let mut chords = preset("Rock");
+        chords[0].toggle(Extra::Seventh);
+        track.set_chords(0, chords, &choices());
+        assert_eq!(track.clip_label(0), "C7 Bb F C");
+        assert!(track.holds_own_chords(0, &choices()));
+        track.set_chords(0, preset("Rock"), &choices());
+        assert_eq!(track.clip_label(0), "Rock");
+    }
+
+    #[test]
+    fn chords_move_change_and_go_but_one_always_stays() {
+        let mut chords = preset("Pop anthem");
+        assert_eq!(edit_chords(&mut chords, 0, ChordEdit::MoveLeft), None);
+        assert_eq!(edit_chords(&mut chords, 0, ChordEdit::MoveRight), Some(1));
+        assert_eq!(sequence_names(&chords), "G C Am F");
+        assert_eq!(edit_chords(&mut chords, 3, ChordEdit::MoveRight), None);
+        assert_eq!(edit_chords(&mut chords, 3, ChordEdit::Remove), Some(2));
+        assert_eq!(sequence_names(&chords), "G C Am");
+        let minor = Chord::new(7, ChordKind::Minor);
+        assert_eq!(edit_chords(&mut chords, 0, ChordEdit::Set(minor)), Some(0));
+        assert_eq!(edit_chords(&mut chords, 0, ChordEdit::Set(minor)), None);
+        assert_eq!(sequence_names(&chords), "Gm C Am");
+        chords.truncate(1);
+        assert_eq!(edit_chords(&mut chords, 0, ChordEdit::Remove), None);
     }
 
     #[test]
     fn scene_1_plays_clip_1_once_it_has_a_sequence() {
         let mut track = track();
         assert_eq!(track.scene_pick(0), None);
-        track.put_sequence(0, preset("Rock"));
+        track.set_chords(0, preset("Rock"), &choices());
         assert_eq!(track.scene_pick(0), Some(0));
         assert_eq!(track.scenes_using(0), vec![0]);
         track.delete_clip(0);
@@ -851,7 +1420,7 @@ mod tests {
     #[test]
     fn a_chord_track_survives_saving() {
         let mut track = track();
-        track.put_sequence(2, preset("Blues"));
+        track.set_chords(2, preset("Blues"), &choices());
         track.launched = Some(2);
         track.muted = true;
         let saved = track.to_project();

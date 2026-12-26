@@ -12,7 +12,7 @@ These were optional or "if cheap" in the specs. Check the code before treating t
  
 ## Next
 
-- **Chord pads, part 2:** edit chords (7, maj 7, 9, 11, 13), build your own sequences, save them to the list, and the Glass and Strings sounds. Approved; see the chord pads spec.
+- **Glass and Strings sounds** for chord tracks. Approved; waiting until Peet has heard Warm. See the chord pads spec.
 - **Master reverb,** which would help the pads most: the output is mono and dry today.
 - **Undo** for clip, scene and track edits, so a stray delete during a jam is one keypress away from fixed.
 - **"Leave it playing"** as a scene choice, so a scene can change the drums without touching the bass. Wait until the kids ask for it.
