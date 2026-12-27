@@ -4566,16 +4566,18 @@ impl MononymApp {
                         painter.text(
                             rect.center(),
                             egui::Align2::CENTER_CENTER,
-                            "+",
-                            egui::FontId::proportional(16.0),
+                            "■",
+                            egui::FontId::proportional(12.0),
                             SECONDARY,
                         );
                     }
                     let response = response.on_hover_text(
-                        "Stops this track in this scene. Double-click to make a new clip here, or right-click to pick one",
+                        "Stop this track on the next bar. Right-click to put a clip here",
                     );
-                    if response.double_clicked() && has_free_slot {
-                        new_clip_in_scene = Some((lane, scene));
+                    // Not on a double-click as well: its first click would
+                    // already have stopped the track.
+                    if response.clicked() {
+                        action = Some(PerformAction::StopLane(lane));
                     }
                     response.context_menu(|ui| {
                         if !choices.is_empty() {

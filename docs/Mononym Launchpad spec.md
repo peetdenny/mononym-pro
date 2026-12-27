@@ -18,7 +18,7 @@ Plug in the Launchpad Mini MK3 and it becomes the Perform grid: press a pad to l
 | User | Stop all clips |
 | ▲ ▼ and Keys | Nothing for now, and unlit |
 
-- **Empty pads stop their track** (Peet's choice after playing it, 2026-12-27; at first they did nothing). You can start a scene, swap in clips from other scenes, and drop a track out again, all from the grid. It's also what the empty cell means in a scene. The playing clip blinks until the bar, and pressing it again before then keeps it going by relaunching it from its start.
+- **Empty pads stop their track** (Peet's choice after playing it, 2026-12-27; at first they did nothing). You can start a scene, swap in clips from other scenes, and drop a track out again, all from the grid. It's also what the empty cell means in a scene. Clicking an empty cell with the mouse does the same. The playing clip blinks until the bar, and pressing it again before then keeps it going by relaunching it from its start.
 - **Holding Drums** still stops any track, for a column with no empty pad.
 - **Empty scenes do nothing**, as with the mouse.
 - **The pads work in every view**, so one person can play while the other edits a pattern. (Keys 1 to 8 stay Perform only, because they're easy to hit by accident.)
