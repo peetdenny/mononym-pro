@@ -35,6 +35,18 @@ fn main() {
         watch(&format!("{git_dir}/packed-refs"));
     }
     println!("cargo:rerun-if-changed=build.rs");
+
+    // The icon and version Windows shows for the .exe.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        const ICON: &str = "assets/icon/mononym.ico";
+        println!("cargo:rerun-if-changed={ICON}");
+        winresource::WindowsResource::new()
+            .set_icon(ICON)
+            .set("ProductName", "Mononym")
+            .set("FileDescription", "Mononym")
+            .compile()
+            .expect("couldn't add the icon to the .exe");
+    }
 }
 
 /// Watch a file only if it exists: a missing one would rebuild every time.

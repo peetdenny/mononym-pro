@@ -156,7 +156,13 @@ impl Engine {
         let device_lost = Arc::new(AtomicBool::new(false));
         let lost_flag = Arc::clone(&device_lost);
         let err_fn = move |err: cpal::Error| {
-            lost_flag.store(true, Ordering::Relaxed);
+            // These two can crackle, but the sound carries on.
+            if !matches!(
+                err.kind(),
+                cpal::ErrorKind::RealtimeDenied | cpal::ErrorKind::Xrun
+            ) {
+                lost_flag.store(true, Ordering::Relaxed);
+            }
             eprintln!("mononym audio error: {err}");
         };
         let stream = match sample_format {

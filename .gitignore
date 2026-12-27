@@ -22,5 +22,5 @@ chatLanguageModels.json
 Thumbs.db
 desktop.ini
 
-# Mac packaging output (scripts/package-macos.sh)
+# Packaging output (scripts/package-*.sh)
 /dist/

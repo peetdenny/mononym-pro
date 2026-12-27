@@ -83,7 +83,7 @@ The users are Peet and his son (8). It's an instrument for playing around, not a
 - Keyboard shortcuts:
   - Space: play/stop
   - R: record
-  - Cmd+N, Cmd+O, Cmd+S and Cmd+Shift+S: new, open, save and save as
+  - Cmd+N, Cmd+O, Cmd+S and Cmd+Shift+S: new, open, save and save as (Ctrl on Windows)
   - In the Perform view only: 1–8 launch scenes 1 to 8, and 0 stops all clips
   - None of these fire while a text or number field has focus.
 - Messages say what happened and what to do next, in plain language. The app never crashes on bad input or a failed write, and never loses the open project.

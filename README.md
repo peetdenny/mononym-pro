@@ -16,6 +16,10 @@ Download the latest `.dmg` from [Releases](https://github.com/peetdenny/mononym-
 
 Mononym isn't signed with an Apple Developer ID yet, so the first time you open it macOS says it "could not verify Mononym is free of malware". Click **Done**, then open **System Settings → Privacy & Security**, scroll to Security, and click **Open Anyway** next to Mononym. After that it opens normally. (On macOS 14 or earlier, right-click the app and choose **Open** instead.)
 
+## Trying it on Windows
+
+There's no Windows download on Releases yet. The [Windows build](https://github.com/peetdenny/mononym-pro/actions/workflows/windows.yml) workflow makes a `.zip` for 64-bit Windows 10 and 11, attached to each run (you need to be signed in to GitHub to download it). The notes inside it say how to open the app, which isn't signed.
+
 ## Running it from source
 
 You need a recent stable Rust toolchain (edition 2024, Rust 1.85 or later).
@@ -26,7 +30,7 @@ cargo run --release -p mononym-app
 
 Then choose a folder of samples (WAV, FLAC, MP3, OGG or AIFF) with **Choose folder…**, or drag one onto the window.
 
-Shortcuts: Space plays and stops, R records, and Cmd+N, Cmd+O, Cmd+S and Cmd+Shift+S are new, open, save and save as.
+Shortcuts: Space plays and stops, R records, and Cmd+N, Cmd+O, Cmd+S and Cmd+Shift+S are new, open, save and save as. On Windows, use Ctrl instead of Cmd.
 
 ## Playing with a Launchpad
 
@@ -71,7 +75,7 @@ Releases are built by GitHub Actions ([`.github/workflows/macos-release.yml`](.g
 
 The tag has to match the version in `Cargo.toml`: if you tag `v0.2.0` while `Cargo.toml` says `0.1.0`, the run fails and nothing is published. Delete the tag (`git push origin :v0.2.0 && git tag -d v0.2.0`), fix the version and tag again. The app shows the same version in its corner, with the commit it was built from.
 
-To build the `.dmg` on your own Mac without releasing, run `scripts/package-macos.sh`; it lands in `dist/`.
+To build the `.dmg` on your own Mac without releasing, run `scripts/package-macos.sh`; it lands in `dist/`. `scripts/package-windows.sh` does the same for the Windows `.zip`, on a Windows PC.
 
 ## Licence
 

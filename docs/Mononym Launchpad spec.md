@@ -58,7 +58,7 @@ A new project has 6 columns (3 Rhythm, 2 rolls, 1 chord track), so it fits. Past
 
 - **Presses go through the existing `PerformAction`**, so pads, mouse and keys behave alike. Play / stop uses the same function as Space.
 - **MIDI never touches the audio thread.** The `midir` crate (0.11, MIT licence) receives presses on its own thread and passes them to the UI, which wakes up and acts on them.
-- The app uses the device's "LPMiniMK3 MIDI" port in Programmer mode, where every pad and button is ours to light in full RGB.
+- The app uses the device's "LPMiniMK3 MIDI" port in Programmer mode, where every pad and button is ours to light in full RGB. On Windows the two ports can share one name, with the second called "MIDIIN2 (…)" or "MIDIOUT2 (…)"; the app picks that second one. That follows the documentation and hasn't been tried with a real Launchpad on Windows.
 - Only lights that changed are sent.
 - A new module, `launchpad.rs`, holds three pure functions: press to action, app state to lights, and lights to MIDI bytes. A thin wrapper around them does the connecting.
 - The project format doesn't change.
