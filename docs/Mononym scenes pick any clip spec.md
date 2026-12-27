@@ -15,7 +15,7 @@ Today scene n is "clip slot n on every track", so a scene can only combine 1.1 +
 ## Making and seeing scenes
 
 - **Save what's playing:** right-click a scene and choose **Save what's playing**. Each track's playing clip (or a clip queued for the next bar) goes into the scene, and silent tracks are saved as stop. If the scene already has choices, it asks "Replace scene 3 with what's playing?" first. You jam by clicking clips, and when it sounds good you keep it.
-- **Clear scene:** right-click a scene and choose **Clear**. An empty scene shows its name dimmed. Clicking it does nothing, and its tooltip says "Right-click to save what's playing".
+- **Clear scene:** right-click a scene and choose **Clear**. An empty scene shows its name dimmed. Clicking it or pressing its number key does nothing, and its tooltip says "Right-click to save what's playing".
 - **Seeing a scene:** it's the row. Hovering a scene button also outlines that row's cells and the ■ under each track it stops.
 - **Cell menu (right-click):** on a filled cell, Rename clip, Edit clip, **Play clip ▸** (any other of that track's clips) and **Remove from scene** (the cell empties; the clip stays). On an empty cell, Play clip ▸ and **New clip** (makes a clip in the track's first free slot, copying the playing clip, and puts it in this cell). Double-clicking an empty cell is New clip. A single click on a filled cell launches that clip on its own from the next bar; on an empty cell it does nothing.
 - **Lit scene:** as now, a scene lights amber when exactly its choices are playing (stopped tracks silent).
