@@ -2,7 +2,7 @@
 #
 # Runs on pull requests that touch the code or the packaging, and by hand from
 # the Actions tab. The app is kept as a workflow artifact, which needs a GitHub
-# sign-in to download. Nothing is published to Releases yet.
+# sign-in to download. release.yml also calls this, to publish it for a tag.
 name: Windows build
 
 on:
@@ -16,9 +16,12 @@ on:
       - "scripts/package-windows.sh"
       - "scripts/windows-read-me.txt"
   workflow_dispatch:
+  workflow_call:
 
 concurrency:
-  group: windows-${{ github.ref }}
+  # When release.yml calls this, github.workflow is its name, so the two don't
+  # cancel each other.
+  group: windows-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
