@@ -1805,7 +1805,12 @@ impl MononymApp {
             return;
         };
         let color = track_color(self.rolls[roll].colour);
-        let label = RichText::new(format!("Keyboard: Roll {}", roll + 1)).color(color);
+        let label = RichText::new(format!(
+            "Keyboard: Roll {} · {}",
+            roll + 1,
+            self.keyboard_settings.keys.label()
+        ))
+        .color(color);
         let mut chosen = self.keyboard_settings.keys;
         ui.menu_button(label, |ui| {
             ui.label(RichText::new("Keys").color(SECONDARY));
@@ -1822,13 +1827,18 @@ impl MononymApp {
         })
         .response
         .on_hover_text("Your MIDI keyboard plays this roll. Click another roll to play that one.");
-        if chosen != self.keyboard_settings.keys {
-            self.keyboard_settings.keys = chosen;
-            if let Err(err) = self.keyboard_settings.save(&self.config_dir) {
-                self.status = Some(format!(
-                    "Couldn’t save the keyboard setting: {err}. It will go back to how it was next time Mononym opens."
-                ));
-            }
+        self.set_key_layout(chosen);
+    }
+
+    fn set_key_layout(&mut self, layout: KeyLayout) {
+        if layout == self.keyboard_settings.keys {
+            return;
+        }
+        self.keyboard_settings.keys = layout;
+        if let Err(err) = self.keyboard_settings.save(&self.config_dir) {
+            self.status = Some(format!(
+                "Couldn’t save the keyboard setting: {err}. It will go back to how it was next time Mononym opens."
+            ));
         }
     }
 
@@ -2508,7 +2518,13 @@ impl MononymApp {
             )
             .on_hover_text("The steps of the tuning in your scale. Other rows are dimmed.");
         });
-        self.tuning.scale = Some(chosen);
+        if chosen != scale {
+            self.tuning.scale = Some(chosen);
+            // Someone choosing notes wants the keys to play them.
+            if self.keyboard.is_connected() {
+                self.set_key_layout(KeyLayout::Scale);
+            }
+        }
     }
 
     fn rolls_view(&mut self, ui: &mut egui::Ui) {

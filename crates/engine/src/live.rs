@@ -134,6 +134,15 @@ impl LiveKeys {
         self.sounding = [None; KEYS];
     }
 
+    /// Ends every note sounding on one roll, sustained or not.
+    pub fn end_track(&mut self, track: u8, notes: &mut impl FnMut(LiveNote)) {
+        for key in 0..KEYS {
+            if self.sounding[key] == Some(track) {
+                self.end(key, notes);
+            }
+        }
+    }
+
     fn end(&mut self, key: usize, notes: &mut impl FnMut(LiveNote)) {
         if let Some(track) = self.sounding[key].take() {
             notes(LiveNote::Off {

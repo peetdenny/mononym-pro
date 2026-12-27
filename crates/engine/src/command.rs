@@ -304,6 +304,14 @@ pub enum TrackVoice {
 }
 
 impl TrackVoice {
+    /// Whether this is the same sound, whatever its root note.
+    pub fn same_sound(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Sample { id: a, .. }, Self::Sample { id: b, .. }) => a == b,
+            _ => self == other,
+        }
+    }
+
     /// Whether this plays a chord lane, with exact pitches.
     pub fn is_chords(self) -> bool {
         matches!(self, Self::Pad(_) | Self::SamplePad { .. })

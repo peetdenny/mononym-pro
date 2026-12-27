@@ -9,9 +9,9 @@ Plug in the Keystation Mini 32 MK3 and its keys play the selected roll, with tha
 ## Part 1: playing
 
 - **Plug and play.** The app looks for a keyboard every couple of seconds, as it does for the Launchpad. Any MIDI keyboard should work, not only this one.
-- **The keys play the selected roll** in every view, whether or not the music is running. "Keyboard: Roll 1" at the bottom left of the window shows which, in that roll's colour, and clicking it opens the Keys setting. Click another roll in the Rolls view to play that one. If you switch rolls while holding a key, the held note finishes on the roll it started on.
+- **The keys play the selected roll** in every view, whether or not the music is running. "Keyboard: Roll 1 · Like a piano" at the bottom left of the window shows which, in that roll's colour, and how the keys are mapped. Clicking it opens the Keys setting. Click another roll in the Rolls view to play that one. If you switch rolls while holding a key, the held note finishes on the roll it started on.
 - **Velocity counts:** harder is louder.
-- **Stop silences held keys too,** and so does changing the tuning. Press a key again to hear it.
+- **Stop silences held keys too,** and so does changing the tuning. Press a key again to hear it. Choosing another sound for the roll ends notes still held on the old one, so Sustain can't leave it ringing underneath.
 - **The Sustain button holds notes.** The volume knob, pitch bend and modulation do nothing for now.
 - **It goes through the roll's level, mute and solo,** and is included in audio recordings (R). So recording the *sound* of your playing works as soon as part 1 is in.
 - **The Launchpad works at the same time.** They're separate connections, so one of you can launch clips while the other plays.

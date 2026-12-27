@@ -559,8 +559,20 @@ impl AudioProcessor {
                 self.sequencer
                     .set_chord_lane(track as usize, voice.is_chords());
                 // Notes already sounding finish on the voice they started on.
+                // Ones played by hand end now: Sustain could hold them under
+                // the new sound for good.
                 if let Some(slot) = self.voices.get_mut(track as usize) {
-                    *slot = voice;
+                    let old = std::mem::replace(slot, voice);
+                    if !old.same_sound(voice) {
+                        let synth = &mut self.synth;
+                        let sampler = &mut self.sampler;
+                        self.live.end_track(track, &mut |note| {
+                            if let LiveNote::Off { track, key } = note {
+                                synth.note_off_key(track, key);
+                                sampler.key_off(track, key);
+                            }
+                        });
+                    }
                 }
             }
             Command::SetRhythm(update) => {
@@ -1317,6 +1329,39 @@ mod tests {
             harness.peak(4096);
             assert_eq!(harness.peak(512), 0.0);
         }
+    }
+
+    #[test]
+    fn keys_on_a_sampled_roll_play_only_the_sample() {
+        let mut harness = keyboard(true);
+        // Roll 1 has a synth sound, as in a new project.
+        harness.send(Command::SetPlaying(true));
+        for key in 48..72 {
+            harness.keys.send(down(key));
+            harness.peak(512);
+            assert_eq!(harness.processor.synth.held_voices(), 0);
+            harness.keys.send(KeyEvent::Up { key });
+        }
+    }
+
+    #[test]
+    fn choosing_another_sound_ends_sustained_notes_of_the_old_one() {
+        let mut harness = keyboard(false);
+        harness.keys.send(KeyEvent::Sustain(true));
+        harness.keys.send(down(60));
+        harness.keys.send(KeyEvent::Up { key: 60 });
+        harness.peak(512);
+        assert_eq!(harness.processor.synth.held_voices(), 1);
+        harness.send(Command::SetTrackVoice {
+            track: 0,
+            voice: TrackVoice::Sample {
+                id: Some(1),
+                root: Cents::C4,
+            },
+        });
+        harness.keys.send(down(64));
+        harness.peak(512);
+        assert_eq!(harness.processor.synth.held_voices(), 0);
     }
 
     #[test]

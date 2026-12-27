@@ -13,7 +13,7 @@ This is better than "Like a piano" alone, where 7 of the 19 notes can't be reach
 - **A Scale button at the top of the Rolls view** opens a ring with a dot for every note in the tuning, placed by pitch. The scale's 7 notes are filled in and named after the white keys that play them. The button isn't beside Tuning because the top bar has no room at 1280 × 760.
 - **Click a dot and the nearest note moves to it.** The first note never moves.
 - **It starts on the 7 notes nearest a major scale,** so the white keys sound familiar straight away. In 19-EDO those are steps 0, 3, 6, 8, 11, 14 and 17. Moving one dot and hearing the tune change is the lesson.
-- **A third Keys setting, "Scale",** puts the 7 notes on the white keys. The other two stay for playing outside the scale.
+- **A third Keys setting, "Scale",** puts the 7 notes on the white keys. The other two stay for playing outside the scale. Clicking a dot with a keyboard plugged in switches Keys to Scale, so the keys play the notes you just chose.
 - **Always 7 notes,** so there's never a white key with no note. 5-note or 9-note scales wouldn't fit the white keys, so they're left out.
 - **Back to nearest major** undoes your changes.
 - **Changing tuning** starts again from its nearest-major scale. Just major already has exactly 7 notes, so its white keys simply play them.
