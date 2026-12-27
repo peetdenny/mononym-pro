@@ -55,7 +55,7 @@ Scene 8
 The Perform view is for playing, so **a click launches**. That's the opposite of the Rhythm view's clip strip, where a click only selects so you can edit safely.
 
 - **Click a clip:** launch it on the next bar. Clicking a queued clip again keeps it queued.
-- **Click an empty cell:** nothing (Peet's decision, so a stray tap doesn't stop a track). Stopping a track is the ■ under its column.
+- **Click an empty cell:** stops that track on the next bar, the same as the ■ under its column (changed by Peet on 2026-12-27; it did nothing at first).
 - **Click a scene button:** launch the scene.
 - **Right-click a clip:** Rename, or **Edit** (opens the Rhythm view with that track and clip selected). Delete clip was replaced in PR 6 by Remove from scene: clips are deleted only in the Rhythm view.
 - **Right-click an empty cell:** New clip (copies the track's playing clip, as + does in the strip), without launching it.
@@ -97,6 +97,6 @@ Roll clips (step 3). Changing the number of scenes, or reordering scenes and cli
 
 ## Decisions (21 December 2026)
 
-1. Clicking an empty cell does nothing. Each track has a ■ under its column.
+1. Clicking an empty cell does nothing. Each track has a ■ under its column. (Changed on 2026-12-27: it stops the track.)
 2. Number keys 1–8 launch scenes and 0 stops all clips, in the Perform view only.
 3. Capture playing clips is left for later.

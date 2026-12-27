@@ -240,9 +240,12 @@ impl Surface {
                 if self.stop_held {
                     return Some(Command::StopLane(lane));
                 }
-                // An empty pad does nothing, so a stray press can't silence
-                // a track.
-                track.picks[row].map(|slot| Command::Launch { lane, slot })
+                // An empty pad stops its track, as the scene in that row
+                // would.
+                Some(match track.picks[row] {
+                    Some(slot) => Command::Launch { lane, slot },
+                    None => Command::StopLane(lane),
+                })
             }
             Button::Scene(scene) => {
                 (!board.scene_is_empty(scene)).then_some(Command::LaunchScene(scene))
@@ -630,8 +633,25 @@ mod tests {
             surface.press(pad(2, 1), true, &board),
             Some(Command::Launch { lane: 1, slot: 5 })
         );
-        assert_eq!(surface.press(pad(3, 1), true, &board), None, "empty cell");
         assert_eq!(surface.press(pad(0, 4), true, &board), None, "no track");
+    }
+
+    #[test]
+    fn an_empty_pad_stops_only_its_own_track() {
+        let mut surface = Surface::default();
+        let mut now = board((0..10).map(|_| lane(&[(0, 0)])).collect());
+        let stop = |surface: &mut Surface, now: &Board, down| surface.press(pad(3, 1), down, now);
+        assert_eq!(stop(&mut surface, &now, true), Some(Command::StopLane(1)));
+        assert_eq!(stop(&mut surface, &now, false), None, "letting go");
+        surface.press(Button::Right, true, &now);
+        assert_eq!(
+            stop(&mut surface, &now, true),
+            Some(Command::StopLane(2)),
+            "the track shown there after moving along"
+        );
+        now.lanes.truncate(1);
+        surface.first_lane = 0;
+        assert_eq!(stop(&mut surface, &now, true), None, "no track");
     }
 
     #[test]

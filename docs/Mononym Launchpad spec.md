@@ -10,7 +10,7 @@ Plug in the Launchpad Mini MK3 and it becomes the Perform grid: press a pad to l
 
 | On the Launchpad | In Mononym |
 |---|---|
-| 8 × 8 pads | The Perform grid. Column = track, row = scene, same order as on screen. Pressing a pad launches that clip on the next bar. |
+| 8 × 8 pads | The Perform grid. Column = track, row = scene, same order as on screen. Pressing a pad launches that clip on the next bar. Pressing an empty pad stops that column's track on the next bar. |
 | Right-hand column, top to bottom | Launch scenes 1 to 8 |
 | ◀ ▶ | Move one track left or right, when there are more than 8 tracks |
 | Session | Play / stop |
@@ -18,7 +18,8 @@ Plug in the Launchpad Mini MK3 and it becomes the Perform grid: press a pad to l
 | User | Stop all clips |
 | ▲ ▼ and Keys | Nothing for now, and unlit |
 
-- **Empty pads do nothing**, as with the mouse, so a stray press can't silence a track. Ableton stops the track instead. Holding Drums is the deliberate way to do that here.
+- **Empty pads stop their track** (Peet's choice after playing it, 2026-12-27; at first they did nothing). You can start a scene, swap in clips from other scenes, and drop a track out again, all from the grid. It's also what the empty cell means in a scene. Clicking an empty cell with the mouse does the same. The playing clip blinks until the bar, and pressing it again before then keeps it going by relaunching it from its start.
+- **Holding Drums** still stops any track, for a column with no empty pad.
 - **Empty scenes do nothing**, as with the mouse.
 - **The pads work in every view**, so one person can play while the other edits a pattern. (Keys 1 to 8 stay Perform only, because they're easy to hit by accident.)
 - **Pads can't edit, delete, record or save.**
@@ -70,7 +71,7 @@ A new project has 6 columns (3 Rhythm, 2 rolls, 1 chord track), so it fits. Past
 
 ## Tests
 
-- Without hardware: every pad and button gives the right action, scrolled or not; empty pads and scenes do nothing; holding Drums stops the right track; lights for each state; exact MIDI bytes; old presses are dropped.
+- Without hardware: every pad and button gives the right action, scrolled or not; empty pads stop their own track; empty scenes do nothing; holding Drums stops the right track; lights for each state; exact MIDI bytes; old presses are dropped.
 - With hardware, by Peet: a short checklist in the pull request covering lights, colours, unplugging, and the three risks above.
 
 ## Left out for now
