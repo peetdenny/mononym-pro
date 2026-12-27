@@ -2484,12 +2484,14 @@ impl MononymApp {
     }
 
     /// The scale: which seven of the tuning's notes to play. Its button
-    /// opens a ring with a dot for every note.
+    /// opens a ring with a dot for every note. Beside it, while a MIDI
+    /// keyboard is plugged in, is how its keys play the tuning.
     fn scale_controls(&mut self, ui: &mut egui::Ui) {
         let Some(scale) = self.tuning.scale else {
             return;
         };
         let mut chosen = scale;
+        let mut layout = self.keyboard_settings.keys;
         ui.horizontal(|ui| {
             let config = egui::containers::menu::MenuConfig::new()
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
@@ -2517,7 +2519,16 @@ impl MononymApp {
                     .color(SECONDARY),
             )
             .on_hover_text("The steps of the tuning in your scale. Other rows are dimmed.");
+            if self.keyboard.is_connected() {
+                ui.separator();
+                ui.label("Keyboard keys");
+                for choice in KeyLayout::ALL {
+                    ui.selectable_value(&mut layout, choice, choice.label())
+                        .on_hover_text(choice.hint());
+                }
+            }
         });
+        self.set_key_layout(layout);
         if chosen != scale {
             self.tuning.scale = Some(chosen);
             // Someone choosing notes wants the keys to play them.
