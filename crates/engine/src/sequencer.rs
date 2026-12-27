@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::clock::{BAR_TICKS, ROLL_TICKS_PER_STEP};
 use crate::command::{MAX_CLIPS, MAX_STEPS, MAX_TRACKS, TrackNotes};
+use crate::note_take::ClipPlace;
 use crate::rhythm::Queued;
 
 /// The step a stopped roll reports: none.
@@ -133,7 +134,12 @@ pub struct Sequencer {
     /// The playing clip has an edit in the bank that isn't playing yet.
     edit_waiting: [bool; MAX_TRACKS],
     shared: Arc<RollShared>,
+    /// The step each roll plays next.
     step: [usize; MAX_TRACKS],
+    /// The step each roll is on.
+    current: [usize; MAX_TRACKS],
+    /// Ticks since the last step boundary; `None` before the first.
+    into_step: Option<u64>,
     /// Samples in one 16th-note roll step.
     samples_per_step: f64,
     bpm: f64,
@@ -155,6 +161,8 @@ impl Sequencer {
             edit_waiting: [false; MAX_TRACKS],
             shared: Arc::new(RollShared::default()),
             step: [0; MAX_TRACKS],
+            current: [0; MAX_TRACKS],
+            into_step: None,
             samples_per_step: 0.0,
             bpm: 120.0,
             sample_rate: sample_rate.max(1.0),
@@ -169,6 +177,24 @@ impl Sequencer {
     fn update_step_duration(&mut self) {
         // Rolls stay on 16ths: a quarter of a beat.
         self.samples_per_step = self.sample_rate * 60.0 / (self.bpm * 4.0);
+    }
+
+    /// Where a roll's clip is: playing, about to start on the next bar, or
+    /// neither. `clock_tick` is the next master tick.
+    pub fn place(&self, track: usize, slot: u8, clock_tick: u64) -> ClipPlace {
+        if !self.playing || track >= MAX_TRACKS {
+            return ClipPlace::Silent;
+        }
+        match (self.playing_clip[track], self.into_step) {
+            (Some(playing), Some(into_step)) if playing == slot => ClipPlace::At {
+                ticks: self.current[track] as u64 * ROLL_TICKS_PER_STEP + into_step,
+                steps: self.tracks[track].steps,
+            },
+            // Play was pressed and the first tick hasn't come.
+            (Some(playing), None) if playing == slot => ClipPlace::Starting { ticks: 0 },
+            _ if self.queued[track] == Some(Queued::Clip(slot)) => ClipPlace::starting(clock_tick),
+            _ => ClipPlace::Silent,
+        }
     }
 
     /// Sets the notes a roll plays now, copying them into storage the
@@ -377,6 +403,10 @@ impl Sequencer {
         }
     }
 
+    pub fn is_playing(&self) -> bool {
+        self.playing
+    }
+
     pub fn set_playing(&mut self, playing: bool) {
         if playing != self.playing {
             // Queued launches land when the transport starts or stops; the
@@ -387,6 +417,7 @@ impl Sequencer {
         }
         if playing && !self.playing {
             self.step = [0; MAX_TRACKS];
+            self.into_step = None;
             self.sounding = [None; MAX_SOUNDING];
             self.sample = 0;
         }
@@ -487,9 +518,15 @@ impl Sequencer {
                 activity(StepActivity::Step { track, step });
             }
             self.start_due_notes(activity);
+            self.current = self.step;
+            self.into_step = Some(0);
             for (step, track) in self.step.iter_mut().zip(self.tracks.iter()) {
                 *step = (*step + 1) % track.steps.max(1) as usize;
             }
+        } else if tick.is_some()
+            && let Some(into_step) = &mut self.into_step
+        {
+            *into_step += 1;
         }
         self.sample = self.sample.wrapping_add(1);
     }

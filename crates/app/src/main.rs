@@ -5,6 +5,7 @@ mod chords;
 mod keyboard;
 mod launchpad;
 mod library;
+mod note_takes;
 mod project;
 mod registry;
 mod roll_edit;
@@ -30,8 +31,9 @@ use mononym_core::tuning::{Cents, TuningSystem};
 use mononym_engine::{
     Clip, Engine, LaneParams, MAX_CLIPS, MAX_NOTES, MAX_RHYTHM, MAX_STEPS, MAX_TRACKS, NoteEvent,
     PPQ, Phase, Queued, RHYTHM_STEP_LENGTHS, RhythmShared, RhythmUpdate, RollMix, RollShared,
-    SampleData, Take, TrackNotes, TrackVoice, Waveform, dbfs,
+    SampleData, Take, TakeState, TakeTarget, TrackNotes, TrackVoice, Waveform, dbfs,
 };
+use note_takes::NoteTake;
 use project::{
     PROJECT_VERSION, Project, ProjectView, RhythmSettings, Roll, RollClip, RollNote, SampleToStore,
 };
@@ -59,6 +61,7 @@ const BUILD: &str = concat!(
     ", build ",
     env!("MONONYM_BUILD")
 );
+const RECORD: Color32 = Color32::from_rgb(0xE0, 0x5A, 0x5A);
 const ERROR: Color32 = Color32::from_rgb(0xFF, 0x76, 0x76);
 const TRACK_COLORS: [Color32; 8] = [
     Color32::from_rgb(0x5A, 0xA9, 0xE6),
@@ -1422,6 +1425,12 @@ struct MononymApp {
     keyboard_settings: KeyboardSettings,
     /// The roll, layout and tuning the engine last got for the keyboard.
     keyboard_sent: Option<(Option<usize>, KeyLayout, Tuning)>,
+    /// The last take of notes recorded from the keyboard, which can be
+    /// removed again.
+    note_take: Option<NoteTake>,
+    /// Whether that take is still going, or waiting for its clip.
+    recording_notes: bool,
+    next_take_id: u16,
     status: Option<String>,
     /// The status text seen last frame, and when it first appeared.
     status_seen: Option<String>,
@@ -1533,6 +1542,9 @@ impl MononymApp {
             keyboard: Keyboard::default(),
             keyboard_settings: KeyboardSettings::default(),
             keyboard_sent: None,
+            note_take: None,
+            recording_notes: false,
+            next_take_id: 1,
             status: None,
             status_seen: None,
             status_since: None,
@@ -1842,6 +1854,176 @@ impl MononymApp {
         }
     }
 
+    /// The Record notes button of a roll, and Remove last take once there is
+    /// one to remove.
+    fn note_take_controls(&mut self, ui: &mut egui::Ui, track: usize) {
+        let mine = self
+            .note_take
+            .as_ref()
+            .filter(|take| usize::from(take.target.track) == track);
+        let recording = mine.is_some() && self.recording_notes;
+        let removable = mine.is_some_and(|take| !take.is_empty());
+        let mut toggle = false;
+        if recording || self.keyboard.is_connected() {
+            let state = mine
+                .zip(self.engine.as_ref())
+                .and_then(|(take, engine)| engine.take_state().state(take.target.id));
+            let waiting = recording && state != Some(TakeState::Recording);
+            let (label, hint) = match (recording, waiting) {
+                (false, _) => (
+                    "Record notes",
+                    "What you play on the keyboard goes into this clip",
+                ),
+                (true, true) if !self.playing => ("Press Play", "Recording begins with the music"),
+                (true, true) => ("Waiting for bar", "Recording begins when this clip starts"),
+                (true, false) => ("Recording", "Click to stop recording notes"),
+            };
+            let filled = recording && !waiting;
+            let button = egui::Button::new(RichText::new(label).size(12.0).color(if filled {
+                BG
+            } else if recording {
+                RECORD
+            } else {
+                TEXT
+            }))
+            .fill(if filled { RECORD } else { INPUT })
+            .min_size(egui::vec2(108.0, 20.0));
+            ui.separator();
+            toggle = ui.add(button).on_hover_text(hint).clicked();
+        }
+        let remove = removable
+            && ui
+                .button(RichText::new("Remove last take").size(12.0))
+                .on_hover_text("Takes out the notes you just recorded")
+                .clicked();
+        if toggle {
+            if recording {
+                self.stop_recording_notes();
+            } else {
+                self.start_recording_notes(track);
+            }
+        }
+        if remove {
+            self.remove_note_take();
+        }
+    }
+
+    /// Records the keyboard into a roll's selected clip, from when it plays.
+    fn start_recording_notes(&mut self, track: usize) {
+        self.stop_recording_notes();
+        let slot = self.rolls[track].selected;
+        if self.rolls[track].clip().is_none() {
+            self.rolls[track].clips[slot] = Some(RollClipState::default());
+            self.push_roll_clip(track, slot);
+        }
+        // The keys have to play this roll to be recorded into it.
+        self.selected_roll = Some(track);
+        // Already playing, with nothing else queued, it carries on.
+        let (playing, queued) = self.roll_lane_state(track);
+        if playing != Some(slot) || queued.is_some() {
+            self.perform(PerformAction::LaunchClip {
+                lane: Lane::Roll(track),
+                slot,
+            });
+        }
+        let target = TakeTarget {
+            id: self.next_take_id,
+            track: track as u8,
+            slot: slot as u8,
+        };
+        let Some(engine) = &mut self.engine else {
+            return;
+        };
+        match engine.record_notes(Some(target)) {
+            Ok(()) => {
+                self.next_take_id = self.next_take_id.wrapping_add(1).max(1);
+                self.note_take = Some(NoteTake::new(target));
+                self.recording_notes = true;
+            }
+            Err(err) => self.status = Some(engine_error_message(&err)),
+        }
+    }
+
+    /// Notes already played still arrive after this.
+    fn stop_recording_notes(&mut self) {
+        if !std::mem::take(&mut self.recording_notes) {
+            return;
+        }
+        if let Some(engine) = &mut self.engine
+            && let Err(err) = engine.record_notes(None)
+        {
+            self.status = Some(engine_error_message(&err));
+        }
+    }
+
+    /// Puts the notes that have been recorded into their clip, and notices
+    /// when the take has ended by itself.
+    fn collect_recorded_notes(&mut self) {
+        let Some(engine) = &mut self.engine else {
+            return;
+        };
+        // Read first: once it says Off, every note of the take has been sent.
+        let state = self
+            .note_take
+            .as_ref()
+            .and_then(|take| engine.take_state().state(take.target.id));
+        let mut changed = None;
+        let mut full = false;
+        while let Some(recorded) = engine.recorded_note() {
+            let target = recorded.target;
+            let Some(take) = self.note_take.as_mut().filter(|take| take.target == target) else {
+                continue;
+            };
+            let place = (usize::from(target.track), usize::from(target.slot));
+            let clip = self
+                .rolls
+                .get_mut(place.0)
+                .and_then(|roll| roll.clips.get_mut(place.1))
+                .and_then(Option::as_mut);
+            if let Some(clip) = clip {
+                if take.add(&mut clip.notes, recorded.note) {
+                    changed = Some(place);
+                } else {
+                    full = true;
+                }
+            }
+        }
+        if let Some((track, slot)) = changed {
+            // A note being dragged is known by its place in the list, which
+            // may have changed.
+            self.drag = None;
+            self.push_roll_clip(track, slot);
+        }
+        if full {
+            self.status = Some(format!(
+                "This clip is full ({MAX_NOTES} notes). Remove some notes to record more."
+            ));
+        }
+        if state == Some(TakeState::Off) {
+            self.recording_notes = false;
+        }
+    }
+
+    fn remove_note_take(&mut self) {
+        let Some(take) = &mut self.note_take else {
+            return;
+        };
+        let (track, slot) = (
+            usize::from(take.target.track),
+            usize::from(take.target.slot),
+        );
+        if let Some(clip) = self
+            .rolls
+            .get_mut(track)
+            .and_then(|roll| roll.clips.get_mut(slot))
+            .and_then(Option::as_mut)
+        {
+            take.remove(&mut clip.notes);
+            self.drag = None;
+            self.push_roll_clip(track, slot);
+        }
+    }
+
     /// Finds MIDI keyboards, and tells the engine what they play whenever
     /// that changes. The key presses themselves don't come through here.
     fn drive_keyboard(&mut self, ctx: &egui::Context) {
@@ -2025,6 +2207,7 @@ impl MononymApp {
                 &mut roll.soloed,
                 color,
             );
+            self.note_take_controls(ui, track);
         });
         ui.horizontal(|ui| {
             ui.label("Voice");
@@ -3620,6 +3803,13 @@ impl MononymApp {
             Lane::Roll(track) => {
                 if let Some(roll) = self.rolls.get_mut(track) {
                     roll.delete_clip(slot);
+                    if self.note_take.as_ref().is_some_and(|take| {
+                        usize::from(take.target.track) == track
+                            && usize::from(take.target.slot) == slot
+                    }) {
+                        self.stop_recording_notes();
+                        self.note_take = None;
+                    }
                     self.push_roll_clip(track, slot);
                 }
                 return;
@@ -5417,6 +5607,9 @@ impl MononymApp {
         if self.playing {
             self.toggle_playing();
         }
+        // Its take belongs to the project being closed.
+        self.stop_recording_notes();
+        self.note_take = None;
         self.bpm = project.tempo;
         self.master_db = project.master_db;
         self.take_names = project.take_names.clone();
@@ -6271,7 +6464,7 @@ impl MononymApp {
 
     fn record_controls(&mut self, ui: &mut egui::Ui) {
         let recording = self.capture.is_some();
-        let red = Color32::from_rgb(0xE0, 0x5A, 0x5A);
+        let red = RECORD;
         let (rect, response) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::click());
         let painter = ui.painter_at(rect);
         if recording {
@@ -7103,6 +7296,7 @@ impl eframe::App for MononymApp {
         self.shortcuts(ctx);
         self.drive_launchpad(ctx);
         self.drive_keyboard(ctx);
+        self.collect_recorded_notes();
         self.autosave_if_due();
         self.poll_capture();
 

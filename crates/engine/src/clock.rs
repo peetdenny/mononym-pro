@@ -73,6 +73,10 @@ impl Clock {
         self.tick = 1;
     }
 
+    pub fn ticks_per_second(&self) -> f64 {
+        self.ticks_per_sample * self.sample_rate
+    }
+
     pub fn tick_count(&self) -> u64 {
         self.tick
     }

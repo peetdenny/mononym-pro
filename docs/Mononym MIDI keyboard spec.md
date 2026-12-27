@@ -1,6 +1,6 @@
 # Mononym: play and record a roll from a MIDI keyboard
 
-Status: approved by Peet on 2026-12-27, with keys like a piano to begin with. Part 1 (playing) is built and waiting for Peet to try it on the device. Part 2 (recording notes) isn't built yet.
+Status: approved by Peet on 2026-12-27, with keys like a piano to begin with. Part 1 (playing) is built, and Peet has tried it on the device. Part 2 (recording notes) is built and waiting for Peet to try it.
 
 ## Goal
 
@@ -38,18 +38,18 @@ With Every step, the keyboard's Octave buttons still move by 12 keys, so they sh
 
 ## Part 2: recording notes
 
-- **A Record notes button in each roll's header.** It's separate from R, which records audio. Only one roll records at a time.
-- **It records into the selected clip.** If that clip isn't playing, it launches on the next bar and recording begins there. If the music is stopped, recording begins when you press Play.
+- **A Record notes button in each roll's header** while a keyboard is plugged in. It reads "Press Play" or "Waiting for bar" until recording begins, then turns solid red. Pressing it selects that roll, so the keys play it. It's separate from R, which records audio. Only one roll records at a time.
+- **It records into the selected clip.** If that clip isn't playing, it launches on the next bar and recording begins there, and a key pressed just before the bar counts as on it. An empty slot gets a new 16-step clip. If the music is stopped, recording begins when you press Play.
 - **Each time round adds notes,** so you can build a part up in layers. Playing a pitch over an existing note of the same pitch replaces that note.
 - **Notes snap to the nearest 16th,** both start and end, with a minimum of one step. Clips only store whole steps, so looser timing would need a new project format. I'd leave that until you miss it.
-- **Remove last take** takes out everything recorded since you last turned Record notes on and brings back any notes it replaced. The app has no undo yet, and a bad take shouldn't mean deleting notes by hand.
+- **Remove last take** takes out everything recorded since you last turned Record notes on and brings back any notes it replaced. Notes you've edited by hand since then stay. The app has no undo yet, and a bad take shouldn't mean deleting notes by hand.
 - **Recording stops** when you turn it off, press Stop, or that roll changes clip. Keys still held end there.
 
 ### Getting the timing right
 
 - The audio thread stamps each note with its place in the clip, and the UI writes it into the clip afterwards. A slow frame can't move a note.
 - You play along to what you hear, which is slightly behind the engine. The app subtracts the output delay the audio system reports.
-- A note played just before the loop comes round snaps to step 0 of the next pass. It must not sound again straight away, so it's added only once that step has gone by.
+- A note appears in the roll once you let go of the key. One played just before the loop comes round snaps to step 0 of the next pass, and is added only once that step has gone by, so it doesn't sound twice.
 - A note held past the end of the clip stops at the end, as drawn notes do.
 
 ## How it's built
@@ -59,7 +59,8 @@ With Every step, the keyboard's Octave buttons still move by 12 keys, so they sh
 - `keyboard.rs` in the app, beside `launchpad.rs`, finds the keyboards and reads their messages. It skips Launchpads and the ports macOS makes for joining apps together (IAC Driver).
 - Live notes get their own identity in the synth and sampler. A clip's voices are told apart by track and note, so without this the clip could cut off a key you're holding on the same pitch.
 - The audio thread gets the key mapping as a ready-made table, so it does no searching or allocating.
-- Recorded notes are ordinary notes, so clips won't change. The Keys setting belongs to the app (`keyboard.ron` in its settings folder), not the project, so **the project format doesn't change**.
+- `note_take.rs` in the engine works out where each note goes, and sends finished notes to the UI through a lock-free queue. `note_takes.rs` in the app puts them in the clip and takes a take out again.
+- Recorded notes are ordinary notes, so clips don't change. The Keys setting belongs to the app (`keyboard.ron` in its settings folder), not the project, so **the project format doesn't change**.
 
 ## Tests
 
