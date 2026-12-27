@@ -4,6 +4,7 @@ pub mod analysis;
 pub mod clock;
 pub mod command;
 pub mod engine;
+pub mod live;
 pub mod master;
 pub mod recorder;
 pub mod render;
@@ -23,6 +24,7 @@ pub use command::{
     RollMix, TrackNotes, TrackVoice, TuningTable, pad_degree, pad_pitch,
 };
 pub use engine::{Engine, EngineError};
+pub use live::{KEYS, KeyEvent, KeyMap, KeySender, LiveKeys, LiveNote};
 pub use master::{PeakMeter, dbfs};
 pub use recorder::{Take, TakeShared, part_path};
 pub use render::{ClipSound, render_clip};

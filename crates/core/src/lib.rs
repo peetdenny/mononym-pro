@@ -3,4 +3,5 @@
 pub mod chord;
 pub mod euclid;
 pub mod rhythm;
+pub mod scale;
 pub mod tuning;

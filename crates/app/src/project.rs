@@ -14,8 +14,8 @@ use sha2::{Digest, Sha256};
 
 use mononym_engine::MAX_TRACKS;
 
-/// Version 7 added chord tracks.
-pub const PROJECT_VERSION: u32 = 8;
+/// Version 9 added the scale.
+pub const PROJECT_VERSION: u32 = 9;
 pub const PROJECT_FILE: &str = "project.ron";
 pub const RECOVERY_FILE: &str = "recovery.ron";
 pub const SAMPLES_DIR: &str = "samples";
@@ -160,6 +160,9 @@ pub struct ProjectTuning {
     pub divisions: Option<u32>,
     pub ratios: Option<Vec<(u32, u32)>>,
     pub reference_hz: f64,
+    /// The seven degrees of the scale, lowest first. Empty means the ones
+    /// nearest a major scale.
+    pub scale: Vec<u16>,
 }
 
 impl Default for ProjectTuning {
@@ -169,6 +172,7 @@ impl Default for ProjectTuning {
             divisions: Some(19),
             ratios: None,
             reference_hz: 261.625_565_3,
+            scale: Vec::new(),
         }
     }
 }
@@ -568,6 +572,9 @@ impl Project {
         if self.version < 8 {
             self = migrate_v7_to_v8(self);
         }
+        if self.version < 9 {
+            self = migrate_v8_to_v9(self);
+        }
         self.version = PROJECT_VERSION;
         self
     }
@@ -751,6 +758,13 @@ fn migrate_v6_to_v7(mut project: Project) -> Project {
 /// which the defaults for the new fields already describe; the bump keeps an
 /// older Mononym from quietly playing a sampled track as Warm.
 fn migrate_v7_to_v8(project: Project) -> Project {
+    project
+}
+
+/// Version 9 added the scale. An older project has none, which means the
+/// notes nearest a major scale; the bump keeps an older Mononym from
+/// dropping a scale when it saves.
+fn migrate_v8_to_v9(project: Project) -> Project {
     project
 }
 
@@ -1173,6 +1187,7 @@ mod tests {
             divisions: Some(31),
             ratios: None,
             reference_hz: 440.0,
+            scale: vec![0, 5, 8, 13, 18, 23, 28],
         };
         project
     }
@@ -1192,6 +1207,14 @@ mod tests {
         save_project(&mut project, &dir, &[], &[]).unwrap();
         assert_eq!(load_project(&dir).unwrap(), project);
         std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_version_8_project_opens_without_a_scale() {
+        let text = "(version: 8, tuning: (id: \"edo19\", divisions: Some(19)))";
+        let project = Project::from_ron(text).unwrap().migrated().validated();
+        assert_eq!(project.version, PROJECT_VERSION);
+        assert_eq!(project.tuning, ProjectTuning::default());
     }
 
     #[test]

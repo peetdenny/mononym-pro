@@ -155,6 +155,10 @@ impl TuningSystem {
                 best = i;
             }
         }
+        // The next octave's root may be nearer than the last step.
+        if self.period_cents() - within < (steps[best] - within).abs() {
+            return (octave + 1) * len;
+        }
         octave * len + best as i32
     }
 
@@ -240,5 +244,15 @@ mod tests {
         assert!((tuning.pitch(0).hz() - 440.0).abs() < 1e-9);
         assert!((tuning.pitch(1).hz() - 880.0).abs() < 1e-9);
         assert_eq!(tuning.nearest_degree(Cents::A4), 0);
+    }
+
+    #[test]
+    fn the_nearest_degree_can_be_the_next_octave() {
+        let tuning = TuningSystem::EqualTemperament {
+            divisions: 5,
+            reference_hz: Cents::C4.hz(),
+        };
+        assert_eq!(tuning.nearest_degree(Cents(Cents::C4.0 + 1190.0)), 5);
+        assert_eq!(tuning.nearest_degree(Cents(Cents::C4.0 - 1.0)), 0);
     }
 }

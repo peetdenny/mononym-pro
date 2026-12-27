@@ -2,8 +2,8 @@
 //! voices hold `Arc<SampleData>`, so triggering never allocates. Resampling is
 //! linear interpolation from the sample's rate to the output rate.
 //!
-//! Four kinds of voice share the pool: Rhythm hits (one-shot, scaled by
-//! their track's bus gain), roll notes and chord notes (held until released,
+//! Five kinds of voice share the pool: Rhythm hits (one-shot, scaled by
+//! their track's bus gain), roll notes, notes played by hand and chord notes (held until released,
 //! then faded out) and auditions (previews of a sample before it is chosen).
 //!
 //! Nothing here frees memory: every `Arc` the sampler lets go of is handed
@@ -52,6 +52,8 @@ enum Owner {
     Rhythm(u8),
     /// A roll note, held until released.
     Roll { track: u8, degree: i16 },
+    /// A roll note played by hand, held until released.
+    Key { track: u8, key: u8 },
     /// A chord note, held until released.
     Chord { track: u8, degree: i16 },
     /// An audition.
@@ -210,6 +212,31 @@ impl Sampler {
         }
     }
 
+    /// Starts a roll note played by hand, held until [`Self::key_off`].
+    pub fn key_on(
+        &mut self,
+        track: u8,
+        key: u8,
+        id: u16,
+        rate: f64,
+        velocity: f32,
+        retire: &mut impl FnMut(Arc<SampleData>),
+    ) {
+        if let Some(data) = self.sample(id).cloned() {
+            self.start(Owner::Key { track, key }, data, rate, velocity, retire);
+        }
+    }
+
+    /// Ends a note played by hand with a fade.
+    pub fn key_off(&mut self, track: u8, key: u8) {
+        let samples = ROLL_RELEASE_SECS * self.sample_rate;
+        for voice in &mut self.voices {
+            if voice.owner == (Owner::Key { track, key }) {
+                voice.release(samples);
+            }
+        }
+    }
+
     /// Starts a chord note, held until [`Self::note_off`].
     pub fn chord_on(&mut self, note: ChordNote, retire: &mut impl FnMut(Arc<SampleData>)) {
         let Some(data) = self.sample(note.id).cloned() else {
@@ -248,11 +275,11 @@ impl Sampler {
         }
     }
 
-    /// Ends every roll note (on Stop, or when the tuning changes).
+    /// Ends every roll note, played by hand or not (on Stop, or when the tuning changes).
     pub fn release_rolls(&mut self) {
         let samples = ROLL_RELEASE_SECS * self.sample_rate;
         for voice in &mut self.voices {
-            if matches!(voice.owner, Owner::Roll { .. }) {
+            if matches!(voice.owner, Owner::Roll { .. } | Owner::Key { .. }) {
                 voice.release(samples);
             }
         }
@@ -362,7 +389,7 @@ impl Sampler {
                     let gain = bus_gains.get(bus as usize).copied().unwrap_or(1.0);
                     frame.mix += value * gain;
                 }
-                Owner::Roll { track, .. } => {
+                Owner::Roll { track, .. } | Owner::Key { track, .. } => {
                     let gain = roll_gains.get(track as usize).copied().unwrap_or(1.0);
                     frame.mix += value * ROLL_GAIN * gain;
                 }

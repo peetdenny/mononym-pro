@@ -11,7 +11,7 @@ The users are Peet and his son (8). It's an instrument for playing around, not a
  
 ## Where things are
  
-- `docs/`: feature specs for Euclidean rhythm tracks, chord pads, save and open, recording, and the Launchpad. They were written before or while the features were built by another agent, so **the code may differ from them**. When they disagree, check with Peet before changing behaviour. Then update the spec so it describes what was actually built.
+- `docs/`: feature specs for Euclidean rhythm tracks, chord pads, save and open, recording, the Launchpad, the MIDI keyboard, and scales. They were written before or while the features were built by another agent, so **the code may differ from them**. When they disagree, check with Peet before changing behaviour. Then update the spec so it describes what was actually built.
 - `docs/backlog.md`: future ideas, roughly in priority order.
 - Launches go through one app-level `PerformAction` so mouse, keyboard and Launchpad behave alike. Don't launch from inside a widget handler.
  
@@ -46,6 +46,14 @@ The users are Peet and his son (8). It's an instrument for playing around, not a
 - Its lights are drawn from what the engine publishes, never from what was pressed. All MIDI stays off the audio thread.
 - An empty pad stops its track on the next bar, and so does clicking an empty cell in Perform (Peet's choice after playing it). An empty scene button does nothing. The pads can't edit, delete, record or save.
 - It works in every view and through `PerformAction`. The logic in `launchpad.rs` is pure and tested without a device.
+
+### MIDI keyboard
+- Keys play the selected roll. Presses go from the MIDI thread straight to the audio thread through a lock-free queue, never through the UI. This is the one exception to `PerformAction`.
+- A note ends on the roll it began on, and a clip never ends a note held by hand (or the other way round).
+
+### Scales
+- A scale is always 7 notes of the tuning, and the first is always the root. It's saved in the project.
+- It never changes or removes notes in a clip. The roll dims rows outside it, and they still work.
 
 ### Euclidean patterns
 - `euclid(k, n, r) -> Vec<bool>` is a pure function: canonical Bjorklund, matching Toussaint (2005). Its tests are the contract and must keep passing. For example, E(5,7) = `x.xx.xx`, E(7,12) = `x.xx.x.xx.x.`, E(3,8) = `x..x..x.`, and E(3,8) with r=1 = `..x..x.x`.

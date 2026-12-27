@@ -346,6 +346,11 @@ fn port_fit(name: &str) -> Option<u8> {
     }
 }
 
+/// Whether a port belongs to any Launchpad, including the ports we don't use.
+pub fn is_launchpad(name: &str) -> bool {
+    name.contains("LPMiniMK3") || name.contains("Launchpad")
+}
+
 /// The port of `io` to use, if a Launchpad is plugged in.
 fn find_port<IO: midir::MidiIO>(io: &IO) -> Option<IO::Port> {
     io.ports()

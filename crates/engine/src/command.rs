@@ -11,6 +11,7 @@ use mononym_core::euclid::MAX_EUCLID_TRACKS;
 use mononym_core::tuning::{Cents, TuningSystem};
 
 use crate::analysis::HoldLoop;
+use crate::live::KeyMap;
 use crate::recorder::Capture;
 use crate::samples::SampleData;
 use crate::synth::{PadSound, Waveform};
@@ -303,6 +304,14 @@ pub enum TrackVoice {
 }
 
 impl TrackVoice {
+    /// Whether this is the same sound, whatever its root note.
+    pub fn same_sound(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Sample { id: a, .. }, Self::Sample { id: b, .. }) => a == b,
+            _ => self == other,
+        }
+    }
+
     /// Whether this plays a chord lane, with exact pitches.
     pub fn is_chords(self) -> bool {
         matches!(self, Self::Pad(_) | Self::SamplePad { .. })
@@ -432,6 +441,12 @@ pub enum Command {
         voice: TrackVoice,
     },
     SetTuning(TuningTable),
+    /// The roll a MIDI keyboard plays, and the note each key plays on it.
+    /// Notes already held finish on the roll they started on.
+    SetKeyboard {
+        track: Option<u8>,
+        map: KeyMap,
+    },
     SetRhythm(RhythmUpdate),
     /// Stores a clip in a lane's slot, or empties the slot. Editing the
     /// playing clip follows the live-edit rules; any other clip is silent

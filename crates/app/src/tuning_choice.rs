@@ -1,6 +1,7 @@
 //! The tuning the app is using: one of the built-ins, or a definition that
 //! came from a project file. Pure, so it can be tested without a UI.
 
+use mononym_core::scale::Scale;
 use mononym_core::tuning::{Cents, Ratio, TuningSystem};
 
 use crate::project::ProjectTuning;
@@ -91,6 +92,8 @@ pub struct Tuning {
     pub builtin: Option<TuningKind>,
     pub id: String,
     pub system: TuningSystem,
+    /// The seven notes to play. `None` if the tuning has fewer.
+    pub scale: Option<Scale>,
 }
 
 impl Default for Tuning {
@@ -101,18 +104,29 @@ impl Default for Tuning {
 
 impl Tuning {
     pub fn builtin(kind: TuningKind) -> Self {
+        let system = kind.system();
         Self {
             builtin: Some(kind),
             id: kind.id().to_string(),
-            system: kind.system(),
+            scale: Scale::nearest_major(&system),
+            system,
         }
     }
 
     /// The tuning a project was saved with. Its saved definition wins, so a
     /// piece reopens exactly as it was written even if the built-ins change
     /// or the tuning was never one of them. Without a usable definition the
-    /// id picks a built-in, and failing that the default.
+    /// id picks a built-in, and failing that the default. A missing or
+    /// unusable scale becomes the one nearest major.
     pub fn from_project(saved: &ProjectTuning) -> Self {
+        let mut tuning = Self::without_saved_scale(saved);
+        if let Some(scale) = Scale::new(&saved.scale, tuning.system.len()) {
+            tuning.scale = Some(scale);
+        }
+        tuning
+    }
+
+    fn without_saved_scale(saved: &ProjectTuning) -> Self {
         let Some(system) = definition(saved) else {
             return TuningKind::from_id(&saved.id)
                 .map(Self::builtin)
@@ -124,11 +138,15 @@ impl Tuning {
         Self {
             builtin,
             id: builtin.map_or_else(|| saved.id.clone(), |kind| kind.id().to_string()),
+            scale: Scale::nearest_major(&system),
             system,
         }
     }
 
     pub fn to_project(&self) -> ProjectTuning {
+        let scale = self
+            .scale
+            .map_or_else(Vec::new, |scale| scale.degrees().to_vec());
         match &self.system {
             TuningSystem::EqualTemperament {
                 divisions,
@@ -138,6 +156,7 @@ impl Tuning {
                 divisions: Some(*divisions),
                 ratios: None,
                 reference_hz: *reference_hz,
+                scale,
             },
             TuningSystem::JustIntonation {
                 ratios,
@@ -147,6 +166,7 @@ impl Tuning {
                 divisions: None,
                 ratios: Some(ratios.iter().map(|ratio| (ratio.num, ratio.den)).collect()),
                 reference_hz: *reference_hz,
+                scale,
             },
         }
     }
@@ -252,6 +272,21 @@ mod tests {
             divisions,
             ratios,
             reference_hz: Cents::C4.hz(),
+            scale: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_scale_round_trips_and_a_bad_one_becomes_nearest_major() {
+        let mut tuning = Tuning::builtin(TuningKind::Edo19);
+        let major = tuning.scale;
+        tuning.scale = major.map(|scale| scale.moved_to(5, &tuning.system));
+        assert_ne!(tuning.scale, major);
+        let mut file = tuning.to_project();
+        assert_eq!(Tuning::from_project(&file), tuning);
+        for bad in [vec![], vec![0, 3, 6], vec![0, 3, 6, 8, 11, 14, 19]] {
+            file.scale = bad;
+            assert_eq!(Tuning::from_project(&file).scale, major);
         }
     }
 
@@ -270,7 +305,9 @@ mod tests {
         assert_eq!(tuning.system.len(), 53);
         assert_eq!(tuning.label(), "53-EDO");
         // And it saves back unchanged.
-        assert_eq!(tuning.to_project(), saved("edo53", Some(53), None));
+        let mut file = saved("edo53", Some(53), None);
+        file.scale = vec![0, 9, 18, 22, 31, 40, 49];
+        assert_eq!(tuning.to_project(), file);
     }
 
     #[test]

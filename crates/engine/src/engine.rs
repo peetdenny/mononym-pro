@@ -15,6 +15,7 @@ use crate::command::{
     Command, Garbage, MAX_RHYTHM, MAX_TRACKS, RhythmUpdate, RollMix, SCENE_STOP, TrackNotes,
     TrackVoice, TuningTable, pad_pitch,
 };
+use crate::live::{self, KeyEvent, KeyMap, KeySender, LiveKeys, LiveNote};
 use crate::master::PeakMeter;
 use crate::recorder::{self, Capture, Take};
 use crate::rhythm::{Rhythm, RhythmShared};
@@ -100,6 +101,7 @@ pub enum EngineError {
 pub struct Engine {
     _stream: Stream,
     queue: Producer<Command>,
+    keys: KeySender,
     positions: [Arc<AtomicUsize>; MAX_TRACKS],
     tick: Arc<AtomicU64>,
     meter: Arc<PeakMeter>,
@@ -122,10 +124,11 @@ impl Engine {
         let sample_format = supported.sample_format();
         let buffer_range = *supported.buffer_size();
         let mut config: StreamConfig = supported.into();
-        // A short buffer keeps playing responsive, but a debug-build callback
-        // needs headroom; 512 frames is a good compromise for a lab.
+        // A short buffer keeps a MIDI keyboard responsive, but a debug-build
+        // callback needs headroom.
+        let frames: u32 = if cfg!(debug_assertions) { 512 } else { 256 };
         if let cpal::SupportedBufferSize::Range { min, max } = buffer_range {
-            config.buffer_size = cpal::BufferSize::Fixed(512.clamp(min, max));
+            config.buffer_size = cpal::BufferSize::Fixed(frames.clamp(min, max));
         }
         let sample_rate = config.sample_rate as f64;
 
@@ -136,8 +139,10 @@ impl Engine {
         let tick = Arc::new(AtomicU64::new(0));
         let meter = Arc::new(PeakMeter::new());
         let (garbage_producer, garbage) = RingBuffer::new(GARBAGE_CAPACITY);
+        let (keys, key_events) = live::key_queue();
         let processor = AudioProcessor::new(
             consumer,
+            key_events,
             garbage_producer,
             sample_rate,
             config.channels as usize,
@@ -168,6 +173,7 @@ impl Engine {
         Ok(Self {
             _stream: stream,
             queue: producer,
+            keys,
             positions,
             tick,
             meter,
@@ -177,6 +183,11 @@ impl Engine {
             sample_rate,
             device_lost,
         })
+    }
+
+    /// Where a MIDI keyboard's key events go: straight to the audio thread.
+    pub fn key_sender(&self) -> KeySender {
+        self.keys.clone()
     }
 
     /// What the Rhythm tracks are playing, as the audio thread last saw it.
@@ -340,6 +351,17 @@ impl Engine {
         self.send(Command::SetTuning(TuningTable::new(tuning)))
     }
 
+    /// Chooses the roll a MIDI keyboard plays and the note on each key.
+    pub fn set_keyboard(&mut self, track: Option<usize>, map: KeyMap) -> Result<(), EngineError> {
+        if let Some(track) = track.filter(|track| *track >= MAX_TRACKS) {
+            return Err(EngineError::TrackOutOfRange(track));
+        }
+        self.send(Command::SetKeyboard {
+            track: track.map(|track| track as u8),
+            map,
+        })
+    }
+
     /// Puts a sample into the engine's table under `id` (or clears it).
     pub fn set_sample(
         &mut self,
@@ -414,6 +436,8 @@ where
 
 struct AudioProcessor {
     commands: Consumer<Command>,
+    key_events: Consumer<KeyEvent>,
+    live: LiveKeys,
     garbage: Producer<Garbage>,
     synth: Synth,
     sampler: Sampler,
@@ -447,6 +471,7 @@ impl AudioProcessor {
     #[allow(clippy::too_many_arguments)]
     fn new(
         commands: Consumer<Command>,
+        key_events: Consumer<KeyEvent>,
         garbage: Producer<Garbage>,
         sample_rate: f64,
         channels: usize,
@@ -458,6 +483,8 @@ impl AudioProcessor {
 
         Self {
             commands,
+            key_events,
+            live: LiveKeys::default(),
             garbage,
             synth: Synth::new(sample_rate as f32),
             sampler: Sampler::new(sample_rate as f32),
@@ -532,8 +559,20 @@ impl AudioProcessor {
                 self.sequencer
                     .set_chord_lane(track as usize, voice.is_chords());
                 // Notes already sounding finish on the voice they started on.
+                // Ones played by hand end now: Sustain could hold them under
+                // the new sound for good.
                 if let Some(slot) = self.voices.get_mut(track as usize) {
-                    *slot = voice;
+                    let old = std::mem::replace(slot, voice);
+                    if !old.same_sound(voice) {
+                        let synth = &mut self.synth;
+                        let sampler = &mut self.sampler;
+                        self.live.end_track(track, &mut |note| {
+                            if let LiveNote::Off { track, key } = note {
+                                synth.note_off_key(track, key);
+                                sampler.key_off(track, key);
+                            }
+                        });
+                    }
                 }
             }
             Command::SetRhythm(update) => {
@@ -565,6 +604,7 @@ impl AudioProcessor {
                 self.tuning = tuning;
                 self.release_rolls();
             }
+            Command::SetKeyboard { track, map } => self.live.set_target(track, map),
             Command::SetSample { id, data } => {
                 if let Some(previous) = self.sampler.set_sample(id, data) {
                     retire(&mut self.garbage, Garbage::Sample(previous));
@@ -658,15 +698,57 @@ impl AudioProcessor {
             }
         }
         self.sampler.release_rolls();
+        self.live.clear_sounding();
     }
 
     fn stop_notes(&mut self) {
         self.synth.all_notes_off();
+        self.live.clear_sounding();
         self.sampler.release_rolls();
         self.sampler.release_chords();
         for position in &self.positions {
             position.store(NO_STEP, Ordering::Relaxed);
         }
+    }
+
+    /// Plays and ends the notes of a MIDI keyboard.
+    fn handle_key(&mut self, event: KeyEvent) {
+        let tuning = &self.tuning;
+        let base = self.root;
+        let synth = &mut self.synth;
+        let sampler = &mut self.sampler;
+        let garbage = &mut self.garbage;
+        let voices = &self.voices;
+        self.live.handle(event, &mut |note| match note {
+            LiveNote::On {
+                track,
+                key,
+                degree,
+                velocity,
+            } => {
+                let pitch = tuning.pitch(base + i32::from(degree));
+                let velocity = f32::from(velocity) / 127.0;
+                match voices.get(usize::from(track)) {
+                    Some(TrackVoice::Synth(waveform)) => {
+                        synth.note_on_key(track, key, pitch, velocity, *waveform);
+                    }
+                    Some(TrackVoice::Sample { id: Some(id), root }) => {
+                        let rate = pitch_rate(pitch, *root);
+                        sampler.key_on(track, key, *id, rate, velocity, &mut |old| {
+                            retire(garbage, Garbage::Sample(old))
+                        });
+                    }
+                    // No sample chosen, or a chord track, which keys don't
+                    // play.
+                    _ => {}
+                }
+            }
+            LiveNote::Off { track, key } => {
+                // Both, since the voice may have changed while it sounded.
+                synth.note_off_key(track, key);
+                sampler.key_off(track, key);
+            }
+        });
     }
 
     fn advance_sequencer(&mut self, tick: Option<u64>) {
@@ -758,6 +840,9 @@ impl AudioProcessor {
     {
         while let Ok(command) = self.commands.pop() {
             self.handle(command);
+        }
+        while let Ok(event) = self.key_events.pop() {
+            self.handle_key(event);
         }
         let sample_rate = self.sample_rate;
         for frame in output.chunks_mut(self.channels) {
@@ -893,6 +978,7 @@ mod tests {
     struct Harness {
         processor: AudioProcessor,
         commands: Producer<Command>,
+        keys: KeySender,
         garbage: Consumer<Garbage>,
     }
 
@@ -901,8 +987,10 @@ mod tests {
             let (commands, consumer) = RingBuffer::new(256);
             let (garbage_producer, garbage) = RingBuffer::new(GARBAGE_CAPACITY);
             let positions = std::array::from_fn(|_| Arc::new(AtomicUsize::new(NO_STEP)));
+            let (keys, key_events) = live::key_queue();
             let processor = AudioProcessor::new(
                 consumer,
+                key_events,
                 garbage_producer,
                 48_000.0,
                 1,
@@ -913,6 +1001,7 @@ mod tests {
             Self {
                 processor,
                 commands,
+                keys,
                 garbage,
             }
         }
@@ -1150,6 +1239,151 @@ mod tests {
             returned += 1;
         }
         assert!(returned >= 2);
+    }
+
+    fn down(key: u8) -> KeyEvent {
+        KeyEvent::Down { key, velocity: 127 }
+    }
+
+    /// Keys on roll 0, one per degree, playing a held sample or the synth.
+    fn keyboard(sampled: bool) -> Harness {
+        let mut harness = Harness::new();
+        harness.send(Command::SetSample {
+            id: 1,
+            data: Some(sample(0.5)),
+        });
+        if sampled {
+            harness.send(Command::SetTrackVoice {
+                track: 0,
+                voice: TrackVoice::Sample {
+                    id: Some(1),
+                    root: Cents::C4,
+                },
+            });
+        }
+        harness.send(Command::SetKeyboard {
+            track: Some(0),
+            map: KeyMap::every_step(),
+        });
+        harness
+    }
+
+    #[test]
+    fn keys_play_the_roll_while_stopped_and_end_when_let_go() {
+        for sampled in [false, true] {
+            let mut harness = keyboard(sampled);
+            harness.keys.send(down(60));
+            assert!(harness.peak(2048) > 0.05);
+            harness.keys.send(KeyEvent::Up { key: 60 });
+            harness.peak(24_000);
+            assert_eq!(harness.peak(512), 0.0);
+        }
+    }
+
+    #[test]
+    fn a_harder_press_is_louder() {
+        let mut peaks = [30, 120].map(|velocity| {
+            let mut harness = keyboard(true);
+            harness.keys.send(KeyEvent::Down { key: 60, velocity });
+            harness.peak(1024)
+        });
+        peaks[0] *= 3.0;
+        assert!(peaks[0] < peaks[1]);
+    }
+
+    #[test]
+    fn keys_follow_the_rolls_mute() {
+        for sampled in [false, true] {
+            let mut harness = keyboard(sampled);
+            let mut mix = [RollMix::default(); MAX_TRACKS];
+            mix[0].muted = true;
+            harness.send(Command::SetRollMix(mix));
+            harness.peak(512);
+            harness.keys.send(down(60));
+            assert_eq!(harness.peak(1024), 0.0);
+        }
+    }
+
+    #[test]
+    fn a_clip_note_ending_leaves_the_same_key_held() {
+        for sampled in [false, true] {
+            let mut harness = keyboard(sampled);
+            let notes = [NoteEvent::new(0, 1, 0, 100)];
+            harness.send_all(roll(0, TrackNotes::from_notes(16, &notes)));
+            harness.keys.send(down(60));
+            harness.send(Command::SetPlaying(true));
+            // The clip's note ends after 6000 samples and fades out by 15000.
+            harness.peak(18_000);
+            assert!(harness.peak(512) > 0.05);
+        }
+    }
+
+    #[test]
+    fn stop_and_a_new_tuning_end_held_keys() {
+        let tuning = TuningTable::new(&TuningSystem::default());
+        for command in [Command::SetPlaying(false), Command::SetTuning(tuning)] {
+            let mut harness = keyboard(true);
+            harness.keys.send(down(60));
+            harness.peak(512);
+            harness.send(command);
+            harness.peak(4096);
+            assert_eq!(harness.peak(512), 0.0);
+        }
+    }
+
+    #[test]
+    fn keys_on_a_sampled_roll_play_only_the_sample() {
+        let mut harness = keyboard(true);
+        // Roll 1 has a synth sound, as in a new project.
+        harness.send(Command::SetPlaying(true));
+        for key in 48..72 {
+            harness.keys.send(down(key));
+            harness.peak(512);
+            assert_eq!(harness.processor.synth.held_voices(), 0);
+            harness.keys.send(KeyEvent::Up { key });
+        }
+    }
+
+    #[test]
+    fn choosing_another_sound_ends_sustained_notes_of_the_old_one() {
+        let mut harness = keyboard(false);
+        harness.keys.send(KeyEvent::Sustain(true));
+        harness.keys.send(down(60));
+        harness.keys.send(KeyEvent::Up { key: 60 });
+        harness.peak(512);
+        assert_eq!(harness.processor.synth.held_voices(), 1);
+        harness.send(Command::SetTrackVoice {
+            track: 0,
+            voice: TrackVoice::Sample {
+                id: Some(1),
+                root: Cents::C4,
+            },
+        });
+        harness.keys.send(down(64));
+        harness.peak(512);
+        assert_eq!(harness.processor.synth.held_voices(), 0);
+    }
+
+    #[test]
+    fn playing_keys_never_touches_the_heap() {
+        for sampled in [false, true] {
+            let mut harness = keyboard(sampled);
+            // More notes than there are voices, so some are stolen.
+            for key in 20..110 {
+                harness.keys.send(down(key));
+            }
+            harness.keys.send(KeyEvent::Sustain(true));
+            harness.keys.send(KeyEvent::Up { key: 60 });
+            harness.keys.send(down(60));
+            harness.keys.send(KeyEvent::AllOff);
+            let mut buffer = vec![0.0f32; 512];
+            let events = heap_events_during(|| {
+                for _ in 0..20 {
+                    harness.processor.process(&mut buffer);
+                }
+            });
+            assert_eq!(events, 0);
+        }
     }
 
     #[test]
