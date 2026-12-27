@@ -819,8 +819,12 @@ pub fn copy_atomic(source: &Path, target: &Path) -> Result<(), ProjectError> {
         .unwrap_or_default();
     let temporary = target.with_file_name(format!(".{name}.tmp"));
     let result = (|| {
-        std::fs::copy(source, &temporary)?;
-        std::fs::File::open(&temporary)?.sync_all()?;
+        // Not `fs::copy`, which also copies a read-only flag. Windows then
+        // refuses to flush the copy now, or to delete it later.
+        let mut file = std::fs::File::create(&temporary)?;
+        std::io::copy(&mut std::fs::File::open(source)?, &mut file)?;
+        file.sync_all()?;
+        drop(file);
         std::fs::rename(&temporary, target)
     })();
     result.map_err(|err| {
@@ -1430,6 +1434,25 @@ mod tests {
         write_atomic(&path, "second").unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "second");
         assert!(!dir.join(format!("{PROJECT_FILE}.tmp")).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_read_only_sample_is_copied_as_a_normal_file() {
+        let dir = temp_dir("read-only");
+        let source = dir.join("Kick.wav");
+        std::fs::write(&source, b"kick").unwrap();
+        let writable = std::fs::metadata(&source).unwrap().permissions();
+        let mut read_only = writable.clone();
+        read_only.set_readonly(true);
+        std::fs::set_permissions(&source, read_only).unwrap();
+
+        let target = dir.join("Copy.wav");
+        copy_atomic(&source, &target).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"kick");
+        assert!(!std::fs::metadata(&target).unwrap().permissions().readonly());
+
+        std::fs::set_permissions(&source, writable).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

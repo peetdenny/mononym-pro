@@ -12,3 +12,7 @@ mononym-core = { path = "../core" }
 rtrb = "0.4.1"
 symphonia = "0.6.1"
 thiserror = "2.0.21"
+
+# Gives the audio thread priority over other programs, so it crackles less.
+[target.'cfg(windows)'.dependencies]
+cpal = { version = "0.18.2", features = ["realtime"] }

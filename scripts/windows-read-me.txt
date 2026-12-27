@@ -1,0 +1,20 @@
+MONONYM FOR WINDOWS (TEST BUILD)
+
+Needs 64-bit Windows 10 or 11.
+
+To open it:
+
+1. Right-click the .zip, choose "Extract All...", and open the new folder.
+2. Double-click Mononym.exe.
+3. Mononym isn't signed yet, so Windows may say "Windows protected your PC".
+   Click "More info", then "Run anyway".
+
+If Windows blocks it with no "Run anyway" button, Smart App Control is on.
+It can't make an exception for one app, so please stop there and say so,
+rather than turning it off.
+
+To remove it, delete the folder. Its settings, and recordings from projects
+you haven't saved, are in %APPDATA%\Mononym.
+
+Mononym is free software under the GNU GPL, version 3 or later. The source is
+at https://github.com/peetdenny/mononym-pro

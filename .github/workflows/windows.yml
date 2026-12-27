@@ -1,0 +1,55 @@
+# Tests Mononym on Windows and builds the Windows app.
+#
+# Runs on pull requests that touch the code or the packaging, and by hand from
+# the Actions tab. The app is kept as a workflow artifact, which needs a GitHub
+# sign-in to download. Nothing is published to Releases yet.
+name: Windows build
+
+on:
+  pull_request:
+    paths:
+      - ".cargo/**"
+      - ".github/workflows/windows.yml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/**"
+      - "scripts/package-windows.sh"
+      - "scripts/windows-read-me.txt"
+  workflow_dispatch:
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Build and package
+        id: package
+        run: scripts/package-windows.sh
+
+      - name: Keep the app as a workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.package.outputs.name }}
+          path: dist/*.zip
+          if-no-files-found: error

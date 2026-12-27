@@ -334,16 +334,27 @@ fn stop_light(lane: &BoardLane, blink_on: bool) -> Light {
 /// How well a MIDI port's name fits the Launchpad's port for Programmer mode.
 /// The device has two: "LPMiniMK3 MIDI", and "LPMiniMK3 DAW" for Ableton.
 /// Linux cuts long names short, so only the first letters are compared.
+///
+/// Windows can name both ports after the device, whatever they're for: the
+/// first gets the bare name and the second "MIDIIN2 (name)" or
+/// "MIDIOUT2 (name)". The second is the one we want.
 fn port_fit(name: &str) -> Option<u8> {
-    if name.contains("LPMiniMK3 MI") {
+    if is_launchpad_mini(name) && (name.starts_with("MIDIIN2 (") || name.starts_with("MIDIOUT2 ("))
+    {
+        Some(3)
+    } else if name.contains("LPMiniMK3 MI") {
         Some(2)
     } else if name.contains("LPMiniMK3 DA") {
         None
-    } else if name.contains("LPMiniMK3") || name.contains("Launchpad Mini MK3") {
+    } else if is_launchpad_mini(name) {
         Some(1)
     } else {
         None
     }
+}
+
+fn is_launchpad_mini(name: &str) -> bool {
+    name.contains("LPMiniMK3") || name.contains("Launchpad Mini MK3")
 }
 
 /// Whether a port belongs to any Launchpad, including the ports we don't use.
@@ -840,6 +851,14 @@ mod tests {
             "Launchpad Mini MK3:Launchpad Mini MK3 LPMiniMK3 MI 20:1",
         ];
         assert_eq!(best(&linux).as_deref(), Some(linux[1]));
+        for device in ["LPMiniMK3 MIDI", "LPMiniMK3 DAW", "Launchpad Mini MK3"] {
+            for prefix in ["MIDIIN2", "MIDIOUT2"] {
+                let second = format!("{prefix} ({device})");
+                assert_eq!(best(&[device, &second]).as_deref(), Some(&*second));
+                assert_eq!(best(&[&second, device]).as_deref(), Some(&*second));
+            }
+        }
+        assert_eq!(best(&["MIDIIN2 (Launchkey Mini MK3)"]), None);
         assert_eq!(best(&["Launchkey Mini MK3 MIDI Port"]), None);
     }
 }

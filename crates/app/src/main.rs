@@ -1,6 +1,10 @@
 //! Mononym desktop shell: Rhythm view (rings, track rows, lanes), piano rolls
 //! and sample banks.
 
+// Without this, Windows opens a console window behind the app. Debug builds
+// keep it, for messages.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod chords;
 mod keyboard;
 mod launchpad;
@@ -19,7 +23,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use egui::{Color32, RichText, Stroke};
+use egui::{Color32, KeyboardShortcut, RichText, Stroke};
 use egui_extras::{Column, Size, StripBuilder, TableBuilder};
 
 use chords::{ChordTrackState, chord_lane};
@@ -5987,12 +5991,15 @@ impl MononymApp {
     }
 
     fn file_menu(&mut self, ui: &mut egui::Ui) {
+        let is_mac = ui.ctx().os().is_mac();
+        let item =
+            |name: &str, shortcut| format!("{name}        {}", shortcut_label(shortcut, is_mac));
         ui.menu_button("File", |ui| {
-            if ui.button("New        ⌘N").clicked() {
+            if ui.button(item("New", &NEW)).clicked() {
                 ui.close();
                 self.request_action(PendingAction::New);
             }
-            if ui.button("Open…        ⌘O").clicked() {
+            if ui.button(item("Open…", &OPEN)).clicked() {
                 ui.close();
                 self.open_dialog();
             }
@@ -6013,11 +6020,11 @@ impl MononymApp {
                 }
             });
             ui.separator();
-            if ui.button("Save        ⌘S").clicked() {
+            if ui.button(item("Save", &SAVE)).clicked() {
                 ui.close();
                 self.save_project(false);
             }
-            if ui.button("Save As…        ⇧⌘S").clicked() {
+            if ui.button(item("Save As…", &SAVE_AS)).clicked() {
                 ui.close();
                 self.save_project(true);
             }
@@ -6029,16 +6036,12 @@ impl MononymApp {
             return;
         }
         let (new, open, save, save_as, record) = ctx.input_mut(|input| {
-            use egui::{Key, KeyboardShortcut, Modifiers};
             (
-                input.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::N)),
-                input.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::O)),
-                input.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::S)),
-                input.consume_shortcut(&KeyboardShortcut::new(
-                    Modifiers::COMMAND | Modifiers::SHIFT,
-                    Key::S,
-                )),
-                input.consume_key(Modifiers::NONE, Key::R),
+                input.consume_shortcut(&NEW),
+                input.consume_shortcut(&OPEN),
+                input.consume_shortcut(&SAVE),
+                input.consume_shortcut(&SAVE_AS),
+                input.consume_key(egui::Modifiers::NONE, egui::Key::R),
             )
         });
         if record {
@@ -6820,11 +6823,30 @@ fn update_hold(hold: &mut f32, at: &mut Instant, peak: f32) {
     }
 }
 
-/// Keeps a rename from breaking paths.
+const NEW: KeyboardShortcut = KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::N);
+const OPEN: KeyboardShortcut = KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::O);
+const SAVE: KeyboardShortcut = KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::S);
+const SAVE_AS: KeyboardShortcut = KeyboardShortcut::new(
+    egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT),
+    egui::Key::S,
+);
+
+/// A shortcut as its platform writes it: "⇧⌘S" on a Mac, "Ctrl+Shift+S" elsewhere.
+fn shortcut_label(shortcut: &KeyboardShortcut, is_mac: bool) -> String {
+    let names = if is_mac {
+        egui::ModifierNames::SYMBOLS
+    } else {
+        egui::ModifierNames::NAMES
+    };
+    shortcut.format(&names, is_mac)
+}
+
+/// Keeps a rename from breaking paths, on Windows too: a project may move
+/// between computers.
 fn sanitize_file_name(name: &str) -> String {
     name.chars()
         .map(|c| {
-            if matches!(c, '/' | '\\' | ':') || c.is_control() {
+            if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() {
                 '-'
             } else {
                 c
@@ -6832,7 +6854,7 @@ fn sanitize_file_name(name: &str) -> String {
         })
         .collect::<String>()
         .trim()
-        .trim_start_matches('.')
+        .trim_matches('.')
         .trim()
         .to_string()
 }
@@ -7499,10 +7521,17 @@ impl eframe::App for MononymApp {
 }
 
 fn main() -> eframe::Result {
+    let viewport = egui::ViewportBuilder::default()
+        .with_inner_size([1280.0, 760.0])
+        .with_min_inner_size([1280.0, 760.0]);
+    // On a Mac the icon comes from the app bundle.
+    #[cfg(windows)]
+    let viewport = viewport.with_icon(
+        eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon/mononym-256.png"))
+            .expect("the built-in icon is a valid PNG"),
+    );
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1280.0, 760.0])
-            .with_min_inner_size([1280.0, 760.0]),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(
@@ -7715,7 +7744,18 @@ mod take_tests {
         assert_eq!(sanitize_file_name("  ../ "), "-");
         assert_eq!(sanitize_file_name("  "), "");
         assert_eq!(sanitize_file_name(" .. "), "");
+        assert_eq!(
+            sanitize_file_name("What? \"A*B\" <1|2>."),
+            "What- -A-B- -1-2-"
+        );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn shortcuts_read_the_way_each_platform_writes_them() {
+        assert_eq!(shortcut_label(&SAVE_AS, true), "⇧⌘S");
+        assert_eq!(shortcut_label(&SAVE_AS, false), "Ctrl+Shift+S");
+        assert_eq!(shortcut_label(&NEW, false), "Ctrl+N");
     }
 
     #[test]
