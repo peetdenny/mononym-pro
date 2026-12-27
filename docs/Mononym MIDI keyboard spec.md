@@ -24,11 +24,12 @@ The app makes sound in blocks, and a key press waits for the next block and then
 
 ### Which key plays which note
 
-The keyboard has 12 keys per octave and 19-EDO, the app's default, has 19 notes. No mapping does everything, so there's a **Keys** setting with two choices:
+The keyboard has 12 keys per octave and 19-EDO, the app's default, has 19 notes. No mapping does everything, so there's a **Keys** setting with three choices:
 
 | Keys | What happens in 19-EDO | Good for |
 |---|---|---|
 | **Like a piano** | Each key plays the nearest note in the tuning. Octaves line up, but 7 of the 19 notes can't be reached. | Playing tunes you know and hearing them retuned |
+| **Scale** | The white keys play the 7 notes of your scale, and the black keys are silent. See the scales spec. | Playing every note you've chosen |
 | **Every step** | Each key plays the next note up from middle C. Every note can be reached, but an octave is 19 keys wide and familiar shapes don't work. | Exploring the tuning |
 
 **Like a piano** is the default, because the first thing anyone does is play a tune they know. In 12-EDO the two are the same. In Just major, which has 7 notes, Like a piano makes some neighbouring keys play the same note.

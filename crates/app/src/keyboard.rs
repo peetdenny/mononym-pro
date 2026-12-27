@@ -10,10 +10,10 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use midir::{MidiInput, MidiInputConnection};
-use mononym_core::tuning::TuningSystem;
 use mononym_engine::{KeyEvent, KeyMap, KeySender};
 use serde::{Deserialize, Serialize};
 
+use crate::tuning_choice::Tuning;
 use crate::{launchpad, project};
 
 const SETTINGS_FILE: &str = "keyboard.ron";
@@ -26,15 +26,17 @@ const SCAN_EVERY: Duration = Duration::from_secs(2);
 pub enum KeyLayout {
     #[default]
     Piano,
+    Scale,
     EveryStep,
 }
 
 impl KeyLayout {
-    pub const ALL: [Self; 2] = [Self::Piano, Self::EveryStep];
+    pub const ALL: [Self; 3] = [Self::Piano, Self::Scale, Self::EveryStep];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Piano => "Like a piano",
+            Self::Scale => "Scale",
             Self::EveryStep => "Every step",
         }
     }
@@ -42,14 +44,19 @@ impl KeyLayout {
     pub fn hint(self) -> &'static str {
         match self {
             Self::Piano => "Each key plays the nearest note in the tuning, so octaves line up",
+            Self::Scale => {
+                "The white keys play the 7 notes of your scale, and the black keys are silent"
+            }
             Self::EveryStep => "Each key plays the next note in the tuning, up from middle C",
         }
     }
 
-    pub fn map(self, tuning: &TuningSystem) -> KeyMap {
-        match self {
-            Self::Piano => KeyMap::nearest(tuning),
-            Self::EveryStep => KeyMap::every_step(),
+    pub fn map(self, tuning: &Tuning) -> KeyMap {
+        match (self, &tuning.scale) {
+            (Self::Scale, Some(scale)) => KeyMap::scale(scale, tuning.system.len()),
+            // A tuning with fewer than 7 notes has no scale.
+            (Self::Piano | Self::Scale, _) => KeyMap::nearest(&tuning.system),
+            (Self::EveryStep, _) => KeyMap::every_step(),
         }
     }
 }

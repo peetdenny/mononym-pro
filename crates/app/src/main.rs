@@ -25,6 +25,7 @@ use chords::{ChordTrackState, chord_lane};
 use keyboard::{KeyLayout, Keyboard, KeyboardSettings};
 use launchpad::{Board, BoardLane, Launchpad, PAD_COLUMNS};
 use mononym_core::euclid::{self, EuclidTrack, MAX_EUCLID_TRACKS};
+use mononym_core::scale::{SCALE_NOTES, Scale};
 use mononym_core::tuning::{Cents, TuningSystem};
 use mononym_engine::{
     Clip, Engine, LaneParams, MAX_CLIPS, MAX_NOTES, MAX_RHYTHM, MAX_STEPS, MAX_TRACKS, NoteEvent,
@@ -355,6 +356,81 @@ impl RollTrackState {
         } else {
             TrackVoice::Synth(self.waveform)
         }
+    }
+}
+
+/// Every note of the tuning as a dot around one octave, with the scale's
+/// filled in and named after the white keys that play them. Returns the
+/// scale, changed if a dot was clicked.
+fn scale_ring(ui: &mut egui::Ui, tuning: &Tuning, scale: Scale) -> Scale {
+    const RADIUS: f32 = 92.0;
+    const WHITE_KEYS: [&str; SCALE_NOTES] = ["C", "D", "E", "F", "G", "A", "B"];
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(250.0, 250.0), egui::Sense::click());
+    let painter = ui.painter_at(rect);
+    let center = rect.center();
+    let count = tuning.system.len();
+    let root = tuning.system.pitch(0).0;
+    // Placed by pitch, so uneven tunings look uneven.
+    let place = |degree: usize, radius: f32| {
+        let octave = (tuning.system.pitch(degree as i32).0 - root) / 1200.0;
+        let angle = octave as f32 * std::f32::consts::TAU;
+        center + radius * egui::vec2(angle.sin(), -angle.cos())
+    };
+    let under = response.hover_pos().and_then(|pos| {
+        (0..count)
+            .map(|degree| (degree, place(degree, RADIUS).distance(pos)))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .filter(|(_, distance)| *distance < 16.0)
+            .map(|(degree, _)| degree)
+    });
+    let color = track_color(0);
+    painter.circle_stroke(center, RADIUS, Stroke::new(1.0_f32, BORDER));
+    painter.text(
+        center,
+        egui::Align2::CENTER_CENTER,
+        tuning.label(),
+        egui::FontId::proportional(15.0),
+        TEXT,
+    );
+    for degree in 0..count {
+        let at = place(degree, RADIUS);
+        let key = scale
+            .degrees()
+            .iter()
+            .position(|note| usize::from(*note) == degree);
+        if let Some(key) = key {
+            painter.circle_filled(at, 6.0, color);
+            painter.text(
+                place(degree, RADIUS + 19.0),
+                egui::Align2::CENTER_CENTER,
+                WHITE_KEYS[key],
+                egui::FontId::proportional(13.0),
+                TEXT,
+            );
+        } else {
+            painter.circle_filled(at, 3.5, BG);
+            painter.circle_stroke(at, 3.5, Stroke::new(1.0_f32, SECONDARY));
+        }
+        if under == Some(degree) {
+            painter.circle_stroke(at, 8.5, Stroke::new(1.5_f32, TEXT));
+        }
+    }
+    let Some(degree) = under else {
+        return scale;
+    };
+    let cents = tuning.system.pitch(degree as i32).0 - root;
+    let clicked = response.clicked();
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(if degree == 0 {
+            "Step 0 · always in the scale".to_string()
+        } else {
+            format!("Step {degree} · {cents:.0} cents above step 0")
+        });
+    if clicked {
+        scale.moved_to(degree as u16, &tuning.system)
+    } else {
+        scale
     }
 }
 
@@ -1345,7 +1421,7 @@ struct MononymApp {
     keyboard: Keyboard,
     keyboard_settings: KeyboardSettings,
     /// The roll, layout and tuning the engine last got for the keyboard.
-    keyboard_sent: Option<(Option<usize>, KeyLayout, TuningSystem)>,
+    keyboard_sent: Option<(Option<usize>, KeyLayout, Tuning)>,
     status: Option<String>,
     /// The status text seen last frame, and when it first appeared.
     status_seen: Option<String>,
@@ -1764,7 +1840,7 @@ impl MononymApp {
             return;
         };
         let layout = self.keyboard_settings.keys;
-        let tuning = &self.tuning.system;
+        let tuning = &self.tuning;
         let sent = matches!(&self.keyboard_sent, Some((to, keys, in_tuning))
             if *to == roll && *keys == layout && in_tuning == tuning);
         // If the queue is full, the next frame tries again.
@@ -2076,6 +2152,7 @@ impl MononymApp {
         }
         let tuning = self.tuning.system.clone();
         let len = tuning.len().max(1) as i32;
+        let scale = self.tuning.scale;
         let rows = (high - low) as usize;
         let steps = self.rolls[track].steps() as usize;
         let color = track_color(self.rolls[track].colour);
@@ -2094,12 +2171,24 @@ impl MononymApp {
             );
             let fill = if degree.rem_euclid(len) == 0 {
                 BORDER
+            } else if let Some(scale) = scale {
+                // Rows outside the scale are dimmed, but still usable.
+                if scale.contains(degree, tuning.len()) {
+                    RAISED
+                } else {
+                    BG
+                }
             } else if row % 2 == 0 {
                 BG
             } else {
                 PANEL
             };
             painter.rect_filled(row_rect, 0.0, fill);
+            painter.hline(
+                row_rect.x_range(),
+                row_rect.top(),
+                Stroke::new(1.0_f32, PANEL),
+            );
             if degree.rem_euclid(len) == 0 {
                 let pitch = TuningSystem::only(tuning.pitch(degree)).pitch(0);
                 painter.text(
@@ -2384,8 +2473,47 @@ impl MononymApp {
         }
     }
 
+    /// The scale: which seven of the tuning's notes to play. Its button
+    /// opens a ring with a dot for every note.
+    fn scale_controls(&mut self, ui: &mut egui::Ui) {
+        let Some(scale) = self.tuning.scale else {
+            return;
+        };
+        let mut chosen = scale;
+        ui.horizontal(|ui| {
+            let config = egui::containers::menu::MenuConfig::new()
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+            egui::containers::menu::MenuButton::new("Scale")
+                .config(config)
+                .ui(ui, |ui| {
+                    chosen = scale_ring(ui, &self.tuning, scale);
+                    let major = Scale::nearest_major(&self.tuning.system);
+                    ui.vertical_centered(|ui| {
+                        let hint = RichText::new("Click a dot and the nearest note moves to it");
+                        ui.label(hint.color(SECONDARY).size(12.0));
+                        let button = egui::Button::new("Back to nearest major");
+                        if ui.add_enabled(major != Some(scale), button).clicked()
+                            && let Some(major) = major
+                        {
+                            chosen = major;
+                        }
+                    });
+                });
+            let steps: Vec<String> = scale.degrees().iter().map(u16::to_string).collect();
+            ui.label(
+                RichText::new(steps.join(" "))
+                    .monospace()
+                    .size(12.0)
+                    .color(SECONDARY),
+            )
+            .on_hover_text("The steps of the tuning in your scale. Other rows are dimmed.");
+        });
+        self.tuning.scale = Some(chosen);
+    }
+
     fn rolls_view(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(8.0);
+        self.scale_controls(ui);
+        ui.add_space(4.0);
         egui::ScrollArea::both()
             .auto_shrink([false, false])
             .show(ui, |ui| {

@@ -4,6 +4,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use mononym_core::scale::Scale;
 use mononym_core::tuning::TuningSystem;
 use rtrb::{Consumer, Producer, RingBuffer};
 
@@ -62,6 +63,18 @@ impl KeyMap {
         Self(std::array::from_fn(|key| {
             let pitch = Cents::from_midi_note(key as f64);
             i16::try_from(tuning.nearest_degree(pitch)).ok()
+        }))
+    }
+
+    /// The scale on the white keys, from C, in a tuning of `len` notes. The
+    /// black keys are silent.
+    pub fn scale(scale: &Scale, len: usize) -> Self {
+        const WHITE: [usize; 7] = [0, 2, 4, 5, 7, 9, 11];
+        Self(std::array::from_fn(|key| {
+            let place = WHITE.iter().position(|white| *white == key % 12)?;
+            // Middle C, key 60, is the root.
+            let octave = (key / 12) as i32 - 5;
+            i16::try_from(octave * len as i32 + i32::from(scale.degrees()[place])).ok()
         }))
     }
 
@@ -272,6 +285,22 @@ mod tests {
             }
             assert_eq!(map[60], Some(0));
         }
+    }
+
+    #[test]
+    fn a_scale_fills_the_white_keys_and_black_keys_are_silent() {
+        let scale = Scale::nearest_major(&edo(19)).unwrap();
+        let map = KeyMap::scale(&scale, 19).0;
+        let octave = |from: usize| map[from..from + 12].to_vec();
+        let expected = [0, -1, 3, -1, 6, 8, -1, 11, -1, 14, -1, 17];
+        let played = |shift: i16| {
+            expected
+                .map(|degree| (degree >= 0).then_some(degree + shift))
+                .to_vec()
+        };
+        assert_eq!(octave(60), played(0));
+        assert_eq!(octave(72), played(19));
+        assert_eq!(octave(48), played(-19));
     }
 
     #[test]
