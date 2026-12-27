@@ -279,6 +279,16 @@ impl Envelope {
     }
 }
 
+/// Which of a roll's notes a voice plays. A clip and a keyboard can hold the
+/// same pitch at once, and neither ends the other's note.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NoteId {
+    /// A clip's note, by scale degree.
+    Degree(i16),
+    /// A note played by hand, by MIDI key.
+    Key(u8),
+}
+
 #[derive(Clone, Copy)]
 struct Voice {
     pitch: Cents,
@@ -289,10 +299,9 @@ struct Voice {
     /// Which track (or input) triggered the voice, so releases don't cut
     /// another track playing the same pitch.
     source: u8,
-    /// The roll degree this voice plays, so the sequencer can release it by
-    /// degree even if the tuning changed while it sounded. `None` for notes
-    /// played by pitch.
-    degree: Option<i16>,
+    /// What to find this voice by when its note ends, even if the tuning
+    /// changed while it sounded. `None` for notes played by pitch.
+    note: Option<NoteId>,
     waveform: Waveform,
     /// Set while the voice plays a pad instead of `waveform`.
     pad: Option<Pad>,
@@ -311,7 +320,7 @@ impl Voice {
             velocity: 0.0,
             gate: false,
             source: 0,
-            degree: None,
+            note: None,
             waveform: Waveform::Sine,
             pad: None,
             env: Envelope::new(sample_rate),
@@ -328,7 +337,7 @@ impl Voice {
         sample_rate: f32,
     ) {
         self.source = source;
-        self.degree = None;
+        self.note = None;
         self.pitch = pitch;
         self.velocity = velocity.clamp(0.0, 1.0);
         self.waveform = waveform;
@@ -433,7 +442,7 @@ impl Synth {
             voice.is_active()
                 && voice.pitch == pitch
                 && voice.source == source
-                && voice.degree.is_none()
+                && voice.note.is_none()
         }) {
             voice.trigger(source, pitch, velocity, waveform, self.sample_rate);
             voice.age = self.notes_started;
@@ -457,14 +466,37 @@ impl Synth {
         velocity: f32,
         waveform: Waveform,
     ) {
+        self.start_note(source, NoteId::Degree(degree), pitch, velocity, waveform);
+    }
+
+    /// Starts a note played by hand on a roll. Each key is its own voice.
+    pub fn note_on_key(
+        &mut self,
+        source: u8,
+        key: u8,
+        pitch: Cents,
+        velocity: f32,
+        waveform: Waveform,
+    ) {
+        self.start_note(source, NoteId::Key(key), pitch, velocity, waveform);
+    }
+
+    fn start_note(
+        &mut self,
+        source: u8,
+        note: NoteId,
+        pitch: Cents,
+        velocity: f32,
+        waveform: Waveform,
+    ) {
         let sample_rate = self.sample_rate;
         let held = self.voices.iter().position(|voice| {
-            voice.is_active() && voice.source == source && voice.degree == Some(degree)
+            voice.is_active() && voice.source == source && voice.note == Some(note)
         });
         let index = held.unwrap_or_else(|| self.free_voice());
         let voice = &mut self.voices[index];
         voice.trigger(source, pitch, velocity, waveform, sample_rate);
-        voice.degree = Some(degree);
+        voice.note = Some(note);
         voice.age = self.notes_started;
         self.notes_started += 1;
     }
@@ -483,7 +515,7 @@ impl Synth {
         let held = self.voices.iter().position(|voice| {
             voice.is_active()
                 && voice.source == source
-                && voice.degree == Some(degree)
+                && voice.note == Some(NoteId::Degree(degree))
                 && voice.pad.is_some()
         });
         let index = held.unwrap_or_else(|| self.free_voice());
@@ -495,7 +527,7 @@ impl Synth {
             voice.env = Envelope::pad(sample_rate);
         }
         voice.source = source;
-        voice.degree = Some(degree);
+        voice.note = Some(NoteId::Degree(degree));
         voice.pitch = pitch;
         voice.velocity = velocity.clamp(0.0, 1.0);
         voice.gate = true;
@@ -515,11 +547,17 @@ impl Synth {
 
     /// Releases a roll note started by [`Self::note_on_degree`].
     pub fn note_off_degree(&mut self, source: u8, degree: i16) {
+        self.end_note(source, NoteId::Degree(degree));
+    }
+
+    /// Releases a note started by [`Self::note_on_key`].
+    pub fn note_off_key(&mut self, source: u8, key: u8) {
+        self.end_note(source, NoteId::Key(key));
+    }
+
+    fn end_note(&mut self, source: u8, note: NoteId) {
         for voice in &mut self.voices {
-            if voice.is_active()
-                && voice.gate
-                && voice.source == source
-                && voice.degree == Some(degree)
+            if voice.is_active() && voice.gate && voice.source == source && voice.note == Some(note)
             {
                 voice.release();
             }
@@ -592,7 +630,7 @@ impl Synth {
             .voices
             .iter_mut()
             .map(|voice| {
-                let gain = match voice.degree {
+                let gain = match voice.note {
                     Some(_) => roll_gains
                         .get(voice.source as usize)
                         .copied()
@@ -758,10 +796,9 @@ mod tests {
             synth.note_on_degree(0, degree, pitch, 1.0, Waveform::Triangle);
         }
         let held = |degree: i16| {
-            synth
-                .voices
-                .iter()
-                .any(|voice| voice.is_active() && voice.gate && voice.degree == Some(degree))
+            synth.voices.iter().any(|voice| {
+                voice.is_active() && voice.gate && voice.note == Some(NoteId::Degree(degree))
+            })
         };
         assert!((total - extra..total).all(held), "every new note sounds");
         assert!((0..extra).all(|degree| !held(degree)), "the oldest go");
@@ -779,7 +816,12 @@ mod tests {
         synth.note_off_degree(0, last);
         synth.note_on_degree(0, 100, Cents::A4, 1.0, Waveform::Triangle);
         assert_eq!(synth.held_voices(), MAX_VOICES);
-        assert!(!synth.voices.iter().any(|voice| voice.degree == Some(last)));
+        assert!(
+            !synth
+                .voices
+                .iter()
+                .any(|voice| voice.note == Some(NoteId::Degree(last)))
+        );
     }
 
     #[test]

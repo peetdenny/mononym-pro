@@ -2,6 +2,7 @@
 //! and sample banks.
 
 mod chords;
+mod keyboard;
 mod launchpad;
 mod library;
 mod project;
@@ -21,6 +22,7 @@ use egui::{Color32, RichText, Stroke};
 use egui_extras::{Column, Size, StripBuilder, TableBuilder};
 
 use chords::{ChordTrackState, chord_lane};
+use keyboard::{KeyLayout, Keyboard, KeyboardSettings};
 use launchpad::{Board, BoardLane, Launchpad, PAD_COLUMNS};
 use mononym_core::euclid::{self, EuclidTrack, MAX_EUCLID_TRACKS};
 use mononym_core::tuning::{Cents, TuningSystem};
@@ -1340,6 +1342,10 @@ struct RecoveryPrompt {
 struct MononymApp {
     engine: Option<Engine>,
     launchpad: Launchpad,
+    keyboard: Keyboard,
+    keyboard_settings: KeyboardSettings,
+    /// The roll, layout and tuning the engine last got for the keyboard.
+    keyboard_sent: Option<(Option<usize>, KeyLayout, TuningSystem)>,
     status: Option<String>,
     /// The status text seen last frame, and when it first appeared.
     status_seen: Option<String>,
@@ -1448,6 +1454,9 @@ impl MononymApp {
         let mut app = Self {
             engine: None,
             launchpad: Launchpad::default(),
+            keyboard: Keyboard::default(),
+            keyboard_settings: KeyboardSettings::default(),
+            keyboard_sent: None,
             status: None,
             status_seen: None,
             status_since: None,
@@ -1533,6 +1542,7 @@ impl MononymApp {
         app.recent = load_recent(&app.config_dir);
         app.library = library::LibrarySettings::load(&app.config_dir);
         app.rescan_library();
+        app.keyboard_settings = KeyboardSettings::load(&app.config_dir);
         let (sequences, message) = sequences::SavedSequences::load(&app.config_dir);
         app.sequences = sequences;
         if message.is_some() {
@@ -1704,6 +1714,64 @@ impl MononymApp {
                 }
             });
         });
+    }
+
+    /// The roll a MIDI keyboard plays: the selected one.
+    fn keyboard_roll(&self) -> Option<usize> {
+        let selected = self.selected_roll.unwrap_or(0);
+        (selected < self.rolls.len()).then_some(selected)
+    }
+
+    /// Which roll the MIDI keyboard plays, and how its keys map onto the
+    /// tuning.
+    fn keyboard_menu(&mut self, ui: &mut egui::Ui) {
+        let Some(roll) = self.keyboard_roll() else {
+            return;
+        };
+        let color = track_color(self.rolls[roll].colour);
+        let label = RichText::new(format!("Keyboard: Roll {}", roll + 1)).color(color);
+        let mut chosen = self.keyboard_settings.keys;
+        ui.menu_button(label, |ui| {
+            ui.label(RichText::new("Keys").color(SECONDARY));
+            for layout in KeyLayout::ALL {
+                if ui
+                    .selectable_label(chosen == layout, layout.label())
+                    .on_hover_text(layout.hint())
+                    .clicked()
+                {
+                    chosen = layout;
+                    ui.close();
+                }
+            }
+        })
+        .response
+        .on_hover_text("Your MIDI keyboard plays this roll. Click another roll to play that one.");
+        if chosen != self.keyboard_settings.keys {
+            self.keyboard_settings.keys = chosen;
+            if let Err(err) = self.keyboard_settings.save(&self.config_dir) {
+                self.status = Some(format!(
+                    "Couldn’t save the keyboard setting: {err}. It will go back to how it was next time Mononym opens."
+                ));
+            }
+        }
+    }
+
+    /// Finds MIDI keyboards, and tells the engine what they play whenever
+    /// that changes. The key presses themselves don't come through here.
+    fn drive_keyboard(&mut self, ctx: &egui::Context) {
+        let roll = self.keyboard_roll();
+        let Some(engine) = &mut self.engine else {
+            return;
+        };
+        let layout = self.keyboard_settings.keys;
+        let tuning = &self.tuning.system;
+        let sent = matches!(&self.keyboard_sent, Some((to, keys, in_tuning))
+            if *to == roll && *keys == layout && in_tuning == tuning);
+        // If the queue is full, the next frame tries again.
+        if !sent && engine.set_keyboard(roll, layout.map(tuning)).is_ok() {
+            self.keyboard_sent = Some((roll, layout, tuning.clone()));
+        }
+        self.keyboard.scan(ctx, &engine.key_sender());
     }
 
     // ---------------------------------------------------------- rolls
@@ -6879,6 +6947,7 @@ impl eframe::App for MononymApp {
         }
         self.shortcuts(ctx);
         self.drive_launchpad(ctx);
+        self.drive_keyboard(ctx);
         self.autosave_if_due();
         self.poll_capture();
 
@@ -6937,7 +7006,9 @@ impl eframe::App for MononymApp {
 
         self.check_device(ctx);
         self.track_status(ctx);
-        if let Some(status) = self.status.clone() {
+        // The bottom strip: messages, and the MIDI keyboard while there is one.
+        let keyboard = self.keyboard.is_connected() && self.keyboard_roll().is_some();
+        if self.status.is_some() || keyboard {
             egui::TopBottomPanel::bottom("status")
                 .frame(
                     egui::Frame::new()
@@ -6946,6 +7017,12 @@ impl eframe::App for MononymApp {
                 )
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
+                        if keyboard {
+                            self.keyboard_menu(ui);
+                        }
+                        let Some(status) = self.status.clone() else {
+                            return;
+                        };
                         ui.label(RichText::new(&status).color(ERROR).size(12.0));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
