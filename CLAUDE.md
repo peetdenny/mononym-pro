@@ -44,7 +44,7 @@ The users are Peet and his son (8). It's an instrument for playing around, not a
  
 ### Launchpad
 - Its lights are drawn from what the engine publishes, never from what was pressed. All MIDI stays off the audio thread.
-- An empty pad or empty scene does nothing. The pads can't edit, delete, record or save.
+- An empty pad stops its track on the next bar (Peet's choice after playing it). An empty scene button does nothing. The pads can't edit, delete, record or save.
 - It works in every view and through `PerformAction`. The logic in `launchpad.rs` is pure and tested without a device.
 
 ### Euclidean patterns

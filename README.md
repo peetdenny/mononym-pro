@@ -30,7 +30,7 @@ Shortcuts: Space plays and stops, R records, and Cmd+N, Cmd+O, Cmd+S and Cmd+Shi
 
 ## Playing with a Launchpad
 
-Plug in a Novation Launchpad Mini MK3 and its pads become the Perform grid: each column is a track, each row a scene, and the right-hand buttons launch whole scenes. ◀ ▶ move along when there are more than 8 tracks, Session plays and stops, User stops all clips, and holding Drums while pressing a pad stops that track. Close other apps that use the Launchpad, such as Ableton, first.
+Plug in a Novation Launchpad Mini MK3 and its pads become the Perform grid: each column is a track, each row a scene, and the right-hand buttons launch whole scenes. ◀ ▶ move along when there are more than 8 tracks, Session plays and stops, User stops all clips, and pressing an empty pad stops that column's track. If a column has no empty pad, hold Drums and press any pad in it. Close other apps that use the Launchpad, such as Ableton, first.
 
 ## Layout
 
