@@ -2,6 +2,7 @@
 //! and sample banks.
 
 mod chords;
+mod launchpad;
 mod library;
 mod project;
 mod registry;
@@ -20,6 +21,7 @@ use egui::{Color32, RichText, Stroke};
 use egui_extras::{Column, Size, StripBuilder, TableBuilder};
 
 use chords::{ChordTrackState, chord_lane};
+use launchpad::{Board, BoardLane, Launchpad, PAD_COLUMNS};
 use mononym_core::euclid::{self, EuclidTrack, MAX_EUCLID_TRACKS};
 use mononym_core::tuning::{Cents, TuningSystem};
 use mononym_engine::{
@@ -448,8 +450,8 @@ fn engine_clip(cycle: Cycle) -> Clip {
     }
 }
 
-/// Something a person does to what's playing. The mouse goes through here,
-/// and so will the keyboard and a Launchpad, so they all behave alike.
+/// Something a person does to what's playing. The mouse, the keyboard and the
+/// Launchpad all go through here, so they behave alike.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PerformAction {
     /// Start a lane's clip on the next bar (at once when stopped).
@@ -1337,6 +1339,7 @@ struct RecoveryPrompt {
 
 struct MononymApp {
     engine: Option<Engine>,
+    launchpad: Launchpad,
     status: Option<String>,
     /// The status text seen last frame, and when it first appeared.
     status_seen: Option<String>,
@@ -1444,6 +1447,7 @@ impl MononymApp {
 
         let mut app = Self {
             engine: None,
+            launchpad: Launchpad::default(),
             status: None,
             status_seen: None,
             status_since: None,
@@ -1830,7 +1834,7 @@ impl MononymApp {
     fn roll_controls(&mut self, ui: &mut egui::Ui, track: usize) {
         let color = track_color(self.rolls[track].colour);
         let selected = self.selected_roll == Some(track);
-        let beat_on = !self.playing || self.engine_tick() / PPQ as u64 % 2 == 0;
+        let beat_on = self.beat_on();
         let mut clip_input = None;
         let mut mix_changed = false;
         ui.horizontal(|ui| {
@@ -3060,6 +3064,82 @@ impl MononymApp {
         if let Some(Err(err)) = result {
             self.status = Some(engine_error_message(&err));
         }
+    }
+
+    /// Every Perform column, in the same order, as the Launchpad needs it.
+    fn launchpad_board(&self) -> (Vec<Lane>, Board) {
+        let mut order = Vec::new();
+        let mut lanes = Vec::new();
+        let mut add = |lane, colour, (playing, queued), picks| {
+            order.push(lane);
+            lanes.push(BoardLane {
+                color: track_color(colour),
+                playing,
+                queued,
+                picks,
+            });
+        };
+        for (index, track) in self.rhythm.iter().enumerate() {
+            add(
+                Lane::Rhythm(index),
+                track.colour,
+                self.lane_state(index),
+                std::array::from_fn(|scene| track.scene_pick(scene)),
+            );
+        }
+        for (index, roll) in self.rolls.iter().enumerate() {
+            add(
+                Lane::Roll(index),
+                roll.colour,
+                self.roll_lane_state(index),
+                std::array::from_fn(|scene| roll.scene_pick(scene)),
+            );
+        }
+        for (index, track) in self.chords.iter().enumerate() {
+            add(
+                Lane::Chords(index),
+                track.colour,
+                self.chord_lane_state(index),
+                std::array::from_fn(|scene| track.scene_pick(scene)),
+            );
+        }
+        let board = Board {
+            lanes,
+            playing: self.playing,
+            blink_on: self.beat_on(),
+        };
+        (order, board)
+    }
+
+    /// The lit half of the blink for clips waiting for the next bar.
+    fn beat_on(&self) -> bool {
+        !self.playing || (self.engine_tick() / PPQ as u64) % 2 == 0
+    }
+
+    /// Acts on the Launchpad's presses and updates its lights. It works in
+    /// every view, unlike the number keys.
+    fn drive_launchpad(&mut self, ctx: &egui::Context) {
+        self.launchpad.scan(ctx);
+        for (button, down) in self.launchpad.presses() {
+            let (order, board) = self.launchpad_board();
+            let action = match self.launchpad.press(button, down, &board) {
+                Some(launchpad::Command::Launch { lane, slot }) => PerformAction::LaunchClip {
+                    lane: order[lane],
+                    slot,
+                },
+                Some(launchpad::Command::StopLane(lane)) => PerformAction::StopLane(order[lane]),
+                Some(launchpad::Command::StopAll) => PerformAction::StopAll,
+                Some(launchpad::Command::LaunchScene(scene)) => PerformAction::LaunchScene(scene),
+                Some(launchpad::Command::PlayStop) => {
+                    self.toggle_playing();
+                    continue;
+                }
+                None => continue,
+            };
+            self.perform(action);
+        }
+        let (_, board) = self.launchpad_board();
+        self.launchpad.show(&board);
     }
 
     /// The clip slot a roll is playing (as the engine reports it while
@@ -4401,6 +4481,27 @@ impl MononymApp {
             egui::FontId::proportional(11.0),
             HINT,
         );
+        if self.launchpad.is_connected() {
+            ui.painter().text(
+                egui::pos2(scenes_left + scene_width, top + 1.0),
+                egui::Align2::RIGHT_TOP,
+                "Launchpad",
+                egui::FontId::proportional(11.0),
+                SECONDARY,
+            );
+            // With more tracks than pads, a bracket over the ones it shows.
+            if count > PAD_COLUMNS {
+                let first = self.launchpad.first_lane().min(count - PAD_COLUMNS);
+                let from = column_x(first);
+                let to = column_x(first + PAD_COLUMNS - 1) + column;
+                let y = top - 5.0;
+                let stroke = Stroke::new(1.5_f32, SECONDARY);
+                ui.painter().hline(from..=to, y, stroke);
+                for x in [from, to] {
+                    ui.painter().vline(x, y..=y + 4.0, stroke);
+                }
+            }
+        }
 
         // The grid: row n is scene n, and each cell shows the clip that
         // lane plays in it (a reference: one clip can be in many rows).
@@ -6765,6 +6866,7 @@ impl eframe::App for MononymApp {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
         self.shortcuts(ctx);
+        self.drive_launchpad(ctx);
         self.autosave_if_due();
         self.poll_capture();
 
@@ -6951,6 +7053,10 @@ impl eframe::App for MononymApp {
 
         self.prompts(ctx);
         self.takes_window(ctx);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.launchpad.disconnect();
     }
 }
 

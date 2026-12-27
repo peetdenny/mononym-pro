@@ -11,9 +11,9 @@ The users are Peet and his son (8). It's an instrument for playing around, not a
  
 ## Where things are
  
-- `docs/`: feature specs for Euclidean rhythm tracks, chord pads, save and open, and recording. They were written before or while the features were built by another agent, so **the code may differ from them**. When they disagree, check with Peet before changing behaviour. Then update the spec so it describes what was actually built.
+- `docs/`: feature specs for Euclidean rhythm tracks, chord pads, save and open, recording, and the Launchpad. They were written before or while the features were built by another agent, so **the code may differ from them**. When they disagree, check with Peet before changing behaviour. Then update the spec so it describes what was actually built.
 - `docs/backlog.md`: future ideas, roughly in priority order.
-- Launches go through one app-level `PerformAction` so mouse, keyboard and (later) a Launchpad behave alike. Don't launch from inside a widget handler.
+- Launches go through one app-level `PerformAction` so mouse, keyboard and Launchpad behave alike. Don't launch from inside a widget handler.
  
 ## Rules that must not break
  
@@ -42,6 +42,11 @@ The users are Peet and his son (8). It's an instrument for playing around, not a
 - **Reset** happens on the next Rhythm step boundary while playing: the clock, every Rhythm track (with all edits and queued launches applied) and the piano rolls and chord tracks (likewise) restart together. While stopped, every edit applies at once.
 - The engine publishes what each track is actually playing (`RhythmShared`); the UI draws rings, lanes and the alignment readout from that, never from its own edited values.
  
+### Launchpad
+- Its lights are drawn from what the engine publishes, never from what was pressed. All MIDI stays off the audio thread.
+- An empty pad or empty scene does nothing. The pads can't edit, delete, record or save.
+- It works in every view and through `PerformAction`. The logic in `launchpad.rs` is pure and tested without a device.
+
 ### Euclidean patterns
 - `euclid(k, n, r) -> Vec<bool>` is a pure function: canonical Bjorklund, matching Toussaint (2005). Its tests are the contract and must keep passing. For example, E(5,7) = `x.xx.xx`, E(7,12) = `x.xx.x.xx.x.`, E(3,8) = `x..x..x.`, and E(3,8) with r=1 = `..x..x.x`.
 - The piano rolls have no Euclidean controls. Don't add any back without asking.

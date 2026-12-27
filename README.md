@@ -28,6 +28,10 @@ Then choose a folder of samples (WAV, FLAC, MP3, OGG or AIFF) with **Choose fold
 
 Shortcuts: Space plays and stops, R records, and Cmd+N, Cmd+O, Cmd+S and Cmd+Shift+S are new, open, save and save as.
 
+## Playing with a Launchpad
+
+Plug in a Novation Launchpad Mini MK3 and its pads become the Perform grid: each column is a track, each row a scene, and the right-hand buttons launch whole scenes. ◀ ▶ move along when there are more than 8 tracks, Session plays and stops, User stops all clips, and holding Drums while pressing a pad stops that track. Close other apps that use the Launchpad, such as Ableton, first.
+
 ## Layout
 
 | Path | What's there |

@@ -11,6 +11,7 @@ directories = "6.0.0"
 eframe = "0.32.3"
 egui_extras = "0.32.3"
 hound = "3.5.1"
+midir = "0.11.2"
 mononym-core = { path = "../core" }
 mononym-engine = { path = "../engine" }
 rfd = "0.17.2"

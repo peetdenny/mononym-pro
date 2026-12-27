@@ -17,7 +17,7 @@ These were optional or "if cheap" in the specs. Check the code before treating t
 - **Master reverb,** which would help the pads most: the output is mono and dry today.
 - **Undo** for clip, scene and track edits, so a stray delete during a jam is one keypress away from fixed.
 - **"Leave it playing"** as a scene choice, so a scene can change the drums without touching the bass. Wait until the kids ask for it.
-- **Launchpad Mini:** MIDI input (`midir`) into the same `PerformAction`s, LEDs from the engine's published state.
+- **Notes on the Launchpad:** play the current tuning, such as 19-EDO, on the pads. Also mute and solo from the pads. See the Launchpad spec.
  
 - **Export for sharing:** convert a take to 16-bit WAV or MP3 so it's easy to send to family.
 - **Pulsing pads:** gate a chord with a k-of-n pattern.
