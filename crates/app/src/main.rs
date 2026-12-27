@@ -2940,6 +2940,14 @@ impl MononymApp {
         }
     }
 
+    /// Whether every track is stopped in this scene.
+    fn scene_is_empty(&self, scene: usize) -> bool {
+        let rhythm = self.rhythm.iter().map(|track| track.scene_pick(scene));
+        let rolls = self.rolls.iter().map(|roll| roll.scene_pick(scene));
+        let chords = self.chords.iter().map(|track| track.scene_pick(scene));
+        rhythm.chain(rolls).chain(chords).all(|pick| pick.is_none())
+    }
+
     fn perform(&mut self, action: PerformAction) {
         let result = match action {
             PerformAction::LaunchClip {
@@ -3025,7 +3033,9 @@ impl MononymApp {
                 self.engine.as_mut().map(|engine| engine.stop_all_clips())
             }
             PerformAction::LaunchScene(scene) => {
-                if scene >= MAX_CLIPS {
+                // An empty scene does nothing, however it's launched, so a
+                // stray key can't stop everything. Stop all is for that.
+                if scene >= MAX_CLIPS || self.scene_is_empty(scene) {
                     return;
                 }
                 let mut picks = [None; MAX_RHYTHM];
