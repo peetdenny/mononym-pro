@@ -1,6 +1,6 @@
 # Mononym: Launchpad Mini (clip grid step 4)
 
-Status: approved by Peet on 2026-12-27 and built. Not yet tried on a real Launchpad: see "To check on the Mac".
+Status: approved by Peet on 2026-12-27 and built. Peet tried it on a real Launchpad the same day: it works, including with the window minimised, and the colours look right.
 
 ## Goal
 
@@ -38,7 +38,7 @@ Plug in the Launchpad Mini MK3 and it becomes the Perform grid: press a pad to l
 - A clip used in several scenes lights in each of those rows, as on screen.
 - While Drums is held, the whole column of each playing track turns red and the other pads go dark, so it's clear what a press will stop.
 - Lights come from what the engine reports is playing, never from what was pressed.
-- LEDs show colours differently from a screen, so the 8 track colours will need one round of adjusting by eye on the real device.
+- LEDs show colours differently from a screen, so the track colours go through a gamma curve first (`light()` in `launchpad.rs`). Peet checked them on the device.
 
 ## More than 8 tracks
 
@@ -62,9 +62,9 @@ A new project has 6 columns (3 Rhythm, 2 rolls, 1 chord track), so it fits. Past
 - A new module, `launchpad.rs`, holds three pure functions: press to action, app state to lights, and lights to MIDI bytes. A thin wrapper around them does the connecting.
 - The project format doesn't change.
 
-## To check on the Mac
+## Things to watch on the Mac
 
-1. **Window minimised or fully covered.** Presses are handled by the UI, and macOS may pause a hidden window. The music carries on, but pads could stop responding. If they do, launches need a route to the engine that skips the UI. That's a bigger change, so it waits on the result of that test.
+1. **Window minimised.** Presses are handled by the UI, and macOS can pause a hidden window. Peet checked: the pads still launch clips with the window minimised.
 2. **An open file dialog** blocks the UI, so presses wait. Any press more than a second old is dropped, so a pile of them can't all fire when the dialog closes.
 3. **Noticing the Launchpad when it's plugged in after the app starts.** macOS can be fussy about this.
 
@@ -81,5 +81,5 @@ Playing notes on the pads in 19-EDO is the one I'd look at next, since it teache
 
 ## Sources
 
-- [Launchpad Mini MK3 programmer's reference](https://static.frigolit.net/files/novation_launchpad_mk3_mini_-_programmers_reference_manual.pdf): ports, Programmer mode, light messages. Its pad-number diagrams weren't readable as text, so the numbers in `launchpad.rs` still need confirming on the device.
+- [Launchpad Mini MK3 programmer's reference](https://static.frigolit.net/files/novation_launchpad_mk3_mini_-_programmers_reference_manual.pdf): ports, Programmer mode, light messages. Its pad-number diagrams weren't readable as text, so the numbers in `launchpad.rs` were confirmed by playing the device.
 - [midir](https://docs.rs/midir)
