@@ -17,6 +17,7 @@ use crate::command::{
 };
 use crate::live::{self, KeyEvent, KeyMap, KeySender, LiveKeys, LiveNote};
 use crate::master::PeakMeter;
+use crate::note_take::{ClipPlace, NoteTake, NoteTakeShared, RecordedNote, TakeTarget};
 use crate::recorder::{self, Capture, Take};
 use crate::rhythm::{Rhythm, RhythmShared};
 use crate::sampler::{ChordNote, Sampler, pitch_rate};
@@ -30,6 +31,11 @@ const LEVEL_RAMP_SECS: f32 = 0.010;
 const MASTER_RAMP_SECS: f32 = 0.010;
 /// Room for everything the audio thread hands back between two UI frames.
 const GARBAGE_CAPACITY: usize = 1024;
+/// Room for the notes recorded between two UI frames, or while the window
+/// is minimised.
+const RECORDED_CAPACITY: usize = 4096;
+/// The longest sound delay believed; some systems report nonsense.
+const MAX_LATENCY_SECS: f64 = 0.5;
 
 /// Hands something the audio thread has finished with back to the UI. If
 /// the queue is ever full, the item is leaked rather than freed here.
@@ -102,6 +108,8 @@ pub struct Engine {
     _stream: Stream,
     queue: Producer<Command>,
     keys: KeySender,
+    recorded: Consumer<RecordedNote>,
+    take_state: Arc<NoteTakeShared>,
     positions: [Arc<AtomicUsize>; MAX_TRACKS],
     tick: Arc<AtomicU64>,
     meter: Arc<PeakMeter>,
@@ -140,9 +148,12 @@ impl Engine {
         let meter = Arc::new(PeakMeter::new());
         let (garbage_producer, garbage) = RingBuffer::new(GARBAGE_CAPACITY);
         let (keys, key_events) = live::key_queue();
+        let (recorded_producer, recorded) = RingBuffer::new(RECORDED_CAPACITY);
+        let take_state = Arc::new(NoteTakeShared::default());
         let processor = AudioProcessor::new(
             consumer,
             key_events,
+            NoteTake::new(recorded_producer, Arc::clone(&take_state)),
             garbage_producer,
             sample_rate,
             config.channels as usize,
@@ -174,6 +185,8 @@ impl Engine {
             _stream: stream,
             queue: producer,
             keys,
+            recorded,
+            take_state,
             positions,
             tick,
             meter,
@@ -188,6 +201,22 @@ impl Engine {
     /// Where a MIDI keyboard's key events go: straight to the audio thread.
     pub fn key_sender(&self) -> KeySender {
         self.keys.clone()
+    }
+
+    /// Records what the MIDI keyboard plays into a roll's clip, from when
+    /// that clip plays, or stops recording.
+    pub fn record_notes(&mut self, target: Option<TakeTarget>) -> Result<(), EngineError> {
+        self.send(Command::RecordNotes(target))
+    }
+
+    /// The next recorded note, once it's finished.
+    pub fn recorded_note(&mut self) -> Option<RecordedNote> {
+        self.recorded.pop().ok()
+    }
+
+    /// Whether notes are being recorded, as the audio thread last saw it.
+    pub fn take_state(&self) -> Arc<NoteTakeShared> {
+        Arc::clone(&self.take_state)
     }
 
     /// What the Rhythm tracks are playing, as the audio thread last saw it.
@@ -427,7 +456,11 @@ where
     device
         .build_output_stream(
             config,
-            move |data: &mut [T], _: &cpal::OutputCallbackInfo| processor.process(data),
+            move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
+                let time = info.timestamp();
+                processor.latency = time.playback.duration_since(time.callback).as_secs_f64();
+                processor.process(data)
+            },
             err_fn,
             None,
         )
@@ -438,6 +471,9 @@ struct AudioProcessor {
     commands: Consumer<Command>,
     key_events: Consumer<KeyEvent>,
     live: LiveKeys,
+    note_take: NoteTake,
+    /// Seconds from rendering a sound to hearing it.
+    latency: f64,
     garbage: Producer<Garbage>,
     synth: Synth,
     sampler: Sampler,
@@ -472,6 +508,7 @@ impl AudioProcessor {
     fn new(
         commands: Consumer<Command>,
         key_events: Consumer<KeyEvent>,
+        note_take: NoteTake,
         garbage: Producer<Garbage>,
         sample_rate: f64,
         channels: usize,
@@ -485,6 +522,8 @@ impl AudioProcessor {
             commands,
             key_events,
             live: LiveKeys::default(),
+            note_take,
+            latency: 0.0,
             garbage,
             synth: Synth::new(sample_rate as f32),
             sampler: Sampler::new(sample_rate as f32),
@@ -605,6 +644,10 @@ impl AudioProcessor {
                 self.release_rolls();
             }
             Command::SetKeyboard { track, map } => self.live.set_target(track, map),
+            Command::RecordNotes(target) => {
+                self.note_take.set_target(target);
+                self.follow_take();
+            }
             Command::SetSample { id, data } => {
                 if let Some(previous) = self.sampler.set_sample(id, data) {
                     retire(&mut self.garbage, Garbage::Sample(previous));
@@ -711,8 +754,27 @@ impl AudioProcessor {
         }
     }
 
-    /// Plays and ends the notes of a MIDI keyboard.
-    fn handle_key(&mut self, event: KeyEvent) {
+    fn take_place(&self) -> ClipPlace {
+        self.note_take.target().map_or(ClipPlace::Silent, |target| {
+            self.sequencer.place(
+                usize::from(target.track),
+                target.slot,
+                self.clock.tick_count(),
+            )
+        })
+    }
+
+    fn follow_take(&mut self) {
+        let place = self.take_place();
+        self.note_take.follow(place);
+    }
+
+    /// Plays and ends the notes of a MIDI keyboard. `late` is how many ticks
+    /// behind the player is.
+    fn handle_key(&mut self, event: KeyEvent, late: f64) {
+        let place = self.take_place();
+        let take = &mut self.note_take;
+        let take_track = take.target().map(|target| target.track);
         let tuning = &self.tuning;
         let base = self.root;
         let synth = &mut self.synth;
@@ -726,6 +788,9 @@ impl AudioProcessor {
                 degree,
                 velocity,
             } => {
+                if take_track == Some(track) {
+                    take.press(key, degree, velocity, place, late);
+                }
                 let pitch = tuning.pitch(base + i32::from(degree));
                 let velocity = f32::from(velocity) / 127.0;
                 match voices.get(usize::from(track)) {
@@ -744,6 +809,9 @@ impl AudioProcessor {
                 }
             }
             LiveNote::Off { track, key } => {
+                if take_track == Some(track) {
+                    take.release(key, late);
+                }
                 // Both, since the voice may have changed while it sounded.
                 synth.note_off_key(track, key);
                 sampler.key_off(track, key);
@@ -841,8 +909,15 @@ impl AudioProcessor {
         while let Ok(command) = self.commands.pop() {
             self.handle(command);
         }
+        // A command may have stopped the music or switched the clip.
+        self.follow_take();
+        // The player plays to what they hear, which was rendered a while
+        // ago, and their key waited half a block on average.
+        let block = output.len() as f64 / self.channels as f64 / self.sample_rate;
+        let late = (self.latency + block / 2.0).min(MAX_LATENCY_SECS);
+        let late = late * self.clock.ticks_per_second();
         while let Ok(event) = self.key_events.pop() {
-            self.handle_key(event);
+            self.handle_key(event, late);
         }
         let sample_rate = self.sample_rate;
         for frame in output.chunks_mut(self.channels) {
@@ -870,6 +945,10 @@ impl AudioProcessor {
                 self.tick.store(tick, Ordering::Relaxed);
             }
             self.advance_sequencer(tick);
+            if tick.is_some() {
+                self.note_take.tick();
+                self.follow_take();
+            }
 
             for index in 0..MAX_TRACKS {
                 let gate = self.bus_gate[index].next();
@@ -921,6 +1000,8 @@ impl AudioProcessor {
                 *slot = value;
             }
         }
+        let playing = self.sequencer.is_playing();
+        self.note_take.send_ready(playing);
     }
 }
 
@@ -928,6 +1009,7 @@ impl AudioProcessor {
 mod tests {
     use super::*;
     use crate::command::{NoteEvent, RhythmTrackParams};
+    use crate::note_take::TakeState;
     use crate::synth::PadSound;
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::cell::Cell;
@@ -979,6 +1061,8 @@ mod tests {
         processor: AudioProcessor,
         commands: Producer<Command>,
         keys: KeySender,
+        recorded: Consumer<RecordedNote>,
+        take_state: Arc<NoteTakeShared>,
         garbage: Consumer<Garbage>,
     }
 
@@ -988,9 +1072,12 @@ mod tests {
             let (garbage_producer, garbage) = RingBuffer::new(GARBAGE_CAPACITY);
             let positions = std::array::from_fn(|_| Arc::new(AtomicUsize::new(NO_STEP)));
             let (keys, key_events) = live::key_queue();
+            let (recorded_producer, recorded) = RingBuffer::new(256);
+            let take_state = Arc::new(NoteTakeShared::default());
             let processor = AudioProcessor::new(
                 consumer,
                 key_events,
+                NoteTake::new(recorded_producer, Arc::clone(&take_state)),
                 garbage_producer,
                 48_000.0,
                 1,
@@ -1002,6 +1089,8 @@ mod tests {
                 processor,
                 commands,
                 keys,
+                recorded,
+                take_state,
                 garbage,
             }
         }
@@ -1345,6 +1434,111 @@ mod tests {
     }
 
     #[test]
+    fn black_keys_are_silent_in_a_scale() {
+        let tuning = TuningSystem::EqualTemperament {
+            divisions: 19,
+            reference_hz: Cents::C4.hz(),
+        };
+        let scale = mononym_core::scale::Scale::nearest_major(&tuning).unwrap();
+        for sampled in [false, true] {
+            let mut harness = keyboard(sampled);
+            harness.send(Command::SetKeyboard {
+                track: Some(0),
+                map: KeyMap::scale(&scale, 19),
+            });
+            for key in [61, 63, 66, 68, 70] {
+                harness.keys.send(down(key));
+            }
+            assert_eq!(harness.peak(4096), 0.0);
+            harness.keys.send(down(62));
+            assert!(harness.peak(2048) > 0.05);
+        }
+    }
+
+    const TAKE: TakeTarget = TakeTarget {
+        id: 7,
+        track: 0,
+        slot: 0,
+    };
+
+    fn recorded(harness: &mut Harness) -> Vec<NoteEvent> {
+        std::iter::from_fn(|| harness.recorded.pop().ok())
+            .map(|recorded| recorded.note)
+            .collect()
+    }
+
+    #[test]
+    fn keys_are_recorded_where_they_were_played() {
+        let mut harness = keyboard(true);
+        harness.send_all(roll(0, TrackNotes::from_notes(16, &[])));
+        harness.send(Command::RecordNotes(Some(TAKE)));
+        harness.peak(512);
+        assert_eq!(harness.take_state.state(7), Some(TakeState::Waiting));
+        harness.send(Command::SetPlaying(true));
+        // 6000 samples to a step, so these land on steps 4 and 7.
+        harness.peak(6000 * 4);
+        assert_eq!(harness.take_state.state(7), Some(TakeState::Recording));
+        harness.keys.send(down(65));
+        harness.peak(6000 * 3);
+        harness.keys.send(KeyEvent::Up { key: 65 });
+        harness.peak(1024);
+        assert_eq!(recorded(&mut harness), [NoteEvent::new(4, 3, 5, 127)]);
+        // Stop ends the take, with the held key's note in it.
+        harness.keys.send(down(60));
+        harness.peak(6000);
+        harness.send(Command::SetPlaying(false));
+        harness.peak(512);
+        assert_eq!(recorded(&mut harness), [NoteEvent::new(7, 1, 0, 127)]);
+        assert_eq!(harness.take_state.state(7), Some(TakeState::Off));
+    }
+
+    #[test]
+    fn recording_ends_when_the_roll_switches_clip() {
+        let mut harness = keyboard(true);
+        harness.send_all(roll(0, TrackNotes::from_notes(16, &[])));
+        harness.send(Command::SetRollClip {
+            track: 0,
+            slot: 1,
+            notes: Some(Box::new(TrackNotes::from_notes(16, &[]))),
+        });
+        harness.send(Command::SetPlaying(true));
+        harness.send(Command::RecordNotes(Some(TAKE)));
+        harness.peak(6000);
+        harness.send(Command::LaunchRollClip { track: 0, slot: 1 });
+        harness.peak(6000 * 14);
+        assert_eq!(harness.take_state.state(7), Some(TakeState::Recording));
+        harness.peak(6000 * 2);
+        assert_eq!(harness.take_state.state(7), Some(TakeState::Off));
+    }
+
+    #[test]
+    fn recording_waits_for_a_queued_clip() {
+        let mut harness = keyboard(true);
+        harness.send_all(roll(0, TrackNotes::from_notes(16, &[])));
+        harness.send(Command::SetRollClip {
+            track: 0,
+            slot: 1,
+            notes: Some(Box::new(TrackNotes::from_notes(16, &[]))),
+        });
+        harness.send(Command::SetPlaying(true));
+        harness.peak(6000);
+        harness.send(Command::LaunchRollClip { track: 0, slot: 1 });
+        harness.send(Command::RecordNotes(Some(TakeTarget { slot: 1, ..TAKE })));
+        harness.peak(6000 * 8);
+        assert_eq!(harness.take_state.state(7), Some(TakeState::Waiting));
+        // A whisker before the bar, at 96,000 samples.
+        harness.peak(94_000 - 6000 * 9 - 1024);
+        harness.keys.send(down(60));
+        harness.peak(6000 * 2);
+        assert_eq!(harness.take_state.state(7), Some(TakeState::Recording));
+        harness.keys.send(KeyEvent::Up { key: 60 });
+        harness.peak(1024);
+        let notes = recorded(&mut harness);
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].start, 0);
+    }
+
+    #[test]
     fn choosing_another_sound_ends_sustained_notes_of_the_old_one() {
         let mut harness = keyboard(false);
         harness.keys.send(KeyEvent::Sustain(true));
@@ -1376,6 +1570,9 @@ mod tests {
             harness.keys.send(KeyEvent::Up { key: 60 });
             harness.keys.send(down(60));
             harness.keys.send(KeyEvent::AllOff);
+            harness.send_all(roll(0, TrackNotes::from_notes(16, &[])));
+            harness.send(Command::RecordNotes(Some(TAKE)));
+            harness.send(Command::SetPlaying(true));
             let mut buffer = vec![0.0f32; 512];
             let events = heap_events_during(|| {
                 for _ in 0..20 {

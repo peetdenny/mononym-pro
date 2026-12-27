@@ -12,6 +12,7 @@ use mononym_core::tuning::{Cents, TuningSystem};
 
 use crate::analysis::HoldLoop;
 use crate::live::KeyMap;
+use crate::note_take::TakeTarget;
 use crate::recorder::Capture;
 use crate::samples::SampleData;
 use crate::synth::{PadSound, Waveform};
@@ -480,6 +481,9 @@ pub enum Command {
     /// Restarts every Rhythm track and roll from step 0: on the next Rhythm
     /// step when playing, at once when stopped.
     ResetClock,
+    /// Records what the MIDI keyboard plays on a roll as notes for its
+    /// clip, or stops recording.
+    RecordNotes(Option<TakeTarget>),
     /// Puts a sample into the engine's table, or clears the slot.
     SetSample {
         id: u16,

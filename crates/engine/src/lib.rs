@@ -6,6 +6,7 @@ pub mod command;
 pub mod engine;
 pub mod live;
 pub mod master;
+pub mod note_take;
 pub mod recorder;
 pub mod render;
 pub mod rhythm;
@@ -26,6 +27,7 @@ pub use command::{
 pub use engine::{Engine, EngineError};
 pub use live::{KEYS, KeyEvent, KeyMap, KeySender, LiveKeys, LiveNote};
 pub use master::{PeakMeter, dbfs};
+pub use note_take::{NoteTakeShared, RecordedNote, TakeState, TakeTarget};
 pub use recorder::{Take, TakeShared, part_path};
 pub use render::{ClipSound, render_clip};
 pub use rhythm::{Phase, Queued, Rhythm, RhythmShared, SlotView};

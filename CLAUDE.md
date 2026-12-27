@@ -50,6 +50,7 @@ The users are Peet and his son (8). It's an instrument for playing around, not a
 ### MIDI keyboard
 - Keys play the selected roll. Presses go from the MIDI thread straight to the audio thread through a lock-free queue, never through the UI. This is the one exception to `PerformAction`.
 - A note ends on the roll it began on, and a clip never ends a note held by hand (or the other way round).
+- Recorded notes are placed by the audio thread, less the sound delay, never by when the UI sees them. A note goes into the clip only after its step has gone by, so it can't sound twice.
 
 ### Scales
 - A scale is always 7 notes of the tuning, and the first is always the root. It's saved in the project.
