@@ -29,7 +29,9 @@ permissions:
 
 jobs:
   mac:
-    runs-on: macos-latest
+    # Intel, because GitHub's Apple Silicon Macs (macos-latest) are sometimes so
+    # busy that the job is dropped after 15 minutes. It builds for both either way.
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
 
