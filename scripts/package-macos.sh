@@ -4,7 +4,7 @@
 # codesign and hdiutil, which come with Xcode's command line tools.
 #
 #   scripts/package-macos.sh            # build dist/Mononym-<version>-macos-universal.dmg
-#   RELEASE_TAG=v0.2.0 scripts/...      # also fail unless the tag matches the version
+#   RELEASE_TAG=v0.3.0 scripts/...      # also fail unless the tag matches the version
 #
 # The app is ad-hoc signed, not signed with an Apple Developer ID, so macOS
 # asks the user to confirm the first launch. See README.md, "Installing on a Mac".

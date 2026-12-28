@@ -35,6 +35,6 @@ These were optional or "if cheap" in the specs. Check the code before treating t
 - **"Reopen last project on launch"** setting.
 - **Project thumbnails** in Open Recent, showing the rings.
 - **Signed Mac releases:** sign with an Apple Developer ID ($99 a year) and notarise in the release workflow, so the app opens with a double-click. Worth it once someone outside the family downloads it.
-- **Windows downloads on Releases,** once the test build (`.github/workflows/windows.yml`) has been tried on a real PC. Then decide on ASIO for a shorter delay, an installer and signing.
+- **Windows, after a test on a real PC:** decide on ASIO for a shorter delay, an installer and signing.
 - **Linux downloads.**
 - **CI on pull requests:** run `cargo fmt --check`, `cargo clippy` and `cargo test` on every PR, not only locally. The Windows build runs the tests; formatting and clippy are still local.
