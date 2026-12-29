@@ -45,6 +45,11 @@ The users are Peet and his son (8). It's an instrument for playing around, not a
 ### Metronome
 - It clicks from the master clock, on beats and bars, only while playing. It's heard but never recorded, and mute and solo don't affect it.
 
+### Recording a sound
+- The microphone's stream is open only while the Record a sound window is. Its callback follows the audio thread rules.
+- The count-in is timed on the audio thread, and where a recording starts comes from the audio system's timestamps, never from when the UI noticed.
+- Sounds are saved in `Mononym samples` in the person's Music folder, never overwriting one.
+
 ### Launchpad
 - Its lights are drawn from what the engine publishes, never from what was pressed. All MIDI stays off the audio thread.
 - An empty pad stops its track on the next bar, and so does clicking an empty cell in Perform (Peet's choice after playing it). An empty scene button does nothing. The pads can't edit, delete, record or save.
