@@ -1,6 +1,7 @@
 //! mononym-engine: real-time audio, sequencing and (soon) MIDI output.
 
 pub mod analysis;
+pub mod click_delay;
 pub mod clock;
 pub mod command;
 pub mod count_in;
@@ -19,6 +20,7 @@ pub mod sequencer;
 pub mod synth;
 
 pub use analysis::{HoldLoop, SampleAnalysis, analyse};
+pub use click_delay::click_delay;
 pub use clock::{
     BAR_TICKS, Clock, DEFAULT_RHYTHM_TICKS_PER_STEP, PPQ, RHYTHM_STEP_LENGTHS, ROLL_TICKS_PER_STEP,
 };
@@ -31,7 +33,7 @@ pub use count_in::{CountInShared, CountInState};
 pub use engine::{Engine, EngineError};
 pub use live::{KEYS, KeyEvent, KeyMap, KeySender, LiveKeys, LiveNote};
 pub use master::{PeakMeter, dbfs};
-pub use mic::{MAX_RECORDING_SECS, Mic, MicError, MicRecording, microphones};
+pub use mic::{MAX_RECORDING_SECS, Mic, MicError, MicRecording, microphones, output_name};
 pub use note_take::{NoteTakeShared, RecordedNote, TakeState, TakeTarget};
 pub use recorder::{Take, TakeShared, part_path};
 pub use render::{ClipSound, render_clip};

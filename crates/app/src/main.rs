@@ -16,6 +16,7 @@ mod project;
 mod registry;
 mod roll_edit;
 mod sequences;
+mod sound_delay;
 mod sound_recorder;
 mod timeline;
 mod tuning_choice;
@@ -1650,6 +1651,7 @@ impl MononymApp {
         app.rescan_library();
         app.keyboard_settings = KeyboardSettings::load(&app.config_dir);
         app.metronome = MetronomeSettings::load(&app.config_dir);
+        app.sounds.load_delays(&app.config_dir);
         let (sequences, message) = sequences::SavedSequences::load(&app.config_dir);
         app.sequences = sequences;
         if message.is_some() {

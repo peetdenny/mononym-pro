@@ -5,10 +5,14 @@
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
-use mononym_engine::{CountInState, MAX_RECORDING_SECS, Mic, MicError, MicRecording, microphones};
+use mononym_engine::{
+    CountInState, MAX_RECORDING_SECS, Mic, MicError, MicRecording, click_delay, microphones,
+    output_name,
+};
 
 use super::*;
 use crate::mic_permission::{self, Permission};
+use crate::sound_delay::SoundDelays;
 
 /// The folder sounds are saved in, inside the person's Music folder.
 pub const FOLDER: &str = "Mononym samples";
@@ -16,6 +20,10 @@ const DEFAULT_NAME: &str = "My sound";
 const DEFAULT_LOOP_NAME: &str = "My loop";
 /// How many bars a recording in time can last.
 const BARS: [u8; 3] = [1, 2, 4];
+/// How many bars of clicks a timing check listens to.
+const CHECK_BARS: u8 = 2;
+/// How often to look for a change of sound output, such as headphones.
+const OUTPUT_CHECK: Duration = Duration::from_secs(1);
 /// Kept from before the count-in ends, for a sound made a little early. It's
 /// shorter than the gap after the last click at any tempo.
 const EARLY_SECS: f32 = 0.150;
@@ -48,6 +56,24 @@ fn count_in_end(measured: usize, seen: usize, rate: u32) -> usize {
         seen
     } else {
         measured
+    }
+}
+
+/// Moves a recording's start by the delay found by a timing check.
+fn delayed(start: usize, delay: f32, rate: u32) -> usize {
+    let moved = (f64::from(delay) * f64::from(rate)).round() as isize;
+    start.saturating_add_signed(moved)
+}
+
+/// What a timing check found, in plain words.
+fn delay_label(delay: Option<f32>) -> String {
+    let Some(delay) = delay else {
+        return "Not checked with this microphone and output".to_string();
+    };
+    match (delay * 1000.0).round() as i32 {
+        0 => "Checked: already on the beat".to_string(),
+        ms if ms > 0 => format!("Checked: corrects for {ms} ms late"),
+        ms => format!("Checked: corrects for {} ms early", -ms),
     }
 }
 
@@ -334,6 +360,17 @@ pub struct SoundRecorder {
     in_time: bool,
     bars: u8,
     keep_clicking: bool,
+    delays: SoundDelays,
+    /// The sound output's name, and when it was last looked up.
+    output: String,
+    output_at: Instant,
+    /// How late this recording in time is expected to be, in seconds.
+    delay: f32,
+    /// The recording in time is a timing check, not something to keep.
+    checking: bool,
+    /// A finished check's answer: the delay, or `None` if the clicks
+    /// couldn't be made out.
+    checked: Option<Option<f32>>,
     stage: Stage,
     level: f32,
     level_at: Instant,
@@ -355,6 +392,12 @@ impl Default for SoundRecorder {
             in_time: false,
             bars: 2,
             keep_clicking: false,
+            delays: SoundDelays::default(),
+            output: String::new(),
+            output_at: Instant::now(),
+            delay: 0.0,
+            checking: false,
+            checked: None,
             stage: Stage::Ready,
             level: 0.0,
             level_at: Instant::now(),
@@ -378,7 +421,22 @@ impl SoundRecorder {
         }
     }
 
+    pub fn load_delays(&mut self, config_dir: &Path) {
+        self.delays = SoundDelays::load(config_dir);
+    }
+
+    fn look_up_output(&mut self) {
+        self.output = output_name();
+        self.output_at = Instant::now();
+    }
+
+    /// The delay found for this microphone and output, if it's been checked.
+    fn known_delay(&self) -> Option<f32> {
+        self.delays.get(self.mic.as_ref()?.name(), &self.output)
+    }
+
     fn try_again(&mut self) {
+        self.look_up_output();
         self.mic = None;
         self.problem = None;
         self.refused = false;
@@ -458,10 +516,27 @@ impl SoundRecorder {
         };
         let recording = mic.stop();
         let rate = recording.sample_rate;
+        if std::mem::take(&mut self.checking) {
+            self.checked = Some(match (counted, timing) {
+                (Some((heard_at, seen)), Some(timing)) => click_delay(
+                    &recording.samples,
+                    count_in_end(recording.frame_at(heard_at), seen, rate),
+                    usize::from(timing.bars) * 4,
+                    timing.bpm,
+                    rate,
+                ),
+                _ => None,
+            });
+            return;
+        }
         let longest = MAX_RECORDING_SECS * rate as usize;
         let (start, longest) = match (counted, timing) {
             (Some((heard_at, seen)), Some(timing)) => (
-                count_in_end(recording.frame_at(heard_at), seen, rate),
+                delayed(
+                    count_in_end(recording.frame_at(heard_at), seen, rate),
+                    self.delay,
+                    rate,
+                ),
                 timing.frames(rate),
             ),
             (Some((heard_at, seen)), None) => (start_frame(&recording, heard_at, seen), longest),
@@ -506,7 +581,11 @@ impl MononymApp {
         self.sounds.open = false;
     }
 
-    fn start_sound(&mut self) {
+    /// Records, either to keep or to check the timing.
+    fn start_sound(&mut self, check: bool) {
+        self.sounds.look_up_output();
+        self.sounds.checking = false;
+        self.sounds.delay = self.sounds.known_delay().unwrap_or(0.0);
         self.stop_listening_to_recording();
         self.stop_audition();
         self.sounds.note = None;
@@ -514,8 +593,8 @@ impl MononymApp {
             counted: None,
             timing: None,
         };
-        let timing = self.sounds.in_time.then_some(Timing {
-            bars: self.sounds.bars,
+        let timing = (self.sounds.in_time || check).then_some(Timing {
+            bars: if check { CHECK_BARS } else { self.sounds.bars },
             bpm: self.bpm,
         });
         if timing.is_some() && self.engine.is_none() {
@@ -529,7 +608,7 @@ impl MononymApp {
             && let Some(engine) = &mut self.engine
         {
             let bars = timing.map_or(0, |timing| timing.bars);
-            match engine.count_in(bars, self.sounds.keep_clicking) {
+            match engine.count_in(bars, self.sounds.keep_clicking || check) {
                 Ok(id) => stage = Stage::CountingIn { id, timing },
                 Err(err) => {
                     self.sounds.note = Some(engine_error_message(&err));
@@ -540,6 +619,7 @@ impl MononymApp {
         if let Some(mic) = &mut self.sounds.mic {
             mic.start();
             self.sounds.stage = stage;
+            self.sounds.checking = check;
         }
     }
 
@@ -550,7 +630,31 @@ impl MononymApp {
         if let Some(mic) = &mut self.sounds.mic {
             mic.stop();
         }
+        self.sounds.checking = false;
         self.sounds.stage = Stage::Ready;
+    }
+
+    /// Remembers what a timing check found, and says so.
+    fn finish_check(&mut self, delay: Option<f32>) {
+        let Some(delay) = delay else {
+            self.sounds.note = Some(
+                "Mononym couldn’t hear its own clicks. Turn the speakers up, or hold a headphone against the microphone, keep quiet, and check again."
+                    .to_string(),
+            );
+            return;
+        };
+        let Some(mic) = &self.sounds.mic else {
+            return;
+        };
+        self.sounds
+            .delays
+            .set(mic.name(), &self.sounds.output, delay);
+        self.sounds.note = Some(match self.sounds.delays.save(&self.config_dir) {
+            Ok(()) => "Timing checked. Your next recordings in time will be corrected.".to_string(),
+            Err(err) => format!(
+                "Timing checked, but it couldn’t be saved: {err}. It works until you quit, so check there’s space on your disk and check again."
+            ),
+        });
     }
 
     /// Follows the microphone and the count-in. Called once a frame.
@@ -562,6 +666,11 @@ impl MononymApp {
         let peak = mic.take_peak();
         update_hold(&mut self.sounds.level, &mut self.sounds.level_at, peak);
         let lost = mic.lost();
+        let delay = if self.sounds.checking {
+            0.0
+        } else {
+            self.sounds.delay
+        };
         match &self.sounds.stage {
             Stage::CountingIn { id, timing } => {
                 mic.poll();
@@ -593,6 +702,7 @@ impl MononymApp {
                 mic.poll();
                 let rate = mic.sample_rate();
                 let start = count_in_end(mic.frame_at(*heard_at), *seen, rate);
+                let start = delayed(start, delay, rate);
                 let done = mic.samples().len() >= start + timing.frames(rate);
                 let cancelled = self.engine.as_ref().is_none_or(|engine| {
                     engine.count_in_state().get(*id) == CountInState::Cancelled
@@ -617,10 +727,18 @@ impl MononymApp {
                     self.sounds.finish();
                 }
             }
-            Stage::Ready | Stage::Review(_) => {}
+            Stage::Ready => {
+                if self.sounds.output_at.elapsed() >= OUTPUT_CHECK {
+                    self.sounds.look_up_output();
+                }
+            }
+            Stage::Review(_) => {}
+        }
+        if let Some(delay) = self.sounds.checked.take() {
+            self.finish_check(delay);
         }
         if lost {
-            if matches!(self.sounds.stage, Stage::CountingIn { .. }) {
+            if matches!(self.sounds.stage, Stage::CountingIn { .. }) || self.sounds.checking {
                 self.cancel_sound();
             }
             self.sounds.finish();
@@ -873,7 +991,7 @@ impl MononymApp {
                 .fill(RECORD)
                 .min_size(egui::vec2(90.0, 28.0));
             if ui.add_enabled(self.sounds.mic.is_some(), record).clicked() {
-                self.start_sound();
+                self.start_sound(false);
             }
             if self.sounds.in_time {
                 ui.checkbox(&mut self.sounds.keep_clicking, "Keep clicking (use headphones)")
@@ -885,6 +1003,22 @@ impl MononymApp {
                     .on_hover_text("Four clicks at the project’s tempo, then recording starts");
             }
         });
+        if self.sounds.in_time {
+            ui.horizontal(|ui| {
+                let ready = self.sounds.mic.is_some() && !self.playing;
+                let check = ui
+                    .add_enabled(ready, egui::Button::new("Check timing"))
+                    .on_hover_text(
+                        "Plays two bars of clicks through the speakers and listens to how late they arrive. Keep quiet while it does.",
+                    )
+                    .on_disabled_hover_text("Stop the music first");
+                let known = delay_label(self.sounds.known_delay());
+                ui.label(RichText::new(known).color(SECONDARY).size(12.0));
+                if check.clicked() {
+                    self.start_sound(true);
+                }
+            });
+        }
         if self.playing {
             ui.label(
                 RichText::new(
@@ -946,7 +1080,14 @@ impl MononymApp {
                 }
             }
             if counting {
-                ui.label(RichText::new("Get ready…").color(SECONDARY));
+                let text = if self.sounds.checking {
+                    "Keep quiet…"
+                } else {
+                    "Get ready…"
+                };
+                ui.label(RichText::new(text).color(SECONDARY));
+            } else if self.sounds.checking {
+                ui.label(RichText::new("Listening to the clicks").color(SECONDARY));
             } else if let Some(timing) = timing {
                 let bar = u32::from(timing.bars) - beats_left.saturating_sub(1) / 4;
                 ui.label(RichText::new(format!("Bar {bar} of {}", timing.bars)).color(RECORD));
@@ -1212,6 +1353,23 @@ mod tests {
         assert_eq!(part.len(), 96_000);
         assert_eq!(part[0], 0.0);
         assert_eq!(part[48].abs(), 0.6, "full by a millisecond");
+    }
+
+    #[test]
+    fn a_checked_delay_moves_where_a_recording_starts() {
+        assert_eq!(delayed(10_000, 0.035, RATE), 11_680);
+        assert_eq!(delayed(10_000, -0.010, RATE), 9_520);
+        assert_eq!(delayed(100, -0.010, RATE), 0);
+        assert_eq!(delayed(10_000, 0.0, RATE), 10_000);
+        assert_eq!(
+            delay_label(Some(0.0346)),
+            "Checked: corrects for 35 ms late"
+        );
+        assert_eq!(
+            delay_label(Some(-0.004)),
+            "Checked: corrects for 4 ms early"
+        );
+        assert_eq!(delay_label(Some(0.0002)), "Checked: already on the beat");
     }
 
     #[test]

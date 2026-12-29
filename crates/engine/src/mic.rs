@@ -162,6 +162,15 @@ pub fn microphones() -> Vec<String> {
     names
 }
 
+/// The name of the system's sound output, or nothing if there isn't one.
+pub fn output_name() -> String {
+    cpal::default_host()
+        .default_output_device()
+        .and_then(|device| device.description().ok())
+        .map(|description| description.name().to_string())
+        .unwrap_or_default()
+}
+
 impl Mic {
     /// Opens a microphone by name, or the system's own choice.
     pub fn open(name: Option<&str>) -> Result<Self, MicError> {
