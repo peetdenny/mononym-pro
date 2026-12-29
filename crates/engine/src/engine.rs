@@ -15,6 +15,7 @@ use crate::command::{
     Command, Garbage, MAX_RHYTHM, MAX_TRACKS, RhythmUpdate, RollMix, SCENE_STOP, TrackNotes,
     TrackVoice, TuningTable, pad_pitch,
 };
+use crate::count_in::{CountIn, CountInShared};
 use crate::live::{self, KeyEvent, KeyMap, KeySender, LiveKeys, LiveNote};
 use crate::master::PeakMeter;
 use crate::metronome::Metronome;
@@ -129,6 +130,8 @@ pub struct Engine {
     meter: Arc<PeakMeter>,
     rhythm: Arc<RhythmShared>,
     rolls: Arc<RollShared>,
+    count_in: Arc<CountInShared>,
+    count_in_id: u32,
     garbage: Consumer<Garbage>,
     sample_rate: f64,
     device_lost: Arc<AtomicBool>,
@@ -177,6 +180,7 @@ impl Engine {
         );
         let rhythm = processor.rhythm.shared();
         let rolls = processor.sequencer.shared();
+        let count_in = processor.count_in_state();
 
         let device_lost = Arc::new(AtomicBool::new(false));
         let lost_flag = Arc::clone(&device_lost);
@@ -208,6 +212,8 @@ impl Engine {
             meter,
             rhythm,
             rolls,
+            count_in,
+            count_in_id: 0,
             garbage,
             sample_rate,
             device_lost,
@@ -433,6 +439,23 @@ impl Engine {
         self.send(Command::SetMetronome { on, level })
     }
 
+    /// Counts in for a recording from the microphone. Returns the id to look
+    /// up in [`Self::count_in_state`].
+    pub fn count_in(&mut self) -> Result<u32, EngineError> {
+        let id = self.count_in_id.wrapping_add(1).max(1);
+        self.send(Command::CountIn { id })?;
+        self.count_in_id = id;
+        Ok(id)
+    }
+
+    pub fn cancel_count_in(&mut self) -> Result<(), EngineError> {
+        self.send(Command::CancelCountIn)
+    }
+
+    pub fn count_in_state(&self) -> Arc<CountInShared> {
+        Arc::clone(&self.count_in)
+    }
+
     /// Starts writing the master output to `path`. The returned take shares
     /// its status with the writer thread.
     pub fn start_capture(&mut self, path: PathBuf) -> Result<Take, EngineError> {
@@ -479,6 +502,7 @@ where
             config,
             move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
                 let time = info.timestamp();
+                processor.heard_at = u64::try_from(time.playback.as_nanos()).unwrap_or(0);
                 processor.latency = time.playback.duration_since(time.callback).as_secs_f64();
                 processor.process(data)
             },
@@ -495,6 +519,11 @@ struct AudioProcessor {
     note_take: NoteTake,
     /// Seconds from rendering a sound to hearing it.
     latency: f64,
+    /// When this block's first frame is heard, in nanoseconds on the audio
+    /// system's clock.
+    heard_at: u64,
+    count_in: CountIn,
+    count_in_shared: Arc<CountInShared>,
     garbage: Producer<Garbage>,
     synth: Synth,
     sampler: Sampler,
@@ -539,6 +568,7 @@ impl AudioProcessor {
         meter: Arc<PeakMeter>,
     ) -> Self {
         let sequencer = Sequencer::new(sample_rate);
+        let count_in_shared = Arc::new(CountInShared::default());
 
         Self {
             commands,
@@ -546,6 +576,9 @@ impl AudioProcessor {
             live: LiveKeys::default(),
             note_take,
             latency: 0.0,
+            heard_at: 0,
+            count_in: CountIn::new(sample_rate, Arc::clone(&count_in_shared)),
+            count_in_shared,
             garbage,
             synth: Synth::new(sample_rate as f32),
             sampler: Sampler::new(sample_rate as f32),
@@ -581,6 +614,10 @@ impl AudioProcessor {
         }
     }
 
+    fn count_in_state(&self) -> Arc<CountInShared> {
+        Arc::clone(&self.count_in_shared)
+    }
+
     fn handle(&mut self, command: Command) {
         match command {
             Command::NoteOn { pitch, velocity } => self.synth.note_on(pitch, velocity),
@@ -588,8 +625,10 @@ impl AudioProcessor {
             Command::SetTempo { bpm } => {
                 self.clock.set_tempo(bpm);
                 self.sequencer.set_tempo(bpm);
+                self.count_in.set_tempo(bpm);
             }
             Command::SetPlaying(playing) => {
+                self.count_in.cancel();
                 if !playing {
                     self.stop_notes();
                 } else if let Some(take) = self.take.take() {
@@ -656,6 +695,7 @@ impl AudioProcessor {
                 self.sequencer.launch_scene(roll_picks.map(decode));
             }
             Command::ResetClock => {
+                self.count_in.cancel();
                 self.rhythm.request_reset();
                 if !self.clock.is_playing() {
                     self.clock.reset();
@@ -692,6 +732,11 @@ impl AudioProcessor {
                     .set_target(target, MASTER_RAMP_SECS * self.sample_rate as f32);
             }
             Command::SetMetronome { on, level } => self.metronome.set(on, level),
+            Command::CountIn { id } => {
+                let playing = self.clock.is_playing().then(|| self.clock.tick_count());
+                self.count_in.start(id, playing);
+            }
+            Command::CancelCountIn => self.count_in.cancel(),
             Command::PlayTake(sample) => {
                 self.stop_notes();
                 self.sequencer.set_playing(false);
@@ -944,7 +989,8 @@ impl AudioProcessor {
             self.handle_key(event, late);
         }
         let sample_rate = self.sample_rate;
-        for frame in output.chunks_mut(self.channels) {
+        let heard_at = self.heard_at;
+        for (index, frame) in output.chunks_mut(self.channels).enumerate() {
             let mut tick = self.clock.next_tick();
             if tick.is_some() {
                 if self.rhythm.take_reset_at_boundary() {
@@ -968,6 +1014,10 @@ impl AudioProcessor {
             if let Some(tick) = tick {
                 self.tick.store(tick, Ordering::Relaxed);
                 self.metronome.on_tick(tick);
+            }
+            let heard_at = || heard_at + (index as f64 * 1e9 / sample_rate) as u64;
+            if let Some(bar) = self.count_in.frame(tick, heard_at) {
+                self.metronome.click(bar);
             }
             self.advance_sequencer(tick);
             if tick.is_some() {
@@ -1005,7 +1055,7 @@ impl AudioProcessor {
                     });
             let take = self.render_take();
             let gain = self.master.next();
-            // Auditions and the metronome are heard and metered but left out
+            // Auditions, the metronome and count-ins are heard and metered but left out
             // of recordings.
             let master = (synth + samples.mix + take) * gain;
             let heard = master + (samples.preview + self.metronome.next_sample()) * gain;
@@ -1035,6 +1085,7 @@ impl AudioProcessor {
 mod tests {
     use super::*;
     use crate::command::{NoteEvent, RhythmTrackParams};
+    use crate::count_in::CountInState;
     use crate::note_take::TakeState;
     use crate::synth::PadSound;
     use std::alloc::{GlobalAlloc, Layout, System};
@@ -1324,6 +1375,48 @@ mod tests {
     }
 
     #[test]
+    fn a_count_in_clicks_with_the_metronome_off_and_the_music_stopped() {
+        let mut harness = Harness::new();
+        harness.send(Command::SetMetronome {
+            on: false,
+            level: 0.5,
+        });
+        let state = harness.processor.count_in_state();
+        harness.send(Command::CountIn { id: 1 });
+        assert!(harness.peak(24_000) > 0.1);
+        // Four beats of 24 000 samples, then silence from where it says.
+        harness.processor.heard_at = 1_000_000_000;
+        let mut frame = vec![0.0f32; 96_000];
+        harness.processor.process(&mut frame);
+        let CountInState::Done { heard_at } = state.get(1) else {
+            panic!("{:?}", state.get(1));
+        };
+        // 47 blocks of 512 had gone by.
+        let end = 96_000 - 47 * 512;
+        let at = (heard_at - 1_000_000_000) * 48 / 1_000_000;
+        assert!(at.abs_diff(end) < 260, "{at} against {end}");
+        assert_eq!(harness.peak(96_000), 0.0);
+        assert!(!harness.processor.clock.is_playing());
+    }
+
+    #[test]
+    fn starting_or_stopping_the_music_cancels_a_count_in() {
+        for command in [
+            Command::SetPlaying(true),
+            Command::SetPlaying(false),
+            Command::ResetClock,
+        ] {
+            let mut harness = Harness::new();
+            let state = harness.processor.count_in_state();
+            harness.send(Command::CountIn { id: 1 });
+            harness.peak(1024);
+            harness.send(command);
+            harness.peak(200_000);
+            assert_eq!(state.get(1), CountInState::Cancelled);
+        }
+    }
+
+    #[test]
     fn the_counter_sees_allocations() {
         let events = heap_events_during(|| {
             std::hint::black_box(vec![1u8; 64]);
@@ -1398,6 +1491,7 @@ mod tests {
             on: true,
             level: 0.5,
         });
+        harness.send(Command::CountIn { id: 1 });
         harness.send(Command::SetTrackVoice {
             track: 0,
             voice: TrackVoice::Sample {

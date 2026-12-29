@@ -18,6 +18,8 @@ Written after the feature was built, to describe what it does. It replaced the p
 - **Search** matches files whose names contain every word typed, ignoring case, across the whole library. It shows at most 200 results, each with its folder on hover.
 - A line under the title says where a double-click goes: "Double-click or drag to use on Euclid 2", in the track's colour, or asks you to select a track or roll first.
 
+- **Record a sound** at the top makes a sample with the microphone (see the metronome and sample recording spec). Recorded sounds go in a `Mononym samples` folder, where names are always shown in full.
+
 ## Choosing a sample
 
 - **Click** a file to hear it (see Audition in the piano roll sampler spec). Clicking never changes what a track plays, so browsing mid-performance is safe.

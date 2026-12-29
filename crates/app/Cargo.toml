@@ -21,5 +21,16 @@ sha2 = "0.11.0"
 thiserror = "2.0.21"
 trash = "5.2.9"
 
+# Asks for permission to use the microphone.
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6.2"
+objc2 = "0.6.5"
+objc2-av-foundation = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "block2",
+    "AVCaptureDevice",
+    "AVMediaFormat",
+] }
+
 [build-dependencies]
 winresource = "0.1.34"

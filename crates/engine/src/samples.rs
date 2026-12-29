@@ -75,16 +75,21 @@ fn decode_error(path: &Path, message: impl ToString) -> SampleLoadError {
 /// Decodes one audio file to mono f32 samples, peak-normalized.
 pub fn load_sample(path: &Path) -> Result<SampleData, SampleLoadError> {
     let (mut mono, sample_rate) = decode_mono(path)?;
-    let peak = mono
+    normalize(&mut mono);
+    Ok(sample_data(path, mono, sample_rate))
+}
+
+/// Brings a sample to the loudness every loaded sample has.
+pub fn normalize(samples: &mut [f32]) {
+    let peak = samples
         .iter()
         .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
     if peak > 0.0 {
         let gain = 0.9 / peak;
-        for sample in &mut mono {
+        for sample in samples {
             *sample *= gain;
         }
     }
-    Ok(sample_data(path, mono, sample_rate))
 }
 
 /// Decodes a recorded take to mono f32 samples at its own level (no

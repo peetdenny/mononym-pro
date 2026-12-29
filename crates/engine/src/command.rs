@@ -498,6 +498,12 @@ pub enum Command {
         on: bool,
         level: f32,
     },
+    /// Clicks for a bar, or to a bar line while playing, before a recording
+    /// from the microphone. See `count_in`.
+    CountIn {
+        id: u32,
+    },
+    CancelCountIn,
     PlayTake(Arc<SampleData>),
     StopTake,
     /// Auditions a sample over whatever is playing (not recorded).

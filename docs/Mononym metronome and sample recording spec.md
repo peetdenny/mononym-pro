@@ -1,6 +1,6 @@
 # Mononym: metronome and recording your own samples
 
-Status: approved by Peet on 2026-12-29, with a count-in for both kinds of recording. Part 1 (the metronome) is built and waiting for Peet to try it. Parts 2 and 3 aren't built yet.
+Status: approved by Peet on 2026-12-29, with a count-in for both kinds of recording. Part 1 (the metronome) is built, and Peet has tried it and likes it; the headphone fix still needs checking. Part 2 (recording a sound) is built and waiting for Peet to try it. Part 3 (in time) isn't built yet.
 
 ## Goal
 
@@ -33,8 +33,8 @@ A sound is the quicker one for the kids, so it's the default, and it's built bef
 
 1. **Pick the microphone.** The Mac's default input is chosen for you, and a level bar shows it's hearing you.
 2. **Press Record, wait for the count-in, make the noise, press Stop.** The count-in is one bar of clicks at the project's tempo, with four large beat lights. It works whether or not the music or the metronome is on, and a **Count-in** switch turns it off. Recording starts after the last click, so the clicks aren't in it. It stops by itself after 60 seconds.
-3. **Trim.** The waveform appears with the silence at each end already trimmed. Drag either end to change it, and press ▶ to listen. The new ends get a 5 ms fade so they don't click.
-4. **Name it, then Save, or Save and use on Euclid 2** (whichever track is selected). **Try again** throws it away.
+3. **Trim.** The waveform appears with the silence at each end already trimmed. Drag either end to change it, and press ▶ to listen. The new ends get a 5 ms fade so they don't click. Recording really begins 150 ms before the count-in ends, so a sound made a little early isn't lost.
+4. **Name it, then Save, or Save and use on Euclid 2** (whichever track is selected). **Try again** throws it away. The window stays open for the next sound.
 
 **Where it goes.** Samples are saved in a `Mononym samples` folder inside your Music folder. The folder is added to the Samples panel the first time, so every project can use them. A project copies the ones it uses into its own `samples/`, as it does now. Saving never overwrites a file; a second "clap" becomes "clap 2".
 
@@ -44,7 +44,10 @@ A sound is the quicker one for the kids, so it's the default, and it's built bef
 - Mononym already brings every sample to the same loudness, so a quiet recording gets louder, along with its background noise. The window says when a recording was very quiet or too loud.
 - You don't hear yourself through Mononym while recording, because through speakers that would howl.
 - The music can keep playing, but the microphone will pick it up unless you wear headphones.
-- An unsaved recording is lost if the app crashes.
+- Closing the window keeps an unsaved recording for when it's opened again. Quitting or a crash loses it.
+- Starting, stopping or resetting the music during the count-in cancels it, and the window says so.
+- If the music is playing, the count-in ends on a bar line. If less than two beats of the bar are left, it counts another bar.
+- If no name is typed, it's called "My sound".
 
 ## Part 3: record in time
 
@@ -63,15 +66,16 @@ A choice of **A sound** or **In time** at the top of the same window. In time ad
 
 ## Things to know on the Mac
 
-- **macOS asks for permission** the first time. If it's refused, macOS can send silence instead of an error, so the app checks the permission and says how to turn it on in System Settings.
+- **macOS asks for permission** the first time. If it's refused, macOS can send silence instead of an error, so the app checks the permission, says how to turn it on, and has a button that opens the right page of System Settings.
 - **It will probably ask again after each update.** macOS can't tell that a new version is the same app unless it's signed with a paid Apple Developer ID. When you run it with `cargo run`, the permission should belong to your terminal app instead.
 - **Bluetooth headphones sound worse while their own microphone is in use.** Apple documents this. Use the Mac's microphone with them, or wired headphones. Bluetooth delay also makes In time harder.
 
 ## How it's built
 
 - **Metronome:** made in the audio callback from the master clock, with no allocation, and mixed in after the point where R captures.
-- **Microphone:** its own input stream, open only while the window is. Its callback follows the audio thread rules and passes sound through a lock-free queue to a separate thread. The output callback never waits for it.
-- **Lining up In time:** the audio system stamps both what goes out and what comes in with the time it's heard. The engine publishes when the first bar reaches your ears, and the recording is cut there afterwards. How well this works depends on the hardware reporting its delays honestly. If your Mac's doesn't, I'd add a setting to correct it.
+- **Microphone:** its own input stream, open only while the window is. Its callback follows the audio thread rules and passes sound to the window through a lock-free queue. The queue holds more than the longest recording, so a busy window never loses any, and no extra thread is needed. The output callback never waits for it.
+- **Count-in:** `count_in.rs` in the engine counts on the audio thread, on the master clock while playing and on its own while stopped. The microphone records from the moment Record is pressed, and the count-in's clicks are cut off afterwards.
+- **Lining up:** the audio system stamps both what goes out and what comes in with the time it's heard. The engine publishes when the count-in ends as you hear it, and the recording is cut there afterwards. How well this works depends on the hardware reporting its delays honestly. If your Mac's doesn't, I'd add a setting to correct it.
 - **Permission:** a usage message in the app's Info.plist, and one small macOS library to ask and check. `cpal`, which we already use, records on Mac and Windows.
 
 ## Tests

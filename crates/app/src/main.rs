@@ -10,11 +10,13 @@ mod keyboard;
 mod launchpad;
 mod library;
 mod metronome;
+mod mic_permission;
 mod note_takes;
 mod project;
 mod registry;
 mod roll_edit;
 mod sequences;
+mod sound_recorder;
 mod timeline;
 mod tuning_choice;
 
@@ -1333,7 +1335,7 @@ fn browser_folder_body(
             });
     }
     let names: Vec<String> = folder.files.iter().map(|path| file_label(path)).collect();
-    let labels = short_sample_names(&names);
+    let labels = folder_labels(&folder.path, names);
     for (path, label) in folder.files.iter().zip(labels) {
         browser_file(ui, path, &label, None, selected, playing, action);
     }
@@ -1429,6 +1431,7 @@ struct MononymApp {
     launchpad: Launchpad,
     keyboard: Keyboard,
     metronome: MetronomeSettings,
+    sounds: sound_recorder::SoundRecorder,
     /// How wide everything after the project's name in the top bar was.
     top_bar_controls: f32,
     /// The level is being dragged; it's saved once the drag ends.
@@ -1552,6 +1555,7 @@ impl MononymApp {
             launchpad: Launchpad::default(),
             keyboard: Keyboard::default(),
             metronome: MetronomeSettings::default(),
+            sounds: Default::default(),
             top_bar_controls: 0.0,
             metronome_unsaved: false,
             keyboard_settings: KeyboardSettings::default(),
@@ -3090,6 +3094,14 @@ impl MononymApp {
                 }
             });
         });
+        let record = egui::Button::new("Record a sound").min_size(egui::vec2(120.0, 0.0));
+        if ui
+            .add(record.selected(self.sounds.is_open()))
+            .on_hover_text("Make a sample with your microphone")
+            .clicked()
+        {
+            self.open_sound_recorder();
+        }
         let hint = match self.browser_target() {
             Some(target) => {
                 let (name, color) = self.target_name(target);
@@ -3349,7 +3361,7 @@ impl MononymApp {
             .find_map(|tree| tree.find(parent))?;
         let names: Vec<String> = folder.files.iter().map(|file| file_label(file)).collect();
         let index = folder.files.iter().position(|file| file == path)?;
-        short_sample_names(&names).into_iter().nth(index)
+        folder_labels(parent, names).into_iter().nth(index)
     }
 
     fn handle_dropped(&mut self, paths: Vec<PathBuf>) {
@@ -7334,6 +7346,17 @@ fn mix_controls(
     changed
 }
 
+/// How the browser lists a folder's samples: without the prefix a pack's
+/// names share. Sounds the person recorded keep the names they gave them, or
+/// "clap" and "clap 2" would be "clap" and "2".
+fn folder_labels(folder: &Path, names: Vec<String>) -> Vec<String> {
+    if folder.ends_with(sound_recorder::FOLDER) {
+        names
+    } else {
+        short_sample_names(&names)
+    }
+}
+
 /// Strips the prefix shared by every sample in a bank, e.g.
 /// "30 Strings To Tape TOM 1501 F#0" -> "F#0".
 fn short_sample_names(names: &[String]) -> Vec<String> {
@@ -7597,6 +7620,7 @@ impl eframe::App for MononymApp {
 
         self.prompts(ctx);
         self.takes_window(ctx);
+        self.sound_recorder_window(ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -7790,6 +7814,14 @@ mod name_tests {
         assert_eq!(short(&["Snare", "Snore"]), ["Snare", "Snore"]);
         assert_eq!(short(&["Hat open", "Hat shut"]), ["open", "shut"]);
         assert_eq!(short(&["Hat", "Hat 2"]), ["Hat", "2"]);
+    }
+
+    #[test]
+    fn recorded_sounds_keep_their_names() {
+        let names = || vec!["clap".to_string(), "clap 2".to_string()];
+        let folder = Path::new("/Music").join(sound_recorder::FOLDER);
+        assert_eq!(folder_labels(&folder, names()), ["clap", "clap 2"]);
+        assert_eq!(folder_labels(Path::new("/Packs"), names()), ["clap", "2"]);
     }
 
     #[test]

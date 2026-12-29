@@ -45,11 +45,12 @@ impl Metronome {
         if !self.on || tick % u64::from(PPQ) != 0 {
             return;
         }
-        self.hz = if tick % u64::from(BAR_TICKS) == 0 {
-            BAR_HZ
-        } else {
-            BEAT_HZ
-        };
+        self.click(tick % u64::from(BAR_TICKS) == 0);
+    }
+
+    /// Clicks now, whether or not the metronome is on.
+    pub fn click(&mut self, bar: bool) {
+        self.hz = if bar { BAR_HZ } else { BEAT_HZ };
         self.gain = self.level;
         self.age = 0;
     }

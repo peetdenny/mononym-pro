@@ -82,6 +82,7 @@ cat >"$APP/Contents/Info.plist" <<PLIST
     <key>LSApplicationCategoryType</key><string>public.app-category.music</string>
     <key>LSMinimumSystemVersion</key><string>$MACOSX_DEPLOYMENT_TARGET</string>
     <key>NSHighResolutionCapable</key><true/>
+    <key>NSMicrophoneUsageDescription</key><string>Mononym uses the microphone to record your own samples, when you ask it to.</string>
     <key>NSHumanReadableCopyright</key><string>Free software under the GNU GPL, version 3 or later.</string>
 </dict>
 </plist>
