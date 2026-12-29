@@ -1,6 +1,6 @@
 # Mononym: metronome and recording your own samples
 
-Status: approved by Peet on 2026-12-29, with a count-in for both kinds of recording. Part 1 (the metronome) is built, and Peet has tried it and likes it; the headphone fix still needs checking. Part 2 (recording a sound) is built and waiting for Peet to try it. Part 3 (in time) isn't built yet.
+Status: approved by Peet on 2026-12-29, with a count-in for both kinds of recording. Part 1 (the metronome) is built, and Peet has tried it and likes it; the headphone fix still needs checking. Part 2 (recording a sound) is built, and Peet says it and the count-in work really well. Part 3 (in time) is built and waiting for Peet to try it on a real microphone.
 
 ## Goal
 
@@ -55,10 +55,10 @@ A choice of **A sound** or **In time** at the top of the same window. In time ad
 
 - **If the music is stopped,** Record counts you in for one bar of clicks, then records exactly that many bars. The music doesn't start.
 - **If the music is playing,** the count-in is the rest of this bar, and recording starts on the next one. If less than two beats are left, it waits one more bar.
-- **Clicks stop when recording starts,** so the microphone doesn't record them. The beat lights carry on. **Keep clicking (use headphones)** leaves the clicks on.
-- **No trimming by hand,** because the length has to stay exact. The file name includes the tempo, such as "beatbox 120 BPM".
-- Tempo can't be changed while recording in time. Stop or Reset cancels the recording and says so.
-- **Save and use on a roll** puts the sample on it. If the selected clip is empty, it also draws one long note, so the loop plays straight away. A 4-bar loop just fits a roll's 64 steps.
+- **Clicks stop when recording starts,** so the microphone doesn't record them. The beat lights carry on, now red, with "Bar 1 of 2" beside them. A metronome that's on goes quiet too, and comes back afterwards. **Keep clicking (use headphones)** leaves the clicks on.
+- **No trimming by hand,** because the length has to stay exact. The waveform shows the beats instead, so you can see how close you were. Only the first millisecond is faded, so a hit on the first beat keeps its attack. The file name includes the tempo, such as "beatbox 120 BPM".
+- Tempo can't be changed while recording in time. Starting, stopping or resetting the music cancels the recording and says so. So does closing the window.
+- **Save and use on a roll** puts the sample on it. It goes on the selected roll, or the first one. The roll's root is set to C4, so a note on C4 plays the loop at its own speed. If the selected clip is empty, it also draws one long note there and launches it, so the loop plays straight away. A clip that has notes is left alone, and the window says what to do. A 4-bar loop just fits a roll's 64 steps.
 
 **Why loops go on a roll.** A roll fades its note when you press Stop or change clip. A Rhythm track lets a sample play to its end, so a 4-bar loop would carry on for up to 8 seconds after Stop at 120 BPM. That's right for a cymbal and wrong for a loop.
 
@@ -75,7 +75,7 @@ A choice of **A sound** or **In time** at the top of the same window. In time ad
 - **Metronome:** made in the audio callback from the master clock, with no allocation, and mixed in after the point where R captures.
 - **Microphone:** its own input stream, open only while the window is. Its callback follows the audio thread rules and passes sound to the window through a lock-free queue. The queue holds more than the longest recording, so a busy window never loses any, and no extra thread is needed. The output callback never waits for it.
 - **Count-in:** `count_in.rs` in the engine counts on the audio thread, on the master clock while playing and on its own while stopped. The microphone records from the moment Record is pressed, and the count-in's clicks are cut off afterwards.
-- **Lining up:** the audio system stamps both what goes out and what comes in with the time it's heard. The engine publishes when the count-in ends as you hear it, and the recording is cut there afterwards. How well this works depends on the hardware reporting its delays honestly. If your Mac's doesn't, I'd add a setting to correct it.
+- **Lining up:** the audio system stamps both what goes out and what comes in with the time it's heard. The engine publishes when the count-in ends as you hear it, and the recording is cut there afterwards. A simulated microphone hearing the app's own clicks put them within 4 ms of the beat. How well this works for real depends on the hardware reporting its delays honestly. If your Mac's doesn't, I'd add a setting to correct it.
 - **Permission:** a usage message in the app's Info.plist, and one small macOS library to ask and check. `cpal`, which we already use, records on Mac and Windows.
 
 ## Tests

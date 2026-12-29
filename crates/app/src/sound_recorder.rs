@@ -13,6 +13,9 @@ use crate::mic_permission::{self, Permission};
 /// The folder sounds are saved in, inside the person's Music folder.
 pub const FOLDER: &str = "Mononym samples";
 const DEFAULT_NAME: &str = "My sound";
+const DEFAULT_LOOP_NAME: &str = "My loop";
+/// How many bars a recording in time can last.
+const BARS: [u8; 3] = [1, 2, 4];
 /// Kept from before the count-in ends, for a sound made a little early. It's
 /// shorter than the gap after the last click at any tempo.
 const EARLY_SECS: f32 = 0.150;
@@ -21,6 +24,9 @@ const EARLY_SECS: f32 = 0.150;
 const CLOCK_DOUBT_SECS: f32 = 0.6;
 /// The fade at each cut end, so it doesn't click.
 const FADE_SECS: f32 = 0.005;
+/// The fade at the start of a recording in time. It's shorter, because a hit
+/// on the first beat starts right there.
+const LOOP_FADE_SECS: f32 = 0.001;
 /// Left after the last loud moment, so a sound dies away naturally.
 const TAIL_SECS: f32 = 0.050;
 /// The shortest piece the trim handles allow.
@@ -34,17 +40,21 @@ fn frames(secs: f32, rate: u32) -> usize {
     (secs * rate as f32) as usize
 }
 
-/// Where a recording starts: when the count-in ended, less a little. `seen`
-/// is how much had been recorded when the window noticed it end.
-fn start_frame(recording: &MicRecording, heard_at: u64, seen: usize) -> usize {
-    let rate = recording.sample_rate;
-    let measured = recording.frame_at(heard_at);
-    let start = if measured.abs_diff(seen) > frames(CLOCK_DOUBT_SECS, rate) {
+/// Where the count-in ended in a recording. `measured` is by the audio
+/// system's clock, and `seen` is how much had been recorded when the window
+/// noticed.
+fn count_in_end(measured: usize, seen: usize, rate: u32) -> usize {
+    if measured.abs_diff(seen) > frames(CLOCK_DOUBT_SECS, rate) {
         seen
     } else {
         measured
-    };
-    start
+    }
+}
+
+/// Where a sound starts: when the count-in ended, less a little.
+fn start_frame(recording: &MicRecording, heard_at: u64, seen: usize) -> usize {
+    let rate = recording.sample_rate;
+    count_in_end(recording.frame_at(heard_at), seen, rate)
         .saturating_sub(frames(EARLY_SECS, rate))
         .min(recording.samples.len())
 }
@@ -79,17 +89,65 @@ fn auto_trim(samples: &[f32], rate: u32) -> (usize, usize) {
 }
 
 /// The chosen part, faded at both ends.
-fn cut(samples: &[f32], start: usize, end: usize, rate: u32) -> Vec<f32> {
+fn cut(samples: &[f32], start: usize, end: usize, rate: u32, fade_in: f32) -> Vec<f32> {
     let end = end.min(samples.len());
     let mut part = samples[start.min(end)..end].to_vec();
-    let fade = frames(FADE_SECS, rate).min(part.len() / 2);
-    let length = part.len();
-    for index in 0..fade {
-        let gain = index as f32 / fade as f32;
-        part[index] *= gain;
-        part[length - 1 - index] *= gain;
+    let half = part.len() / 2;
+    let fade_in = frames(fade_in, rate).min(half);
+    for (index, sample) in part.iter_mut().take(fade_in).enumerate() {
+        *sample *= index as f32 / fade_in as f32;
+    }
+    let fade_out = frames(FADE_SECS, rate).min(half);
+    for (index, sample) in part.iter_mut().rev().take(fade_out).enumerate() {
+        *sample *= index as f32 / fade_out as f32;
     }
     part
+}
+
+/// The length and tempo of a recording in time.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Timing {
+    bars: u8,
+    bpm: f64,
+}
+
+impl Timing {
+    /// Its exact length in samples.
+    fn frames(self, rate: u32) -> usize {
+        (f64::from(self.bars) * 240.0 / self.bpm.max(1.0) * f64::from(rate)).round() as usize
+    }
+
+    /// The tempo to a tenth, without a needless ".0".
+    fn tempo(self) -> String {
+        format!("{} BPM", (self.bpm * 10.0).round() / 10.0)
+    }
+
+    /// The file's name, with its tempo, since it only fits that one.
+    fn name(self, name: &str) -> String {
+        let name = name.trim();
+        let name = if name.is_empty() {
+            DEFAULT_LOOP_NAME
+        } else {
+            name
+        };
+        format!("{name} {}", self.tempo())
+    }
+}
+
+fn bars_label(bars: u8) -> String {
+    match bars {
+        1 => "1 bar".to_string(),
+        bars => format!("{bars} bars"),
+    }
+}
+
+/// A roll clip that plays a loop once each time round.
+fn loop_clip(bars: u8) -> RollClipState {
+    let steps = usize::from(bars) * 16;
+    RollClipState {
+        steps: steps as u32,
+        notes: vec![NoteEvent::new(0, steps, 0, 100)],
+    }
 }
 
 /// A file name nothing in the folder has: "clap", then "clap 2".
@@ -191,13 +249,18 @@ struct Review {
     outline: Vec<(f32, f32)>,
     name: String,
     remark: Option<&'static str>,
+    /// A recording in time keeps its exact length, so it isn't trimmed.
+    timing: Option<Timing>,
     /// Which end is being dragged: true for the start.
     dragging: Option<bool>,
 }
 
 impl Review {
-    fn new(samples: Vec<f32>, rate: u32) -> Self {
-        let (start, end) = auto_trim(&samples, rate);
+    fn new(samples: Vec<f32>, rate: u32, timing: Option<Timing>) -> Self {
+        let (start, end) = match timing {
+            Some(_) => (0, samples.len()),
+            None => auto_trim(&samples, rate),
+        };
         Self {
             outline: outline(&samples, WINDOW_WIDTH as usize),
             remark: remark(&samples),
@@ -206,6 +269,7 @@ impl Review {
             start,
             end,
             name: String::new(),
+            timing,
             dragging: None,
         }
     }
@@ -224,7 +288,11 @@ impl Review {
     }
 
     fn cut(&self) -> Vec<f32> {
-        cut(&self.samples, self.start, self.end, self.rate)
+        let fade_in = match self.timing {
+            Some(_) => LOOP_FADE_SECS,
+            None => FADE_SECS,
+        };
+        cut(&self.samples, self.start, self.end, self.rate, fade_in)
     }
 
     fn seconds(&self) -> f32 {
@@ -238,11 +306,14 @@ enum Stage {
     /// exactly afterwards.
     CountingIn {
         id: u32,
+        timing: Option<Timing>,
     },
     Recording {
         /// When the count-in ended, and how much had been recorded when
         /// that was seen. `None` without a count-in.
         counted: Option<(u64, usize)>,
+        /// For a recording in time, with its count's id.
+        timing: Option<(u32, Timing)>,
     },
     Review(Review),
 }
@@ -259,6 +330,10 @@ pub struct SoundRecorder {
     problem: Option<String>,
     note: Option<String>,
     count_in: bool,
+    /// Record a loop of `bars` rather than one sound.
+    in_time: bool,
+    bars: u8,
+    keep_clicking: bool,
     stage: Stage,
     level: f32,
     level_at: Instant,
@@ -277,6 +352,9 @@ impl Default for SoundRecorder {
             problem: None,
             note: None,
             count_in: true,
+            in_time: false,
+            bars: 2,
+            keep_clicking: false,
             stage: Stage::Ready,
             level: 0.0,
             level_at: Instant::now(),
@@ -288,6 +366,16 @@ impl Default for SoundRecorder {
 impl SoundRecorder {
     pub fn is_open(&self) -> bool {
         self.open
+    }
+
+    /// Whether a recording in time is going on, which a new tempo would
+    /// spoil.
+    pub fn needs_the_tempo(&self) -> bool {
+        match &self.stage {
+            Stage::CountingIn { timing, .. } => timing.is_some(),
+            Stage::Recording { timing, .. } => timing.is_some(),
+            Stage::Ready | Stage::Review(_) => false,
+        }
     }
 
     fn try_again(&mut self) {
@@ -360,27 +448,40 @@ impl SoundRecorder {
 
     /// Ends the recording and shows it for trimming.
     fn finish(&mut self) {
-        let Stage::Recording { counted } = &self.stage else {
+        let Stage::Recording { counted, timing } = &self.stage else {
             return;
         };
-        let counted = *counted;
+        let (counted, timing) = (*counted, timing.map(|(_, timing)| timing));
         self.stage = Stage::Ready;
         let Some(mic) = &mut self.mic else {
             return;
         };
         let recording = mic.stop();
-        let start = counted.map_or(0, |(heard_at, seen)| {
-            start_frame(&recording, heard_at, seen)
-        });
         let rate = recording.sample_rate;
+        let longest = MAX_RECORDING_SECS * rate as usize;
+        let (start, longest) = match (counted, timing) {
+            (Some((heard_at, seen)), Some(timing)) => (
+                count_in_end(recording.frame_at(heard_at), seen, rate),
+                timing.frames(rate),
+            ),
+            (Some((heard_at, seen)), None) => (start_frame(&recording, heard_at, seen), longest),
+            (None, _) => (0, longest),
+        };
         let mut samples = recording.samples;
-        samples.drain(..start);
-        samples.truncate(MAX_RECORDING_SECS * rate as usize);
+        samples.drain(..start.min(samples.len()));
+        samples.truncate(longest);
+        if timing.is_some() && samples.len() < longest {
+            self.note = Some(
+                "The recording ended early, so it isn’t the right length. Press Record to try again."
+                    .to_string(),
+            );
+            return;
+        }
         if samples.is_empty() {
             self.note = Some("Nothing was recorded. Press Record to try again.".to_string());
             return;
         }
-        self.stage = Stage::Review(Review::new(samples, rate));
+        self.stage = Stage::Review(Review::new(samples, rate, timing));
     }
 }
 
@@ -395,7 +496,7 @@ impl MononymApp {
 
     fn close_sound_recorder(&mut self) {
         self.stop_listening_to_recording();
-        if matches!(self.sounds.stage, Stage::CountingIn { .. }) {
+        if matches!(self.sounds.stage, Stage::CountingIn { .. }) || self.sounds.needs_the_tempo() {
             self.cancel_sound();
         }
         // What was being recorded is there to save when it's opened again.
@@ -409,12 +510,27 @@ impl MononymApp {
         self.stop_listening_to_recording();
         self.stop_audition();
         self.sounds.note = None;
-        let mut stage = Stage::Recording { counted: None };
-        if self.sounds.count_in
+        let mut stage = Stage::Recording {
+            counted: None,
+            timing: None,
+        };
+        let timing = self.sounds.in_time.then_some(Timing {
+            bars: self.sounds.bars,
+            bpm: self.bpm,
+        });
+        if timing.is_some() && self.engine.is_none() {
+            self.sounds.note = Some(
+                "Recording in time needs a sound output to count with. Connect one, then restart Mononym."
+                    .to_string(),
+            );
+            return;
+        }
+        if (self.sounds.count_in || timing.is_some())
             && let Some(engine) = &mut self.engine
         {
-            match engine.count_in() {
-                Ok(id) => stage = Stage::CountingIn { id },
+            let bars = timing.map_or(0, |timing| timing.bars);
+            match engine.count_in(bars, self.sounds.keep_clicking) {
+                Ok(id) => stage = Stage::CountingIn { id, timing },
                 Err(err) => {
                     self.sounds.note = Some(engine_error_message(&err));
                     return;
@@ -447,16 +563,18 @@ impl MononymApp {
         update_hold(&mut self.sounds.level, &mut self.sounds.level_at, peak);
         let lost = mic.lost();
         match &self.sounds.stage {
-            Stage::CountingIn { id } => {
+            Stage::CountingIn { id, timing } => {
                 mic.poll();
                 let state = self
                     .engine
                     .as_ref()
                     .map(|engine| engine.count_in_state().get(*id));
                 match state {
-                    Some(CountInState::Done { heard_at }) => {
-                        let counted = Some((heard_at, mic.samples().len()));
-                        self.sounds.stage = Stage::Recording { counted };
+                    Some(CountInState::Done { heard_at, .. }) => {
+                        self.sounds.stage = Stage::Recording {
+                            counted: Some((heard_at, mic.samples().len())),
+                            timing: timing.map(|timing| (*id, timing)),
+                        };
                     }
                     Some(CountInState::Cancelled) | None => {
                         self.cancel_sound();
@@ -468,7 +586,28 @@ impl MononymApp {
                     Some(_) => {}
                 }
             }
-            Stage::Recording { counted } => {
+            Stage::Recording {
+                counted: Some((heard_at, seen)),
+                timing: Some((id, timing)),
+            } => {
+                mic.poll();
+                let rate = mic.sample_rate();
+                let start = count_in_end(mic.frame_at(*heard_at), *seen, rate);
+                let done = mic.samples().len() >= start + timing.frames(rate);
+                let cancelled = self.engine.as_ref().is_none_or(|engine| {
+                    engine.count_in_state().get(*id) == CountInState::Cancelled
+                });
+                if done {
+                    self.sounds.finish();
+                } else if cancelled {
+                    self.cancel_sound();
+                    self.sounds.note = Some(
+                        "The music was started, stopped or reset, so the recording ended. Press Record to try again."
+                            .to_string(),
+                    );
+                }
+            }
+            Stage::Recording { counted, .. } => {
                 mic.poll();
                 let start = counted.map_or(0, |(_, seen)| seen);
                 let recorded = mic.samples().len().saturating_sub(start);
@@ -531,7 +670,11 @@ impl MononymApp {
             return;
         };
         let folder = samples_folder(&self.config_dir);
-        let path = free_path(&folder, &review.name);
+        let timing = review.timing;
+        let path = match timing {
+            Some(timing) => free_path(&folder, &timing.name(&review.name)),
+            None => free_path(&folder, &review.name),
+        };
         if let Err(err) = write_sample(&path, &review.cut(), review.rate) {
             self.sounds.note = Some(format!(
                 "Couldn’t save that in {}: {err}. Your recording is still here, so check there’s space on your disk and save again.",
@@ -551,13 +694,55 @@ impl MononymApp {
         self.sounds.note = Some(match target {
             Some(target) => {
                 self.assign_sample(target, SamplePick::File(path));
-                format!(
-                    "Saved “{name}”. {} plays it now.",
-                    self.target_name(target).0
-                )
+                let track = self.target_name(target).0;
+                match (target, timing) {
+                    (SampleTarget::Roll(index), Some(timing))
+                        if !self.put_loop_on_roll(index, timing.bars) =>
+                    {
+                        format!(
+                            "Saved “{name}”. {track} uses it for the notes it already has. To hear the whole loop, pick an empty clip and draw one long note on C4."
+                        )
+                    }
+                    _ => format!("Saved “{name}”. {track} plays it now."),
+                }
             }
             None => format!("Saved “{name}” in {FOLDER}."),
         });
+    }
+
+    /// Sets a roll up to play a loop at its own speed: one note as long as
+    /// the loop, launched with it. A clip with notes in it is left alone;
+    /// returns whether the note was drawn.
+    fn put_loop_on_roll(&mut self, index: usize, bars: u8) -> bool {
+        let Some(roll) = self.rolls.get_mut(index) else {
+            return false;
+        };
+        // A note on C4 plays the loop at the speed it was recorded.
+        roll.root_note = project::DEFAULT_ROOT_NOTE;
+        let slot = roll.selected;
+        let drawn = roll.notes().is_empty();
+        if drawn {
+            roll.clips[slot] = Some(loop_clip(bars));
+            self.push_roll_clip(index, slot);
+        }
+        self.push_voice(index);
+        self.selected_roll = Some(index);
+        if drawn {
+            self.perform(PerformAction::LaunchClip {
+                lane: Lane::Roll(index),
+                slot,
+            });
+        }
+        drawn
+    }
+
+    /// Where a loop goes: the selected roll, or else the first. A roll ends
+    /// its note when it's stopped; a Rhythm track would play on to the end.
+    fn loop_target(&self) -> Option<SampleTarget> {
+        let selected = self.selected_roll.filter(|index| *index < self.rolls.len());
+        selected
+            .or((!self.rolls.is_empty()).then_some(0))
+            .map(SampleTarget::Roll)
     }
 
     pub(super) fn sound_recorder_window(&mut self, ctx: &egui::Context) {
@@ -671,14 +856,34 @@ impl MononymApp {
 
     fn ready_controls(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.sounds.in_time, false, "A sound")
+                .on_hover_text("A clap, a word, anything. The quiet at each end is trimmed off.");
+            ui.selectable_value(&mut self.sounds.in_time, true, "In time")
+                .on_hover_text("A loop that lasts an exact number of bars at the project’s tempo.");
+            if self.sounds.in_time {
+                ui.add_space(12.0);
+                for bars in BARS {
+                    ui.selectable_value(&mut self.sounds.bars, bars, bars_label(bars));
+                }
+            }
+        });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
             let record = egui::Button::new(RichText::new("Record").color(BG).strong())
                 .fill(RECORD)
                 .min_size(egui::vec2(90.0, 28.0));
             if ui.add_enabled(self.sounds.mic.is_some(), record).clicked() {
                 self.start_sound();
             }
-            ui.checkbox(&mut self.sounds.count_in, "Count-in")
-                .on_hover_text("Four clicks at the project’s tempo, then recording starts");
+            if self.sounds.in_time {
+                ui.checkbox(&mut self.sounds.keep_clicking, "Keep clicking (use headphones)")
+                    .on_hover_text(
+                        "Clicks all through the recording. Without headphones, the microphone records the clicks too.",
+                    );
+            } else {
+                ui.checkbox(&mut self.sounds.count_in, "Count-in")
+                    .on_hover_text("Four clicks at the project’s tempo, then recording starts");
+            }
         });
         if self.playing {
             ui.label(
@@ -692,24 +897,32 @@ impl MononymApp {
     }
 
     fn recording_controls(&mut self, ui: &mut egui::Ui) {
-        let counting = match &self.sounds.stage {
-            Stage::CountingIn { id } => Some(
-                match self
-                    .engine
-                    .as_ref()
-                    .map(|engine| engine.count_in_state().get(*id))
-                {
-                    Some(CountInState::Counting { beats_left }) => beats_left,
-                    _ => 0,
-                },
-            ),
-            _ => None,
+        let count = |id: u32| {
+            self.engine
+                .as_ref()
+                .map(|engine| engine.count_in_state().get(id))
+        };
+        // The beats left to count, and what's being recorded if it's in time.
+        let (beats_left, timing, counting) = match &self.sounds.stage {
+            Stage::CountingIn { id, .. } => match count(*id) {
+                Some(CountInState::Counting { beats_left }) => (beats_left, None, true),
+                _ => (0, None, true),
+            },
+            Stage::Recording {
+                timing: Some((id, timing)),
+                ..
+            } => match count(*id) {
+                Some(CountInState::Done { beats_left, .. }) => (beats_left, Some(*timing), false),
+                _ => (0, Some(*timing), false),
+            },
+            _ => (0, None, false),
         };
         ui.horizontal(|ui| {
-            let label = if counting.is_some() { "Cancel" } else { "Stop" };
+            let unfinished = counting || timing.is_some();
+            let label = if unfinished { "Cancel" } else { "Stop" };
             let button = egui::Button::new(label).min_size(egui::vec2(90.0, 28.0));
             if ui.add(button).clicked() {
-                if counting.is_some() {
+                if unfinished {
                     self.cancel_sound();
                 } else {
                     self.sounds.finish();
@@ -717,20 +930,27 @@ impl MononymApp {
                 return;
             }
             ui.add_space(8.0);
-            if let Some(beats_left) = counting {
+            if unfinished {
                 // One light for each beat of the bar; the one sounding is lit.
+                let lit = beat_light(beats_left, counting);
+                let color = if counting { PLAYHEAD } else { RECORD };
                 for light in 0..4u32 {
                     let (rect, _) =
                         ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::hover());
-                    let lit = beats_left == 4 - light;
+                    let lit = lit == Some(light);
                     ui.painter().circle_filled(
                         rect.center(),
                         if lit { 12.0 } else { 9.0 },
-                        if lit { PLAYHEAD } else { INPUT },
+                        if lit { color } else { INPUT },
                     );
                 }
+            }
+            if counting {
                 ui.label(RichText::new("Get ready…").color(SECONDARY));
-            } else if let (Some(mic), Stage::Recording { counted }) =
+            } else if let Some(timing) = timing {
+                let bar = u32::from(timing.bars) - beats_left.saturating_sub(1) / 4;
+                ui.label(RichText::new(format!("Bar {bar} of {}", timing.bars)).color(RECORD));
+            } else if let (Some(mic), Stage::Recording { counted, .. }) =
                 (&self.sounds.mic, &self.sounds.stage)
             {
                 let start = counted.map_or(0, |(_, seen)| seen);
@@ -750,9 +970,14 @@ impl MononymApp {
     }
 
     fn review_controls(&mut self, ui: &mut egui::Ui) {
-        let target = self
-            .browser_target()
-            .map(|target| (target, self.target_name(target)));
+        let in_time =
+            matches!(&self.sounds.stage, Stage::Review(review) if review.timing.is_some());
+        let target = if in_time {
+            self.loop_target()
+        } else {
+            self.browser_target()
+        };
+        let target = target.map(|target| (target, self.target_name(target)));
         let playing = self.sounds.listening_until.is_some();
         let Stage::Review(review) = &mut self.sounds.stage else {
             return;
@@ -770,11 +995,11 @@ impl MononymApp {
                     .monospace()
                     .color(SECONDARY),
             );
-            ui.label(
-                RichText::new("Drag either end to trim")
-                    .color(SECONDARY)
-                    .size(12.0),
-            );
+            let hint = match review.timing {
+                Some(timing) => format!("{} at {}", bars_label(timing.bars), timing.tempo()),
+                None => "Drag either end to trim".to_string(),
+            };
+            ui.label(RichText::new(hint).color(SECONDARY).size(12.0));
         });
         if let Some(remark) = review.remark {
             ui.label(RichText::new(remark).color(PLAYHEAD).size(12.0));
@@ -785,7 +1010,11 @@ impl MononymApp {
             ui.add(
                 egui::TextEdit::singleline(&mut review.name)
                     .char_limit(project::MAX_NAME_CHARS)
-                    .hint_text(DEFAULT_NAME)
+                    .hint_text(if in_time {
+                        DEFAULT_LOOP_NAME
+                    } else {
+                        DEFAULT_NAME
+                    })
                     .desired_width(200.0),
             );
         });
@@ -825,7 +1054,18 @@ impl MononymApp {
     }
 }
 
-/// Draws the recording with its two trim handles. Returns whether one moved.
+/// Which of the four beat lights is lit. While counting to a bar line more
+/// than a bar off, none is yet.
+fn beat_light(beats_left: u32, counting: bool) -> Option<u32> {
+    if beats_left == 0 || (counting && beats_left > 4) {
+        None
+    } else {
+        Some((4 - beats_left % 4) % 4)
+    }
+}
+
+/// Draws the recording with its two trim handles, or with its beats if it
+/// was recorded in time. Returns whether one moved.
 fn waveform(ui: &mut egui::Ui, review: &mut Review) -> bool {
     let (rect, response) = ui.allocate_exact_size(
         egui::vec2(WINDOW_WIDTH, 84.0),
@@ -834,7 +1074,9 @@ fn waveform(ui: &mut egui::Ui, review: &mut Review) -> bool {
     let length = review.samples.len().max(1) as f32;
     let x_of = |frame: usize| rect.left() + rect.width() * frame as f32 / length;
     let mut moved = false;
-    if let Some(pos) = response.interact_pointer_pos() {
+    if review.timing.is_none()
+        && let Some(pos) = response.interact_pointer_pos()
+    {
         let frame = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0) * length;
         let from_start = (pos.x - x_of(review.start)).abs();
         let from_end = (pos.x - x_of(review.end)).abs();
@@ -866,6 +1108,18 @@ fn waveform(ui: &mut egui::Ui, review: &mut Review) -> bool {
             [egui::pos2(x, top - 0.5), egui::pos2(x, bottom + 0.5)],
             Stroke::new(1.0_f32, color),
         );
+    }
+    if let Some(timing) = review.timing {
+        let beats = u32::from(timing.bars) * 4;
+        for beat in 1..beats {
+            let x = rect.left() + rect.width() * beat as f32 / beats as f32;
+            let color = if beat % 4 == 0 { TEXT } else { HINT };
+            painter.line_segment(
+                [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
+                Stroke::new(1.0_f32, color),
+            );
+        }
+        return false;
     }
     for x in [left.max(rect.left() + 1.5), right.min(rect.right() - 1.5)] {
         painter.line_segment(
@@ -917,12 +1171,12 @@ mod tests {
 
     #[test]
     fn a_cut_starts_and_ends_at_nothing() {
-        let part = cut(&[0.5; 48_000], 1000, 20_000, RATE);
+        let part = cut(&[0.5; 48_000], 1000, 20_000, RATE, FADE_SECS);
         assert_eq!(part.len(), 19_000);
         assert_eq!((part[0], part[18_999]), (0.0, 0.0));
         assert_eq!(part[9_000], 0.5);
-        assert!(cut(&[0.5; 10], 5, 5, RATE).is_empty());
-        assert!(cut(&[0.5; 10], 50, 60, RATE).is_empty());
+        assert!(cut(&[0.5; 10], 5, 5, RATE, FADE_SECS).is_empty());
+        assert!(cut(&[0.5; 10], 50, 60, RATE, FADE_SECS).is_empty());
     }
 
     #[test]
@@ -940,8 +1194,61 @@ mod tests {
     }
 
     #[test]
+    fn a_recording_in_time_is_exactly_its_bars_long() {
+        for (bars, bpm, rate, wanted) in [
+            (1, 120.0, 48_000, 96_000),
+            (4, 120.0, 44_100, 352_800),
+            (2, 90.0, 48_000, 256_000),
+            (1, 173.0, 44_100, 61_179),
+        ] {
+            assert_eq!(Timing { bars, bpm }.frames(rate), wanted);
+        }
+        let timing = |bars, bpm| Timing { bars, bpm };
+        // The slowest four bars still fit in the longest recording.
+        assert!(timing(4, 20.0).frames(RATE) <= MAX_RECORDING_SECS * RATE as usize);
+        // Quiet ends stay, and only the very edges are softened.
+        let samples = clap(96_000, 0, 10_000, 0.0);
+        let part = Review::new(samples, RATE, Some(timing(1, 120.0))).cut();
+        assert_eq!(part.len(), 96_000);
+        assert_eq!(part[0], 0.0);
+        assert_eq!(part[48].abs(), 0.6, "full by a millisecond");
+    }
+
+    #[test]
+    fn a_loop_is_named_with_its_tempo() {
+        let timing = |bpm| Timing { bars: 1, bpm };
+        assert_eq!(timing(120.0).name("beatbox"), "beatbox 120 BPM");
+        assert_eq!(timing(92.54).name(" "), "My loop 92.5 BPM");
+    }
+
+    #[test]
+    fn a_loop_fills_its_clip_with_one_note() {
+        for bars in BARS {
+            let clip = loop_clip(bars);
+            assert!(clip.steps as usize <= MAX_STEPS);
+            assert_eq!(clip.notes.len(), 1);
+            assert_eq!(clip.notes[0].end(), clip.steps as usize);
+        }
+    }
+
+    #[test]
+    fn the_lights_follow_the_beat() {
+        let lit = |beats: &[u32], counting| -> Vec<Option<u32>> {
+            beats
+                .iter()
+                .map(|left| beat_light(*left, counting))
+                .collect()
+        };
+        let bar = [Some(0), Some(1), Some(2), Some(3)];
+        assert_eq!(lit(&[4, 3, 2, 1], true), bar);
+        assert_eq!(lit(&[6, 5, 0], true), [None; 3]);
+        assert_eq!(lit(&[8, 7, 6, 5], false), bar);
+        assert_eq!(lit(&[4, 3, 2, 1], false), bar);
+    }
+
+    #[test]
     fn trim_handles_never_cross() {
-        let mut review = Review::new(clap(48_000, 10_000, 20_000, 0.0), RATE);
+        let mut review = Review::new(clap(48_000, 10_000, 20_000, 0.0), RATE, None);
         review.drag(true, 47_999);
         assert_eq!(review.end - review.start, 960);
         review.drag(false, 0);
@@ -949,7 +1256,7 @@ mod tests {
         review.drag(false, 1_000_000);
         assert_eq!(review.end, 48_000);
         // One shorter than the shortest allowed doesn't break.
-        let mut tiny = Review::new(vec![0.5; 10], RATE);
+        let mut tiny = Review::new(vec![0.5; 10], RATE, None);
         tiny.drag(true, 9);
         tiny.drag(false, 0);
         assert!(tiny.start <= tiny.end && tiny.end <= 10);

@@ -135,10 +135,14 @@ pub struct MicRecording {
 impl MicRecording {
     /// The sample captured at a moment on the audio system's clock.
     pub fn frame_at(&self, nanos: u64) -> usize {
-        let after = u128::from(nanos.saturating_sub(self.first_at));
-        let frame = after * u128::from(self.sample_rate) / 1_000_000_000;
-        usize::try_from(frame).unwrap_or(usize::MAX)
+        frame_at(self.first_at, self.sample_rate, nanos)
     }
+}
+
+fn frame_at(first_at: u64, sample_rate: u32, nanos: u64) -> usize {
+    let after = u128::from(nanos.saturating_sub(first_at));
+    let frame = after * u128::from(sample_rate) / 1_000_000_000;
+    usize::try_from(frame).unwrap_or(usize::MAX)
 }
 
 /// The names of the microphones and other inputs plugged in.
@@ -235,6 +239,12 @@ impl Mic {
     /// Everything kept so far.
     pub fn samples(&self) -> &[f32] {
         &self.recorder.samples
+    }
+
+    /// The kept sample captured at a moment on the audio system's clock.
+    pub fn frame_at(&self, nanos: u64) -> usize {
+        let first_at = self.recorder.shared.first_at.load(Ordering::Acquire);
+        frame_at(first_at, self.recorder.sample_rate, nanos)
     }
 
     pub fn sample_rate(&self) -> u32 {

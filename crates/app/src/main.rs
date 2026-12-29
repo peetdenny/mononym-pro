@@ -1757,15 +1757,22 @@ impl MononymApp {
 
             ui.add_space(10.0);
             self.metronome_button(ui);
-            if number_field(
-                ui,
-                egui::DragValue::new(&mut self.bpm)
-                    .range(20.0..=300.0)
-                    .speed(1.0)
-                    .suffix(" BPM"),
-            )
-            .on_hover_text("Tempo")
-            .changed()
+            // A recording in time has to end at the tempo it started at.
+            let tempo_held = self.sounds.needs_the_tempo();
+            let tempo = ui
+                .add_enabled_ui(!tempo_held, |ui| {
+                    number_field(
+                        ui,
+                        egui::DragValue::new(&mut self.bpm)
+                            .range(20.0..=300.0)
+                            .speed(1.0)
+                            .suffix(" BPM"),
+                    )
+                })
+                .inner
+                .on_hover_text("Tempo")
+                .on_disabled_hover_text("The tempo can’t change while you record in time");
+            if tempo.changed()
                 && let Some(engine) = &mut self.engine
                 && let Err(err) = engine.set_tempo(self.bpm)
             {
