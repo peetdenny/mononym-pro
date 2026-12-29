@@ -21,6 +21,8 @@ These were optional or "if cheap" in the specs. Check the code before treating t
  
 - **Export for sharing:** convert a take to 16-bit WAV or MP3 so it's easy to send to family.
 - **Pulsing pads:** gate a chord with a k-of-n pattern.
+- **Shift a by-hand pattern** a step left or right, by scrolling its ring. See the by-hand clips spec.
+- **Tap hits in live** into a by-hand clip.
 - **Accents:** a second k-of-n layer per Rhythm track that raises the level of matching hits.
 - **Render to piano roll:** copy a Euclidean pattern, or a full LCM cycle of several, into a piano roll as ordinary notes for hand editing.
 - **Polyrhythm mode:** a step length per track (×2, ×3/2, or fit n steps into one bar), on the same master clock.

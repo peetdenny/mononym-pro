@@ -55,7 +55,7 @@ Each Euclidean track is one record. Validation is clamped, not rejected: for exa
 | Field | Type | Range | Default | Notes |
 | --- | --- | --- | --- | --- |
 | id | string | unique | generated |  |
-| name | string |  | “Euclid 1” etc. |  |
+| name | string |  | “Track 1” etc. |  |
 | steps (n) | int | 1 to 32 | 8 |  |
 | pulses (k) | int | 0 to n | 3 | 0 = silent, n = every step |
 | rotation (r) | int | 0 to n-1 | 0 | Re-clamped when n changes |
@@ -109,6 +109,7 @@ On every Rhythm step boundary, each unmuted track whose current step is a hit pl
 
 - **Steps** lands on the track's next step and continues from the same place: on step 4 of 8, changing to 12 plays step 5 of 12 next. If that step doesn't exist in the new length (on step 6 of 8, changing to 4), the track starts a new cycle at step 0: the old cycle has passed the new end, so step 0 is the honest place to go on. Hits and rotation are re-clamped to the new length at once.
 - **Hits, rotation and offset** are held by the engine and applied when the track next reaches step 0. Until then, the current pattern keeps playing. Several edits before then merge, and the latest value wins.
+- **A step clicked in a by-hand clip** is heard the next time that step comes round. Switching between Euclidean and By hand waits for step 0. See the by-hand clips spec.
 - An **offset** change delays that step 0 by `(new − old) mod n` steps; the track is silent until then.
 - Sample, level, pitch, mute and solo apply immediately, even while another edit is waiting.
 - Each track holds up to 8 clips and these rules apply to the clip it is playing. Launching another clip, stopping a track, and a track added while playing all land on the next bar (see the Rhythm clips spec).

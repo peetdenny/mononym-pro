@@ -1452,6 +1452,9 @@ mod tests {
         edited.steps = 7;
         edited.pulses = 3;
         harness.send_all(rhythm(&[(0, every_step(0, 1.0)), (1, edited)]));
+        edited.hand = Some(0b101); // switched to by hand, then a step clicked
+        harness.send_all(rhythm(&[(0, every_step(0, 1.0)), (1, edited)]));
+        edited.hand = Some(0b111);
         harness.send_all(rhythm(&[(1, edited)])); // delete track 1
         harness.send(Command::LaunchScene {
             picks: [0, 1, 255, 255, 255, 255, 255, 255],

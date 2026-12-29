@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 use mononym_engine::MAX_TRACKS;
 
 /// Version 9 added the scale.
-pub const PROJECT_VERSION: u32 = 9;
+pub const PROJECT_VERSION: u32 = 10;
 pub const PROJECT_FILE: &str = "project.ron";
 pub const RECOVERY_FILE: &str = "recovery.ron";
 pub const SAMPLES_DIR: &str = "samples";
@@ -202,7 +202,8 @@ pub fn clean_name(name: &str) -> Option<String> {
     (!name.is_empty()).then_some(name)
 }
 
-/// One Rhythm clip: a Euclidean pattern, and an optional name.
+/// One Rhythm clip: a Euclidean pattern or hits placed by hand, and an
+/// optional name. It keeps both, and `by_hand` says which one plays.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RhythmClip {
@@ -211,6 +212,28 @@ pub struct RhythmClip {
     pub hits: u32,
     pub rotation: u32,
     pub offset: u32,
+    pub by_hand: bool,
+    /// The hits placed by hand, a character a step: `x` is a hit. It can be
+    /// longer than `steps`: a shortened clip keeps the rest.
+    pub placed: Option<String>,
+}
+
+/// Hits placed by hand as text: "x..x" for steps 0 and 3. At least `steps`
+/// characters, and more when there are hits past the end.
+pub fn placed_text(bits: u32, steps: u32) -> String {
+    (0..steps.max(32 - bits.leading_zeros()))
+        .map(|step| if bits & (1 << step) != 0 { 'x' } else { '.' })
+        .collect()
+}
+
+/// Reads [`placed_text`]. Anything that isn't an `x` is a rest, and anything
+/// past step 32 is dropped.
+pub fn placed_bits(text: &str) -> u32 {
+    text.chars()
+        .take(32)
+        .enumerate()
+        .filter(|(_, character)| matches!(character, 'x' | 'X'))
+        .fold(0, |bits, (step, _)| bits | 1 << step)
 }
 
 impl Default for RhythmClip {
@@ -221,6 +244,8 @@ impl Default for RhythmClip {
             hits: 3,
             rotation: 0,
             offset: 0,
+            by_hand: false,
+            placed: None,
         }
     }
 }
@@ -232,6 +257,9 @@ impl RhythmClip {
         self.hits = self.hits.min(self.steps);
         self.rotation = self.rotation.min(self.steps - 1);
         self.offset = self.offset.min(31);
+        self.placed = self
+            .placed
+            .map(|text| placed_text(placed_bits(&text), self.steps));
         self
     }
 }
@@ -288,7 +316,7 @@ impl Default for RhythmTrack {
         let mut clips = vec![None; CLIP_SLOTS];
         clips[0] = Some(legacy.clone());
         Self {
-            name: "Euclid".to_string(),
+            name: "Track".to_string(),
             colour: 0,
             clips,
             playing: Some(0),
@@ -575,6 +603,9 @@ impl Project {
         if self.version < 9 {
             self = migrate_v8_to_v9(self);
         }
+        if self.version < 10 {
+            self = migrate_v9_to_v10(self);
+        }
         self.version = PROJECT_VERSION;
         self
     }
@@ -692,6 +723,7 @@ fn migrate_v2_to_v3(mut project: Project) -> Project {
             hits: track.hits,
             rotation: track.rotation,
             offset: track.offset,
+            ..RhythmClip::default()
         });
         track.clips = clips;
         track.playing = Some(0);
@@ -765,6 +797,13 @@ fn migrate_v7_to_v8(project: Project) -> Project {
 /// notes nearest a major scale; the bump keeps an older Mononym from
 /// dropping a scale when it saves.
 fn migrate_v8_to_v9(project: Project) -> Project {
+    project
+}
+
+/// Version 10 added Rhythm clips with hits placed by hand. Older clips are
+/// all Euclidean, as the defaults say; the bump keeps an older Mononym from
+/// playing a by-hand clip as a Euclidean one.
+fn migrate_v9_to_v10(project: Project) -> Project {
     project
 }
 
@@ -1100,6 +1139,9 @@ mod tests {
                                 hits: 2 + slot as u32,
                                 rotation: index as u32 % 3,
                                 offset: index as u32,
+                                by_hand: slot == 2,
+                                placed: (slot > 0)
+                                    .then(|| placed_text(0b1_0010_1001, 5 + index as u32)),
                             })
                         })
                         .collect(),
@@ -1311,7 +1353,8 @@ mod tests {
                 steps: 7,
                 hits: 5,
                 rotation: 2,
-                offset: 1
+                offset: 1,
+                ..RhythmClip::default()
             })
         );
         assert!(track.clips[1..].iter().all(Option::is_none));
@@ -1320,6 +1363,28 @@ mod tests {
         let saved = project.to_ron();
         let again = Project::from_ron(&saved).unwrap().migrated().validated();
         assert_eq!(again.rhythm_tracks[0].clips, track.clips);
+    }
+
+    #[test]
+    fn a_version_9_project_opens_with_euclidean_clips() {
+        let text =
+            "(version: 9, rhythm_tracks: [(clips: [Some((steps: 7, hits: 5))], playing: Some(0))])";
+        let project = Project::from_ron(text).unwrap().migrated().validated();
+        assert_eq!(project.version, PROJECT_VERSION);
+        let clip = project.rhythm_tracks[0].clips[0].clone().unwrap();
+        assert_eq!((clip.steps, clip.hits), (7, 5));
+        assert_eq!((clip.by_hand, clip.placed), (false, None));
+    }
+
+    #[test]
+    fn placed_hits_are_readable_text() {
+        assert_eq!(placed_text(0b1001, 4), "x..x");
+        assert_eq!(placed_text(0b1001, 6), "x..x..");
+        assert_eq!(placed_text(0b1001, 2), "x..x", "hits past the end stay");
+        assert_eq!(placed_text(0, 3), "...");
+        for bits in [0, 1, 0b1001, 1 << 31, u32::MAX] {
+            assert_eq!(placed_bits(&placed_text(bits, 5)), bits);
+        }
     }
 
     #[test]
@@ -1593,6 +1658,8 @@ mod tests {
                         hits: 200,
                         rotation: 500,
                         offset: 100,
+                        by_hand: true,
+                        placed: Some(format!("x-X{}", "x".repeat(60))),
                     })],
                     playing: Some(3),
                     level: 3.0,
@@ -1646,7 +1713,9 @@ mod tests {
                 steps: 32,
                 hits: 32,
                 rotation: 31,
-                offset: 31
+                offset: 31,
+                by_hand: true,
+                placed: Some(format!("x.x{}", "x".repeat(29))),
             })
         );
         assert_eq!(track.playing, None, "slot 3 is empty");
