@@ -17,6 +17,7 @@ use crate::command::{
 };
 use crate::live::{self, KeyEvent, KeyMap, KeySender, LiveKeys, LiveNote};
 use crate::master::PeakMeter;
+use crate::metronome::Metronome;
 use crate::note_take::{ClipPlace, NoteTake, NoteTakeShared, RecordedNote, TakeTarget};
 use crate::recorder::{self, Capture, Take};
 use crate::rhythm::{Rhythm, RhythmShared};
@@ -43,6 +44,19 @@ fn retire(garbage: &mut Producer<Garbage>, item: Garbage) {
     if let Err(rtrb::PushError::Full(item)) = garbage.push(item) {
         std::mem::forget(item);
     }
+}
+
+/// Whether an audio error means the output has gone, or the sound carries on.
+fn ends_the_sound(kind: cpal::ErrorKind) -> bool {
+    !matches!(
+        kind,
+        // These two can crackle.
+        cpal::ErrorKind::RealtimeDenied
+            | cpal::ErrorKind::Xrun
+            // Headphones were plugged in or out, or another output was
+            // chosen, and the sound has moved there by itself.
+            | cpal::ErrorKind::DeviceChanged
+    )
 }
 
 /// A linear gain that ramps to its target over a fixed number of samples.
@@ -167,11 +181,7 @@ impl Engine {
         let device_lost = Arc::new(AtomicBool::new(false));
         let lost_flag = Arc::clone(&device_lost);
         let err_fn = move |err: cpal::Error| {
-            // These two can crackle, but the sound carries on.
-            if !matches!(
-                err.kind(),
-                cpal::ErrorKind::RealtimeDenied | cpal::ErrorKind::Xrun
-            ) {
+            if ends_the_sound(err.kind()) {
                 lost_flag.store(true, Ordering::Relaxed);
             }
             eprintln!("mononym audio error: {err}");
@@ -418,6 +428,11 @@ impl Engine {
         self.send(Command::SetMasterVolume(db))
     }
 
+    /// Turns the metronome on or off, at a level from 0 to 1.
+    pub fn set_metronome(&mut self, on: bool, level: f32) -> Result<(), EngineError> {
+        self.send(Command::SetMetronome { on, level })
+    }
+
     /// Starts writing the master output to `path`. The returned take shares
     /// its status with the writer thread.
     pub fn start_capture(&mut self, path: PathBuf) -> Result<Take, EngineError> {
@@ -502,6 +517,7 @@ struct AudioProcessor {
     roll_level: [Ramp; MAX_TRACKS],
     roll_gains: [f32; MAX_TRACKS],
     master: Ramp,
+    metronome: Metronome,
     capture: Option<Capture>,
     take: Option<Arc<SampleData>>,
     take_position: f64,
@@ -556,6 +572,7 @@ impl AudioProcessor {
             roll_level: [Ramp::new(1.0); MAX_TRACKS],
             roll_gains: [1.0; MAX_TRACKS],
             master: Ramp::new(1.0),
+            metronome: Metronome::new(sample_rate as f32),
             capture: None,
             take: None,
             take_position: 0.0,
@@ -674,6 +691,7 @@ impl AudioProcessor {
                 self.master
                     .set_target(target, MASTER_RAMP_SECS * self.sample_rate as f32);
             }
+            Command::SetMetronome { on, level } => self.metronome.set(on, level),
             Command::PlayTake(sample) => {
                 self.stop_notes();
                 self.sequencer.set_playing(false);
@@ -949,6 +967,7 @@ impl AudioProcessor {
             }
             if let Some(tick) = tick {
                 self.tick.store(tick, Ordering::Relaxed);
+                self.metronome.on_tick(tick);
             }
             self.advance_sequencer(tick);
             if tick.is_some() {
@@ -986,9 +1005,10 @@ impl AudioProcessor {
                     });
             let take = self.render_take();
             let gain = self.master.next();
-            // Auditions are heard and metered but left out of recordings.
+            // Auditions and the metronome are heard and metered but left out
+            // of recordings.
             let master = (synth + samples.mix + take) * gain;
-            let heard = master + samples.preview * gain;
+            let heard = master + (samples.preview + self.metronome.next_sample()) * gain;
 
             self.meter.push_frame(heard, heard);
             let close = match &mut self.capture {
@@ -1239,6 +1259,71 @@ mod tests {
     }
 
     #[test]
+    fn plugging_in_headphones_does_not_end_the_sound() {
+        assert!(!ends_the_sound(cpal::ErrorKind::DeviceChanged));
+        assert!(ends_the_sound(cpal::ErrorKind::DeviceNotAvailable));
+        assert!(ends_the_sound(cpal::ErrorKind::StreamInvalidated));
+    }
+
+    /// Renders until something is heard, and returns the frame it began at.
+    fn first_sound(harness: &mut Harness, frames: usize) -> Option<usize> {
+        let mut frame = [0.0f32; 1];
+        (0..frames).find(|_| {
+            harness.processor.process(&mut frame);
+            frame[0].abs() > 1e-4
+        })
+    }
+
+    #[test]
+    fn the_metronome_clicks_on_the_beat_and_only_while_playing() {
+        let mut harness = Harness::new();
+        harness.send(Command::SetMetronome {
+            on: true,
+            level: 0.5,
+        });
+        assert_eq!(harness.peak(48_000), 0.0, "stopped");
+        harness.send(Command::SetPlaying(true));
+        // 24 000 samples to a beat at 120 BPM.
+        let first = first_sound(&mut harness, 24_000).unwrap();
+        assert!(first < 260, "{first}");
+        harness.peak(4096);
+        let second = first_sound(&mut harness, 24_000).unwrap() + 4097;
+        assert!(second.abs_diff(24_000) <= 2, "{second}");
+        // Reset lands on the next 16th and clicks there.
+        harness.peak(4096);
+        harness.send(Command::ResetClock);
+        let reset = first_sound(&mut harness, 24_000).unwrap() + 4096;
+        assert!(reset <= 6_002, "{reset}");
+        harness.peak(4096);
+        harness.send(Command::SetPlaying(false));
+        assert_eq!(harness.peak(48_000), 0.0, "stopped again");
+    }
+
+    #[test]
+    fn the_metronome_is_heard_but_not_recorded() {
+        let dir = std::env::temp_dir().join(format!("mononym-click-{}", std::process::id()));
+        let mut harness = Harness::new();
+        let (capture, take) = recorder::start_capture(&dir.join("take 1.wav"), 48_000).unwrap();
+        harness.send(Command::StartCapture(capture));
+        harness.send(Command::SetMetronome {
+            on: true,
+            level: 0.5,
+        });
+        harness.send(Command::SetPlaying(true));
+        assert!(harness.peak(24_000) > 0.1);
+        assert!(take.shared.frames() >= 24_000);
+        assert_eq!(take.shared.peak(), 0.0);
+        drop(harness);
+        for _ in 0..400 {
+            if take.shared.finished() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn the_counter_sees_allocations() {
         let events = heap_events_during(|| {
             std::hint::black_box(vec![1u8; 64]);
@@ -1309,6 +1394,10 @@ mod tests {
         )));
         harness.send(Command::PlayTake(sample(0.1)));
         harness.send(Command::StopTake);
+        harness.send(Command::SetMetronome {
+            on: true,
+            level: 0.5,
+        });
         harness.send(Command::SetTrackVoice {
             track: 0,
             voice: TrackVoice::Sample {

@@ -9,6 +9,7 @@ mod chords;
 mod keyboard;
 mod launchpad;
 mod library;
+mod metronome;
 mod note_takes;
 mod project;
 mod registry;
@@ -29,6 +30,7 @@ use egui_extras::{Column, Size, StripBuilder, TableBuilder};
 use chords::{ChordTrackState, chord_lane};
 use keyboard::{KeyLayout, Keyboard, KeyboardSettings};
 use launchpad::{Board, BoardLane, Launchpad, PAD_COLUMNS};
+use metronome::MetronomeSettings;
 use mononym_core::euclid::{self, EuclidTrack, MAX_EUCLID_TRACKS};
 use mononym_core::scale::{SCALE_NOTES, Scale};
 use mononym_core::tuning::{Cents, TuningSystem};
@@ -1426,6 +1428,11 @@ struct MononymApp {
     engine: Option<Engine>,
     launchpad: Launchpad,
     keyboard: Keyboard,
+    metronome: MetronomeSettings,
+    /// How wide everything after the project's name in the top bar was.
+    top_bar_controls: f32,
+    /// The level is being dragged; it's saved once the drag ends.
+    metronome_unsaved: bool,
     keyboard_settings: KeyboardSettings,
     /// The roll, layout and tuning the engine last got for the keyboard.
     keyboard_sent: Option<(Option<usize>, KeyLayout, Tuning)>,
@@ -1544,6 +1551,9 @@ impl MononymApp {
             engine: None,
             launchpad: Launchpad::default(),
             keyboard: Keyboard::default(),
+            metronome: MetronomeSettings::default(),
+            top_bar_controls: 0.0,
+            metronome_unsaved: false,
             keyboard_settings: KeyboardSettings::default(),
             keyboard_sent: None,
             note_take: None,
@@ -1635,6 +1645,7 @@ impl MononymApp {
         app.library = library::LibrarySettings::load(&app.config_dir);
         app.rescan_library();
         app.keyboard_settings = KeyboardSettings::load(&app.config_dir);
+        app.metronome = MetronomeSettings::load(&app.config_dir);
         let (sequences, message) = sequences::SavedSequences::load(&app.config_dir);
         app.sequences = sequences;
         if message.is_some() {
@@ -1664,6 +1675,7 @@ impl MononymApp {
                 app.engine = Some(engine);
                 app.push_all_rolls();
                 app.push_rhythm_all();
+                app.push_metronome();
             }
             Err(err) => app.status = Some(engine_error_message(&err)),
         }
@@ -1703,15 +1715,18 @@ impl MononymApp {
             self.file_menu(ui);
             ui.add_space(4.0);
             ui.label(bold("Mononym", 19.0));
-            let mut title = self.project_title();
-            if title.chars().count() > 22 {
-                title = title.chars().take(21).collect::<String>() + "…";
-            }
-            ui.label(
-                RichText::new(format!("· {title}"))
-                    .color(SECONDARY)
-                    .size(13.0),
-            );
+            // The name gives way to the controls, so they never run into
+            // each other. Room for the recording time is kept even when it
+            // isn't shown, so Play stays put when a recording starts.
+            let title = self.project_title();
+            let recording = self.recording_started.is_some() || self.armed;
+            let reserved = self.top_bar_controls
+                + if recording { 0.0 } else { 44.0 }
+                + if self.is_dirty() { 0.0 } else { 18.0 };
+            let width = (ui.max_rect().right() - ui.cursor().left() - reserved).clamp(40.0, 170.0);
+            let galley = one_line(ui, &format!("· {title}"), 13.0, SECONDARY, width);
+            ui.label(galley).on_hover_text(title);
+            let controls_left = ui.cursor().left();
             if self.is_dirty() {
                 // Painted, because the bundled font has no ● glyph.
                 let (rect, response) =
@@ -1737,7 +1752,7 @@ impl MononymApp {
             self.meter_controls(ui);
 
             ui.add_space(10.0);
-            ui.label(RichText::new("Tempo").color(SECONDARY).size(13.0));
+            self.metronome_button(ui);
             if number_field(
                 ui,
                 egui::DragValue::new(&mut self.bpm)
@@ -1745,6 +1760,7 @@ impl MononymApp {
                     .speed(1.0)
                     .suffix(" BPM"),
             )
+            .on_hover_text("Tempo")
             .changed()
                 && let Some(engine) = &mut self.engine
                 && let Err(err) = engine.set_tempo(self.bpm)
@@ -1782,13 +1798,15 @@ impl MononymApp {
             let switch_width = 260.0;
             let target = ui.max_rect().center().x - switch_width / 2.0;
             let current = ui.cursor().left();
-            ui.add_space((target - current).max(8.0));
+            let gap = (target - current).max(8.0);
+            ui.add_space(gap);
             ui.selectable_value(&mut self.view, View::Rhythm, "Rhythm");
             ui.selectable_value(&mut self.view, View::Rolls, "Rolls");
             ui.selectable_value(&mut self.view, View::Chords, "Chords");
             ui.selectable_value(&mut self.view, View::Perform, "Perform");
+            let controls = ui.cursor().left() - controls_left - gap + 8.0;
 
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let right = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(RichText::new(VERSION).color(HINT).monospace().size(10.0))
                     .on_hover_text(BUILD);
                 ui.add_space(6.0);
@@ -1804,8 +1822,74 @@ impl MononymApp {
                 {
                     self.set_browser_open(!open);
                 }
+                ui.max_rect().right() - ui.min_rect().left()
             });
+            self.top_bar_controls = controls + right.inner + 8.0;
         });
+    }
+
+    /// Turns the metronome on and off; right-click sets its level.
+    fn metronome_button(&mut self, ui: &mut egui::Ui) {
+        let (rect, response) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::click());
+        let on = self.metronome.on;
+        let beat = (on && self.playing).then(|| self.engine_tick() / u64::from(PPQ));
+        if on || response.hovered() {
+            let fill = if on {
+                ui.visuals().selection.bg_fill
+            } else {
+                INPUT
+            };
+            ui.painter().rect_filled(rect, 3.0, fill);
+        }
+        metronome::paint_icon(
+            ui.painter(),
+            rect.center(),
+            metronome::lean(beat),
+            if on { TEXT } else { SECONDARY },
+        );
+        let mut changed = false;
+        if response.clicked() {
+            self.metronome.on = !on;
+            self.metronome_unsaved = true;
+            changed = true;
+        }
+        egui::Popup::context_menu(&response)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Metronome level");
+                    if velocity_bar(ui, &mut self.metronome.level, SECONDARY) {
+                        self.metronome_unsaved = true;
+                        changed = true;
+                    }
+                });
+            });
+        response.on_hover_text(if on {
+            "Turn the metronome off. Right-click for its level."
+        } else {
+            "Turn the metronome on. It isn’t recorded. Right-click for its level."
+        });
+        if changed {
+            self.push_metronome();
+        }
+        if self.metronome_unsaved && !ui.input(|input| input.pointer.any_down()) {
+            self.metronome_unsaved = false;
+            if self.metronome.save(&self.config_dir).is_err() {
+                self.status = Some(
+                    "Couldn’t save the metronome setting. It works until you quit; check your disk isn’t full."
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    fn push_metronome(&mut self) {
+        let MetronomeSettings { on, level } = self.metronome;
+        if let Some(engine) = &mut self.engine
+            && let Err(err) = engine.set_metronome(on, level)
+        {
+            self.status = Some(engine_error_message(&err));
+        }
     }
 
     /// The roll a MIDI keyboard plays: the selected one.

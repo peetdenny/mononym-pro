@@ -42,6 +42,9 @@ The users are Peet and his son (8). It's an instrument for playing around, not a
 - **Reset** happens on the next Rhythm step boundary while playing: the clock, every Rhythm track (with all edits and queued launches applied) and the piano rolls and chord tracks (likewise) restart together. While stopped, every edit applies at once.
 - The engine publishes what each track is actually playing (`RhythmShared`); the UI draws rings, lanes and the alignment readout from that, never from its own edited values.
  
+### Metronome
+- It clicks from the master clock, on beats and bars, only while playing. It's heard but never recorded, and mute and solo don't affect it.
+
 ### Launchpad
 - Its lights are drawn from what the engine publishes, never from what was pressed. All MIDI stays off the audio thread.
 - An empty pad stops its track on the next bar, and so does clicking an empty cell in Perform (Peet's choice after playing it). An empty scene button does nothing. The pads can't edit, delete, record or save.

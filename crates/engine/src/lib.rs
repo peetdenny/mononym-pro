@@ -6,6 +6,7 @@ pub mod command;
 pub mod engine;
 pub mod live;
 pub mod master;
+pub mod metronome;
 pub mod note_take;
 pub mod recorder;
 pub mod render;

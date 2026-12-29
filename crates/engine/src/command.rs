@@ -492,6 +492,12 @@ pub enum Command {
     StartCapture(Capture),
     StopCapture,
     SetMasterVolume(f32),
+    /// Clicks on each beat while playing (heard, not recorded). The level
+    /// is from 0 to 1.
+    SetMetronome {
+        on: bool,
+        level: f32,
+    },
     PlayTake(Arc<SampleData>),
     StopTake,
     /// Auditions a sample over whatever is playing (not recorded).
