@@ -1,4 +1,5 @@
-//! Rhythm tracks: Euclidean patterns triggering samples on the master clock.
+//! Rhythm tracks: Euclidean patterns, or hits placed by hand, triggering
+//! samples on the master clock.
 //!
 //! Each lane holds up to [`MAX_CLIPS`] clips (patterns) and plays at most
 //! one. Launching a clip, or stopping a lane, lands on the next bar
@@ -14,6 +15,9 @@
 //! - **Hits, rotation and offset** wait for the track's next step 0. A
 //!   changed offset then delays (or brings forward) that step 0 by the
 //!   difference, as if the track had started with the new offset.
+//! - **A step clicked in a by-hand clip** is heard the next time that step
+//!   comes round. Switching between Euclidean and by hand waits for step 0,
+//!   like Hits.
 //! - **Sample, level, pitch, mute and solo** apply at once.
 //! - **Step length** lands on the next bar, so bars stay on step boundaries.
 //! - Editing a clip that isn't playing changes nothing that's heard.
@@ -63,6 +67,18 @@ impl PatternTable {
         let full = (1u64 << steps) - 1;
         (((base >> rotation) | (base << (steps - rotation))) & full) as u32
     }
+
+    /// The steps a track hits: its hits placed by hand, or its Euclidean
+    /// pattern.
+    fn hits(&self, params: &RhythmTrackParams) -> u32 {
+        match params.hand {
+            Some(hand) => {
+                let steps = (params.steps as usize).clamp(1, MAX_STEPS);
+                hand & (u32::MAX >> (MAX_STEPS - steps))
+            }
+            None => self.mask(params.steps, params.pulses, params.rotation),
+        }
+    }
 }
 
 /// Where a track is in its cycle.
@@ -105,7 +121,7 @@ impl Track {
         Self {
             current: params,
             target: params,
-            mask: table.mask(params.steps, params.pulses, params.rotation),
+            mask: table.hits(&params),
             phase: Phase::Waiting(0),
             playing: None,
             queued: None,
@@ -131,7 +147,7 @@ impl Track {
         let params = RhythmTrackParams::new(self.current.lane(), clip);
         self.current = params;
         self.target = params;
-        self.mask = table.mask(params.steps, params.pulses, params.rotation);
+        self.mask = table.hits(&params);
         self.phase = Phase::Waiting(params.offset as u32);
         self.playing = Some(slot);
     }
@@ -150,9 +166,11 @@ impl Track {
 }
 
 /// The Rhythm state the UI draws, written by the audio thread. Each slot is
-/// one atomic word, so a track is never seen half-updated.
+/// two atomic words: the track's state, and its hits placed by hand. Both
+/// carry the same revision number, and a reader takes them only when the
+/// numbers match, so a track is never seen half-updated.
 pub struct RhythmShared {
-    slots: [AtomicU64; MAX_RHYTHM],
+    slots: [[AtomicU64; 2]; MAX_RHYTHM],
     global_step: AtomicU64,
     ticks_per_step: AtomicU16,
     playing: AtomicBool,
@@ -165,6 +183,8 @@ pub struct SlotView {
     pub pulses: u8,
     pub rotation: u8,
     pub offset: u8,
+    /// Hits placed by hand (see [`Clip::hand`]); `None` for a Euclidean clip.
+    pub hand: Option<u32>,
     pub phase: Phase,
     /// An edit is waiting to land.
     pub pending: bool,
@@ -174,8 +194,17 @@ pub struct SlotView {
     pub queued: Option<Queued>,
 }
 
+/// Where the revision number sits in both of a slot's words.
+const REVISION_SHIFT: u32 = 56;
+
 impl SlotView {
-    fn encode(track: &Track) -> u64 {
+    fn encode(track: &Track, revision: u8) -> [u64; 2] {
+        let revision = (revision as u64) << REVISION_SHIFT;
+        let hand = track.current.hand.map_or(0, |hand| 1 << 32 | hand as u64);
+        [Self::encode_state(track) | revision, hand | revision]
+    }
+
+    fn encode_state(track: &Track) -> u64 {
         let (waiting, value) = match track.phase {
             Phase::Waiting(remaining) => (1u64, remaining.min(0xFFFF) as u64),
             Phase::At(step) => (0u64, step as u64),
@@ -195,7 +224,7 @@ impl SlotView {
             }) << 52
     }
 
-    fn decode(word: u64) -> Option<Self> {
+    fn decode([word, hand]: [u64; 2]) -> Option<Self> {
         if word & 1 == 0 {
             return None;
         }
@@ -206,6 +235,7 @@ impl SlotView {
             pulses: field(8),
             rotation: field(15),
             offset: field(22),
+            hand: (hand >> 32 & 1 == 1).then_some(hand as u32),
             phase: if word >> 29 & 1 == 1 {
                 Phase::Waiting(value)
             } else {
@@ -228,7 +258,7 @@ impl SlotView {
 impl Default for RhythmShared {
     fn default() -> Self {
         Self {
-            slots: std::array::from_fn(|_| AtomicU64::new(0)),
+            slots: std::array::from_fn(|_| [AtomicU64::new(0), AtomicU64::new(0)]),
             global_step: AtomicU64::new(0),
             ticks_per_step: AtomicU16::new(DEFAULT_RHYTHM_TICKS_PER_STEP),
             playing: AtomicBool::new(false),
@@ -239,7 +269,20 @@ impl Default for RhythmShared {
 impl RhythmShared {
     /// The playing state of the track in `slot`, if there is one.
     pub fn slot(&self, slot: usize) -> Option<SlotView> {
-        SlotView::decode(self.slots.get(slot)?.load(Ordering::Relaxed))
+        let [state, hand] = self.slots.get(slot)?;
+        let mut words = [0; 2];
+        // The audio thread writes both words within nanoseconds, so a
+        // mismatch clears at once unless that thread was paused in between.
+        // Give up after a while rather than ever hang the UI: the next frame
+        // draws it right.
+        for _ in 0..1000 {
+            words = [state.load(Ordering::Acquire), hand.load(Ordering::Acquire)];
+            if words[0] >> REVISION_SHIFT == words[1] >> REVISION_SHIFT {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        SlotView::decode(words)
     }
 
     /// Rhythm steps since playback started (or the last Reset). 0 when
@@ -272,6 +315,8 @@ pub struct Rhythm {
     bar_tick: u32,
     playing: bool,
     reset_requested: bool,
+    /// Counts publishes, wrapping (see [`RhythmShared`]).
+    revision: u8,
     shared: Arc<RhythmShared>,
 }
 
@@ -295,6 +340,7 @@ impl Rhythm {
             bar_tick: 0,
             playing: false,
             reset_requested: false,
+            revision: 0,
             shared,
         }
     }
@@ -372,12 +418,15 @@ impl Rhythm {
         if !self.playing || not_started {
             let offset_change = params.offset as i64 - track.current.offset as i64;
             track.current = params;
-            track.mask = self
-                .table
-                .mask(params.steps, params.pulses, params.rotation);
+            track.mask = self.table.hits(&params);
             if let Phase::Waiting(remaining) = track.phase {
                 track.phase = Phase::Waiting((remaining as i64 + offset_change).max(0) as u32);
             }
+        } else if track.current.hand.is_some() && params.hand.is_some() {
+            // Clicked steps don't wait for step 0: each is heard the next
+            // time it comes round.
+            track.current.hand = params.hand;
+            track.mask = self.table.hits(&track.current);
         }
         self.publish();
     }
@@ -504,11 +553,7 @@ impl Rhythm {
             let Some(track) = track else { continue };
             track.take_queued(clips, &self.table);
             track.current = track.target;
-            track.mask = self.table.mask(
-                track.current.steps,
-                track.current.pulses,
-                track.current.rotation,
-            );
+            track.mask = self.table.hits(&track.current);
             track.phase = Phase::Waiting(track.current.offset as u32);
         }
         if let Some(ticks) = self.pending_ticks_per_step.take() {
@@ -572,11 +617,7 @@ impl Rhythm {
             Phase::Waiting(0) => {
                 // Starting fresh: everything queued applies.
                 track.current = track.target;
-                track.mask = table.mask(
-                    track.current.steps,
-                    track.current.pulses,
-                    track.current.rotation,
-                );
+                track.mask = table.hits(&track.current);
                 track.phase = Phase::At(0);
             }
             Phase::Waiting(remaining) => track.phase = Phase::Waiting(remaining - 1),
@@ -586,11 +627,7 @@ impl Rhythm {
                     track.current.steps = track.target.steps;
                     track.current.pulses = track.current.pulses.min(track.current.steps);
                     track.current.rotation = track.current.rotation.min(track.current.steps - 1);
-                    track.mask = table.mask(
-                        track.current.steps,
-                        track.current.pulses,
-                        track.current.rotation,
-                    );
+                    track.mask = table.hits(&track.current);
                 }
                 if next >= track.current.steps as u32 {
                     next = 0;
@@ -600,11 +637,7 @@ impl Rhythm {
                     let delay = (track.target.offset as i64 - track.current.offset as i64)
                         .rem_euclid(steps);
                     track.current = track.target;
-                    track.mask = table.mask(
-                        track.current.steps,
-                        track.current.pulses,
-                        track.current.rotation,
-                    );
+                    track.mask = table.hits(&track.current);
                     if delay > 0 {
                         // Silent now; step 0 lands `delay` steps later.
                         track.phase = Phase::Waiting(delay as u32 - 1);
@@ -616,12 +649,16 @@ impl Rhythm {
         }
     }
 
-    fn publish(&self) {
+    fn publish(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
         for (slot, track) in self.shared.slots.iter().zip(&self.tracks) {
-            slot.store(
-                track.as_ref().map_or(0, SlotView::encode),
-                Ordering::Relaxed,
-            );
+            let empty = (self.revision as u64) << REVISION_SHIFT;
+            let words = track
+                .as_ref()
+                .map_or([empty; 2], |track| SlotView::encode(track, self.revision));
+            for (word, value) in slot.iter().zip(words) {
+                word.store(value, Ordering::Release);
+            }
         }
         self.shared
             .global_step
@@ -855,6 +892,7 @@ mod tests {
             pulses,
             rotation: 0,
             offset: 0,
+            hand: None,
         }
     }
 
@@ -1175,6 +1213,7 @@ mod tests {
                 pulses: 31,
                 rotation: 30,
                 offset: 31,
+                hand: Some(0x8000_0001),
                 ..RhythmTrackParams::default()
             },
             target: RhythmTrackParams::default(),
@@ -1183,11 +1222,12 @@ mod tests {
             playing: Some(7),
             queued: Some(Queued::Stop),
         };
-        let view = SlotView::decode(SlotView::encode(&track)).unwrap();
+        let view = SlotView::decode(SlotView::encode(&track, 255)).unwrap();
         assert_eq!(
             (view.steps, view.pulses, view.rotation, view.offset),
             (32, 31, 30, 31)
         );
+        assert_eq!(view.hand, Some(0x8000_0001));
         assert_eq!(view.phase, Phase::Waiting(40));
         assert!(view.pending);
         assert_eq!((view.playing, view.queued), (Some(7), Some(Queued::Stop)));
@@ -1196,8 +1236,147 @@ mod tests {
             queued: Some(Queued::Clip(5)),
             ..track
         };
-        let view = SlotView::decode(SlotView::encode(&idle)).unwrap();
+        let view = SlotView::decode(SlotView::encode(&idle, 3)).unwrap();
         assert_eq!((view.playing, view.queued), (None, Some(Queued::Clip(5))));
-        assert_eq!(SlotView::decode(0), None);
+        assert_eq!(SlotView::decode([0; 2]), None);
+    }
+
+    /// A clip placed by hand, from text such as "x..x".
+    fn by_hand(text: &str) -> Clip {
+        Clip {
+            hand: Some(bits(text)),
+            ..clip(text.len() as u8, 3)
+        }
+    }
+
+    fn bits(text: &str) -> u32 {
+        text.chars()
+            .enumerate()
+            .filter(|(_, c)| *c == 'x')
+            .fold(0, |bits, (step, _)| bits | 1 << step)
+    }
+
+    fn playing_clip(clip: Clip) -> Rhythm {
+        playing(&[(
+            0,
+            RhythmTrackParams::new(
+                LaneParams {
+                    sample: Some(0),
+                    ..LaneParams::default()
+                },
+                clip,
+            ),
+        )])
+    }
+
+    #[test]
+    fn a_by_hand_clip_plays_its_steps() {
+        let mut rhythm = playing_clip(by_hand("x.x....x"));
+        assert_eq!(
+            steps_hit(&run(&mut rhythm, 16), 0),
+            vec![0, 2, 7, 8, 10, 15]
+        );
+        let mut all = playing_clip(Clip {
+            hand: Some(u32::MAX),
+            ..clip(32, 0)
+        });
+        assert_eq!(run(&mut all, 64).len(), 64, "all 32 steps");
+    }
+
+    #[test]
+    fn a_clicked_step_is_heard_the_next_time_it_comes_round() {
+        let mut rhythm = playing_clip(by_hand("x......."));
+        run(&mut rhythm, 4); // now on step 3
+        rhythm.set_clip(0, 0, Some(by_hand("xx...x..")));
+        assert!(!rhythm.shared().slot(0).unwrap().pending);
+        assert_eq!(
+            rhythm.shared().slot(0).unwrap().hand,
+            Some(bits("xx...x.."))
+        );
+        // Step 5 this cycle (run step 1), then 0, 1 and 5 of the next.
+        assert_eq!(steps_hit(&run(&mut rhythm, 12), 0), vec![1, 4, 5, 9]);
+    }
+
+    #[test]
+    fn switching_to_the_same_pattern_by_hand_changes_nothing_heard() {
+        // E(5,8) rotated and offset, as Euclidean and then by hand.
+        let euclid = Clip {
+            rotation: 2,
+            offset: 3,
+            ..clip(8, 5)
+        };
+        let table = PatternTable::new();
+        let hand = Clip {
+            hand: Some(table.mask(8, 5, 2)),
+            ..euclid
+        };
+        for switch_at in 1..20 {
+            let mut plain = playing_clip(euclid);
+            let mut switched = playing_clip(euclid);
+            run(&mut plain, switch_at);
+            run(&mut switched, switch_at);
+            switched.set_clip(0, 0, Some(hand));
+            assert_eq!(run(&mut plain, 40), run(&mut switched, 40));
+            // And back again.
+            switched.set_clip(0, 0, Some(euclid));
+            assert_eq!(run(&mut plain, 40), run(&mut switched, 40));
+        }
+    }
+
+    #[test]
+    fn switching_waits_for_step_zero_and_brings_clicks_with_it() {
+        let mut rhythm = playing_clip(clip(8, 8));
+        run(&mut rhythm, 4); // now on step 3
+        rhythm.set_clip(0, 0, Some(by_hand("x.......")));
+        rhythm.set_clip(0, 0, Some(by_hand("x..x....")));
+        let view = rhythm.shared().slot(0).unwrap();
+        assert!(view.pending);
+        assert_eq!(view.hand, None, "still Euclidean until step 0");
+        // Steps 4 to 7 as before, then 0 and 3.
+        assert_eq!(steps_hit(&run(&mut rhythm, 12), 0), vec![0, 1, 2, 3, 4, 7]);
+    }
+
+    #[test]
+    fn a_shortened_by_hand_clip_gets_its_hits_back() {
+        let long = by_hand("x..x..x.");
+        let mut rhythm = playing_clip(long);
+        run(&mut rhythm, 1); // on step 0
+        rhythm.set_clip(0, 0, Some(Clip { steps: 4, ..long }));
+        // Steps 1 to 3, then 0 to 3 again.
+        assert_eq!(steps_hit(&run(&mut rhythm, 7), 0), vec![2, 3, 6]);
+        rhythm.set_clip(0, 0, Some(long));
+        // From step 3 of 4 on to 4 of 8: 6, then 0.
+        assert_eq!(steps_hit(&run(&mut rhythm, 5), 0), vec![2, 4]);
+    }
+
+    #[test]
+    fn readers_never_see_half_an_update() {
+        let mut rhythm = playing_clip(by_hand("x"));
+        let shared = rhythm.shared();
+        let stop = Arc::new(AtomicBool::new(false));
+        let reader = {
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let view = shared.slot(0).unwrap();
+                    // Each write has the same number in both words.
+                    assert_eq!(view.hand, Some(view.steps as u32));
+                }
+            })
+        };
+        rhythm.set_playing(false);
+        for round in 0..200_000u32 {
+            let steps = 1 + round % 32;
+            rhythm.set_clip(
+                0,
+                0,
+                Some(Clip {
+                    hand: Some(steps),
+                    ..clip(steps as u8, 0)
+                }),
+            );
+        }
+        stop.store(true, Ordering::Relaxed);
+        reader.join().unwrap();
     }
 }

@@ -14,6 +14,12 @@ pub struct Cycle {
     pub pulses: u32,
     pub rotation: u32,
     pub offset: u32,
+    /// Plays the hits placed by hand instead of the Euclidean pattern.
+    pub by_hand: bool,
+    /// The hits placed by hand (bit i = step i). Kept while the clip is
+    /// Euclidean, and past the end of a shortened clip, so nothing placed is
+    /// lost. `None` until the clip is first switched to by hand.
+    pub placed: Option<u32>,
 }
 
 impl Cycle {
@@ -23,17 +29,74 @@ impl Cycle {
             pulses: view.pulses as u32,
             rotation: view.rotation as u32,
             offset: view.offset as u32,
+            by_hand: view.hand.is_some(),
+            placed: view.hand,
         }
     }
 
     pub fn pattern(&self) -> Vec<bool> {
-        euclidean(self.steps.max(1), self.pulses, self.rotation as i32)
+        match self.hand() {
+            Some(placed) => (0..self.steps.max(1))
+                .map(|step| placed & (1 << step) != 0)
+                .collect(),
+            None => euclidean(self.steps.max(1), self.pulses, self.rotation as i32),
+        }
     }
 
+    /// The hits the engine plays instead of a Euclidean pattern, if any.
+    pub fn hand(&self) -> Option<u32> {
+        self.by_hand.then(|| self.placed.unwrap_or(0))
+    }
+
+    /// How many hits it plays each time round.
+    pub fn hits(&self) -> usize {
+        self.pattern().into_iter().filter(|hit| *hit).count()
+    }
+
+    /// Switches between Euclidean and by hand. The first switch to by hand
+    /// starts from the Euclidean pattern; after that each remembers its own.
+    pub fn set_by_hand(&mut self, by_hand: bool) {
+        if by_hand && self.placed.is_none() {
+            let bits = self
+                .pattern()
+                .into_iter()
+                .enumerate()
+                .filter(|(_, hit)| *hit)
+                .fold(0, |bits, (step, _)| bits | 1 << step);
+            self.placed = Some(bits);
+        }
+        self.by_hand = by_hand;
+    }
+
+    /// Adds or removes one hit placed by hand.
+    pub fn place(&mut self, step: u32, hit: bool) {
+        let bit = 1 << step.min(31);
+        let placed = self.placed.unwrap_or(0);
+        self.placed = Some(if hit { placed | bit } else { placed & !bit });
+    }
+
+    /// A copy that remembers only what this clip plays, so switching the
+    /// copy to by hand starts from its Euclidean pattern.
+    pub fn copied(mut self) -> Self {
+        if !self.by_hand {
+            self.placed = None;
+        }
+        self
+    }
+
+    /// Whether the two sound the same, whatever else they remember.
+    pub fn sounds_like(&self, other: &Self) -> bool {
+        self.steps == other.steps
+            && self.offset == other.offset
+            && self.pattern() == other.pattern()
+    }
+
+    /// Whether the parts that wait for step 0 differ (the engine's
+    /// `cycle_fields_differ`).
     fn rest_differs(&self, other: &Self) -> bool {
-        self.pulses != other.pulses
-            || self.rotation != other.rotation
-            || self.offset != other.offset
+        self.offset != other.offset
+            || self.by_hand != other.by_hand
+            || (!self.by_hand && (self.pulses != other.pulses || self.rotation != other.rotation))
     }
 }
 
@@ -90,7 +153,10 @@ pub fn settled_phase(phase: Phase, current: Cycle, target: Cycle) -> TrackPhase 
         if distance > 0 {
             sim.advance();
         }
-        if sim.phase == Phase::At(0) && sim.current == target {
+        if sim.phase == Phase::At(0)
+            && sim.current.steps == target.steps
+            && !sim.current.rest_differs(&target)
+        {
             return TrackPhase {
                 first_zero: distance,
                 steps: target.steps.max(1) as u64,
@@ -112,6 +178,15 @@ struct Sim {
 
 impl Sim {
     fn new(phase: Phase, current: Cycle, target: Cycle) -> Self {
+        // Clicked steps don't wait, so the engine has them already.
+        let current = if current.by_hand && target.by_hand {
+            Cycle {
+                placed: target.placed,
+                ..current
+            }
+        } else {
+            current
+        };
         Self {
             phase,
             current,
@@ -181,7 +256,60 @@ mod tests {
             pulses,
             rotation: 0,
             offset: 0,
+            by_hand: false,
+            placed: None,
         }
+    }
+
+    fn by_hand(steps: u32, placed: u32) -> Cycle {
+        Cycle {
+            by_hand: true,
+            placed: Some(placed),
+            ..cycle(steps, 3)
+        }
+    }
+
+    #[test]
+    fn switching_to_by_hand_keeps_the_pattern_and_back_keeps_both() {
+        let euclid = Cycle {
+            rotation: 1,
+            ..cycle(8, 3)
+        };
+        let mut clip = euclid;
+        clip.set_by_hand(true);
+        assert!(clip.sounds_like(&euclid));
+        clip.place(0, true);
+        clip.place(2, false);
+        // E(3,8) r1 = ..x..x.x, with step 0 added and step 2 removed.
+        assert_eq!(clip.hand(), Some(0b1010_0001));
+        assert_eq!(clip.hits(), 3);
+        clip.set_by_hand(false);
+        assert!(clip.sounds_like(&euclid));
+        assert_eq!(clip.copied().placed, None, "a copy starts afresh");
+        clip.set_by_hand(true);
+        assert_eq!(clip.hand(), Some(0b1010_0001));
+        assert_eq!(clip.copied(), clip);
+    }
+
+    #[test]
+    fn clicked_steps_show_at_once_and_a_switch_waits_for_step_0() {
+        let hits = |current, target| -> Vec<bool> {
+            timeline(Phase::At(1), current, target, 0, 4)
+                .iter()
+                .map(|cell| cell.unwrap().hit)
+                .collect()
+        };
+        // On step 1 of 4: steps 1, 2, 3, 0, 1.
+        assert_eq!(
+            hits(by_hand(4, 0b0001), by_hand(4, 0b0101)),
+            vec![false, true, false, true, false]
+        );
+        assert_eq!(
+            hits(cycle(4, 4), by_hand(4, 0b0010)),
+            vec![true, true, true, false, true]
+        );
+        let phase = settled_phase(Phase::At(1), by_hand(4, 1), by_hand(4, 5));
+        assert_eq!(phase.first_zero, 3);
     }
 
     fn steps(cells: &[Option<Cell>]) -> Vec<Option<u32>> {

@@ -122,14 +122,18 @@ pub const SCENE_STOP: u8 = u8::MAX;
 /// Clip slots per Rhythm lane or roll.
 pub const MAX_CLIPS: usize = 8;
 
-/// A Rhythm clip: one Euclidean pattern. Plain data, so it crosses the
-/// queue without touching the heap.
+/// A Rhythm clip: one pattern, Euclidean or placed by hand. Plain data, so it
+/// crosses the queue without touching the heap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Clip {
     pub steps: u8,
     pub pulses: u8,
     pub rotation: u8,
     pub offset: u8,
+    /// Hits placed by hand (bit i = step i), played instead of the Euclidean
+    /// pattern. Bits past `steps` are kept but silent, so a clip that's
+    /// shortened and lengthened again gets its hits back.
+    pub hand: Option<u32>,
 }
 
 impl Default for Clip {
@@ -139,6 +143,7 @@ impl Default for Clip {
             pulses: 3,
             rotation: 0,
             offset: 0,
+            hand: None,
         }
     }
 }
@@ -203,6 +208,8 @@ pub struct RhythmTrackParams {
     pub pulses: u8,
     pub rotation: u8,
     pub offset: u8,
+    /// Hits placed by hand (see [`Clip::hand`]).
+    pub hand: Option<u32>,
     /// Index into the engine's sample table.
     pub sample: Option<u16>,
     /// Gain, 0 to 1, ramped on the track's bus.
@@ -228,6 +235,7 @@ impl RhythmTrackParams {
             pulses: clip.pulses,
             rotation: clip.rotation,
             offset: clip.offset,
+            hand: clip.hand,
             sample: lane.sample,
             level: lane.level,
             rate: lane.rate,
@@ -252,6 +260,7 @@ impl RhythmTrackParams {
             pulses: self.pulses,
             rotation: self.rotation,
             offset: self.offset,
+            hand: self.hand,
         }
     }
 
@@ -260,11 +269,16 @@ impl RhythmTrackParams {
         Self::new(self.lane(), self.clip())
     }
 
-    /// Whether the fields that only change at the track's next step 0 differ.
+    /// Whether the fields that only change at the track's next step 0 differ:
+    /// offset, Euclidean or by hand, and a Euclidean clip's hits and rotation.
+    /// Steps clicked in a by-hand clip don't wait, so they don't count.
     pub fn cycle_fields_differ(&self, other: &Self) -> bool {
-        self.pulses != other.pulses
-            || self.rotation != other.rotation
-            || self.offset != other.offset
+        self.offset != other.offset
+            || match (self.hand, other.hand) {
+                (None, None) => self.pulses != other.pulses || self.rotation != other.rotation,
+                (Some(_), Some(_)) => false,
+                _ => true,
+            }
     }
 }
 

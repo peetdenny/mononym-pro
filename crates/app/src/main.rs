@@ -37,9 +37,9 @@ use mononym_core::euclid::{self, EuclidTrack, MAX_EUCLID_TRACKS};
 use mononym_core::scale::{SCALE_NOTES, Scale};
 use mononym_core::tuning::{Cents, TuningSystem};
 use mononym_engine::{
-    Clip, Engine, LaneParams, MAX_CLIPS, MAX_NOTES, MAX_RHYTHM, MAX_STEPS, MAX_TRACKS, NoteEvent,
-    PPQ, Phase, Queued, RHYTHM_STEP_LENGTHS, RhythmShared, RhythmUpdate, RollMix, RollShared,
-    SampleData, Take, TakeState, TakeTarget, TrackNotes, TrackVoice, Waveform, dbfs,
+    BAR_TICKS, Clip, Engine, LaneParams, MAX_CLIPS, MAX_NOTES, MAX_RHYTHM, MAX_STEPS, MAX_TRACKS,
+    NoteEvent, PPQ, Phase, Queued, RHYTHM_STEP_LENGTHS, RhythmShared, RhythmUpdate, RollMix,
+    RollShared, SampleData, Take, TakeState, TakeTarget, TrackNotes, TrackVoice, Waveform, dbfs,
 };
 use note_takes::NoteTake;
 use project::{
@@ -86,6 +86,10 @@ const KEY_WIDTH: f32 = 76.0;
 const ROW_HEIGHT: f32 = 13.0;
 /// The Rhythm track table's width, columns and padding included.
 const TRACK_TABLE_WIDTH: f32 = 755.0;
+const TRACK_ROW_HEIGHT: f32 = 44.0;
+/// The step strip under the track table, with its header and spacing.
+const STEP_STRIP_HEIGHT: f32 = 72.0;
+const STEP_HEIGHT: f32 = 30.0;
 /// The sample browser's starting (and narrowest) width.
 const BROWSER_WIDTH: f32 = 240.0;
 const ALIGNMENT_CAP: u64 = 4096;
@@ -519,12 +523,17 @@ const DEFAULT_CYCLE: Cycle = Cycle {
     pulses: 3,
     rotation: 0,
     offset: 0,
+    by_hand: false,
+    placed: None,
 };
 
 fn normalized(mut cycle: Cycle) -> Cycle {
     cycle.steps = cycle.steps.clamp(1, 32);
-    cycle.pulses = cycle.pulses.min(cycle.steps);
-    cycle.rotation = cycle.rotation.min(cycle.steps - 1);
+    // A by-hand clip remembers its Euclidean numbers untouched.
+    if !cycle.by_hand {
+        cycle.pulses = cycle.pulses.min(cycle.steps);
+        cycle.rotation = cycle.rotation.min(cycle.steps - 1);
+    }
     cycle.offset = cycle.offset.min(31);
     cycle
 }
@@ -536,7 +545,58 @@ fn engine_clip(cycle: Cycle) -> Clip {
         pulses: cycle.pulses as u8,
         rotation: cycle.rotation as u8,
         offset: cycle.offset as u8,
+        hand: cycle.hand(),
     }
+}
+
+/// Rhythm steps in a bar.
+fn steps_per_bar(ticks_per_step: u16) -> u32 {
+    (BAR_TICKS / u32::from(ticks_per_step.max(1))).max(1)
+}
+
+/// How a clip's length sits against the bar, in words.
+fn bar_fit(steps: u32, steps_per_bar: u32) -> String {
+    let steps = steps.max(1);
+    let length = format!("{steps} step{}", if steps == 1 { "" } else { "s" });
+    if steps == steps_per_bar {
+        format!("{length}, 1 bar")
+    } else if steps % steps_per_bar == 0 {
+        format!("{length}, {} bars", steps / steps_per_bar)
+    } else if steps_per_bar % steps == 0 {
+        match steps_per_bar / steps {
+            2 => format!("{length}, twice a bar"),
+            times => format!("{length}, {times} times a bar"),
+        }
+    } else {
+        format!("{length}, drifts against the bar")
+    }
+}
+
+/// Where each step sits in the step strip: a bar fills `width`, so clips of
+/// different lengths compare, unless the clip is longer. Beats have a gap
+/// between them.
+fn step_cells(steps: u32, ticks_per_step: u16, width: f32) -> Vec<(f32, f32)> {
+    const BEAT_GAP: f32 = 6.0;
+    const STEP_GAP: f32 = 3.0;
+    let bar = steps_per_bar(ticks_per_step);
+    let beat = (bar / 4).max(1);
+    let across = steps.max(bar);
+    let gaps = (across.div_ceil(beat) - 1) as f32 * BEAT_GAP;
+    let step_width = (width - gaps) / across as f32;
+    (0..steps)
+        .map(|step| {
+            let left = step as f32 * step_width + (step / beat) as f32 * BEAT_GAP;
+            (left, left + step_width - STEP_GAP)
+        })
+        .collect()
+}
+
+/// The step nearest `x` in the strip.
+fn nearest_step(cells: &[(f32, f32)], x: f32) -> Option<u32> {
+    let distance = |(left, right): &(f32, f32)| ((left + right) / 2.0 - x).abs();
+    (0..cells.len())
+        .min_by(|a, b| distance(&cells[*a]).total_cmp(&distance(&cells[*b])))
+        .map(|step| step as u32)
 }
 
 /// Something a person does to what's playing. The mouse, the keyboard and the
@@ -580,13 +640,18 @@ enum RenameTarget {
     },
 }
 
-/// How a clip shows in the grid: its name, or its pattern ("5/7 r2 +1").
+/// How a clip shows in the grid: its name, or its pattern ("5/7 r2 +1", or
+/// "Hand 4/16" for one placed by hand).
 fn clip_label(name: Option<&str>, cycle: Cycle) -> String {
     if let Some(name) = name {
         return name.to_string();
     }
-    let mut label = format!("{}/{}", cycle.pulses, cycle.steps);
-    if cycle.rotation != 0 {
+    let mut label = if cycle.by_hand {
+        format!("Hand {}/{}", cycle.hits(), cycle.steps)
+    } else {
+        format!("{}/{}", cycle.pulses, cycle.steps)
+    };
+    if cycle.rotation != 0 && !cycle.by_hand {
         label.push_str(&format!(" r{}", cycle.rotation));
     }
     if cycle.offset != 0 {
@@ -870,7 +935,7 @@ impl EuclidTrackState {
         let mut clips = [None; MAX_CLIPS];
         clips[0] = Some(DEFAULT_CYCLE);
         Self {
-            name: format!("Euclid {}", index + 1),
+            name: format!("Track {}", index + 1),
             colour: index,
             clips,
             clip_names: Default::default(),
@@ -976,6 +1041,14 @@ impl EuclidTrackState {
     }
 }
 
+/// A drag across the step strip. It sets every step it crosses to the same
+/// thing, so dragging paints a run of hits, or wipes one.
+#[derive(Clone, Copy)]
+struct StepPaint {
+    hit: bool,
+    last: u32,
+}
+
 /// What was done to a lane's clip strip.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ClipInput {
@@ -1007,7 +1080,7 @@ impl StripSlots {
             }),
             steps: std::array::from_fn(|slot| track.clips[slot].map_or(1, |clip| clip.steps)),
             selected: track.selected,
-            empty_hint: "Click to make one",
+            empty_hint: "Click to fill it",
         }
     }
 
@@ -1490,6 +1563,8 @@ struct MononymApp {
     rhythm_state: Arc<RhythmShared>,
     roll_state: Arc<RollShared>,
     scroll_accum: f32,
+    /// A drag across the step strip, painting hits on or off.
+    step_paint: Option<StepPaint>,
 
     rhythm: Vec<EuclidTrackState>,
     rhythm_ticks_per_step: u16,
@@ -1597,6 +1672,7 @@ impl MononymApp {
             rhythm_state: Arc::new(RhythmShared::default()),
             roll_state: Arc::new(RollShared::default()),
             scroll_accum: 0.0,
+            step_paint: None,
             rhythm: vec![
                 EuclidTrackState::new(0),
                 EuclidTrackState::new(1),
@@ -3781,7 +3857,7 @@ impl MononymApp {
                     .filter(|playing| track.clips[*playing].is_some());
                 let copy = source
                     .and_then(|playing| track.clips[playing])
-                    .unwrap_or(DEFAULT_CYCLE);
+                    .map_or(DEFAULT_CYCLE, Cycle::copied);
                 let taken: Vec<&str> = track
                     .clip_names
                     .iter()
@@ -4011,7 +4087,9 @@ impl MononymApp {
             } else {
                 now_cycle.pattern()
             };
-            let ghost = track.clip().filter(|clip| !silent && *clip != now_cycle);
+            let ghost = track
+                .clip()
+                .filter(|clip| !silent && !clip.sounds_like(&now_cycle));
             let angle_of = |step: f32, steps: u32| {
                 -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * step / steps as f32
             };
@@ -4175,7 +4253,8 @@ impl MononymApp {
                 let notches = (self.scroll_accum / 40.0).trunc();
                 if notches != 0.0 {
                     self.scroll_accum -= notches * 40.0;
-                    if let Some(clip) = self.rhythm[ring].clip_mut() {
+                    // Only a Euclidean pattern rotates.
+                    if let Some(clip) = self.rhythm[ring].clip_mut().filter(|clip| !clip.by_hand) {
                         clip.rotation = (clip.rotation as i32 + notches as i32)
                             .rem_euclid(clip.steps.max(1) as i32)
                             as u32;
@@ -4260,12 +4339,21 @@ impl MononymApp {
             .collect();
         let mut pick: Option<(usize, SamplePick)> = None;
         let mut clip_input: Option<(usize, ClipInput)> = None;
-        let mut new_clip: Option<usize> = None;
+        // The table scrolls when it has to, so the step strip always shows.
+        let add_height = if self.rhythm.len() < MAX_EUCLID_TRACKS {
+            44.0
+        } else {
+            0.0
+        };
+        let table_height =
+            (ui.available_height() - 26.0 - add_height - STEP_STRIP_HEIGHT).max(TRACK_ROW_HEIGHT);
         // Queued clips blink on the beat until their bar.
         let beat_on = !self.playing || self.engine_tick() / PPQ as u64 % 2 == 0;
 
         TableBuilder::new(ui)
             .id_salt("rhythm_rows")
+            .min_scrolled_height(TRACK_ROW_HEIGHT)
+            .max_scroll_height(table_height)
             .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
             .column(Column::exact(3.0))
             .column(Column::exact(26.0))
@@ -4294,7 +4382,7 @@ impl MononymApp {
             })
             .body(|mut body| {
                 for index in 0..self.rhythm.len() {
-                    body.row(52.0, |mut row| {
+                    body.row(TRACK_ROW_HEIGHT, |mut row| {
                         row.set_selected(selected == Some(index));
                         row.set_hovered(last_drop_hover == Some(SampleTarget::Rhythm(index)));
                         let color = track_color(self.rhythm[index].colour);
@@ -4371,23 +4459,25 @@ impl MononymApp {
                         for field in 0..4 {
                             row.col(|ui| {
                                 let Some(clip) = self.rhythm[index].clip_mut() else {
-                                    if field == 0 {
-                                        let slot = self.rhythm[index].selected;
-                                        if ui
-                                            .button(RichText::new("+ New").size(11.0))
-                                            .on_hover_text(format!(
-                                                "Slot {} is empty. Make a clip here",
-                                                slot + 1
-                                            ))
-                                            .clicked()
-                                        {
-                                            new_clip = Some(index);
-                                        }
+                                    // The step strip offers to fill the slot.
+                                    ui.label(RichText::new("–").color(HINT));
+                                    return;
+                                };
+                                // Hits placed by hand are counted, not set,
+                                // and there's nothing to rotate.
+                                if clip.by_hand && (field == 1 || field == 2) {
+                                    ui.add_space(14.0);
+                                    if field == 1 {
+                                        ui.label(
+                                            RichText::new(clip.hits().to_string())
+                                                .monospace()
+                                                .color(SECONDARY),
+                                        );
                                     } else {
                                         ui.label(RichText::new("–").color(HINT));
                                     }
                                     return;
-                                };
+                                }
                                 let value = match field {
                                     0 => &mut clip.steps,
                                     1 => &mut clip.pulses,
@@ -4536,12 +4626,12 @@ impl MononymApp {
         }
         if let Some((index, input)) = clip_input {
             self.selected_track = Some(index);
+            // An empty slot is only shown: the step strip asks what goes in.
+            let input = match input {
+                ClipInput::Create(slot) => ClipInput::Select(slot),
+                input => input,
+            };
             self.clip_input(index, input);
-        }
-        if let Some(index) = new_clip {
-            let slot = self.rhythm[index].selected;
-            self.selected_track = Some(index);
-            self.clip_input(index, ClipInput::Create(slot));
         }
         if let Some((index, path)) = dropped {
             self.selected_track = Some(index);
@@ -4598,6 +4688,231 @@ impl MononymApp {
                 self.selected_track = Some(index);
                 self.push_rhythm_all();
             }
+        }
+    }
+
+    /// The selected clip's steps, under the track table: a switch between
+    /// Euclidean and by hand, and for a by-hand clip, steps to click.
+    fn step_strip(&mut self, ui: &mut egui::Ui) {
+        let index = self.selected_track.unwrap_or(0);
+        let Some(track) = self.rhythm.get(index) else {
+            return;
+        };
+        let slot = track.selected;
+        let color = track_color(track.colour);
+        let ticks_per_step = self.rhythm_ticks_per_step;
+        let bar = steps_per_bar(ticks_per_step);
+        let clip = track.clip();
+        let playing_clip = track
+            .launched
+            .is_some_and(|playing| track.clips[playing].is_some());
+        // The step sounding now, when this is the clip that's playing.
+        let playhead = match self.track_now(index) {
+            Some((_, Phase::At(step)))
+                if self.playing && self.lane_state(index).0 == Some(slot) =>
+            {
+                Some(step)
+            }
+            _ => None,
+        };
+
+        let mut switch = None;
+        let mut create = None;
+        let mut blank = false;
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.set_height(24.0);
+            let name = one_line_font(
+                ui,
+                &track.name,
+                egui::FontId::new(13.0, bold_family()),
+                color,
+                150.0,
+            );
+            ui.label(name);
+            ui.label(
+                RichText::new(format!("clip {}", slot + 1))
+                    .size(12.0)
+                    .color(SECONDARY),
+            );
+            ui.add_space(6.0);
+            let Some(clip) = clip else {
+                ui.label(RichText::new("is empty").size(12.0).color(SECONDARY));
+                ui.add_space(6.0);
+                let copy = if playing_clip {
+                    "Copy the playing clip"
+                } else {
+                    "New Euclidean"
+                };
+                if ui.button(RichText::new(copy).size(12.0)).clicked() {
+                    create = Some(slot);
+                }
+                blank = ui
+                    .button(RichText::new("Blank by hand").size(12.0))
+                    .on_hover_text("One bar of empty steps to click")
+                    .clicked();
+                return;
+            };
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                for (label, by_hand) in [("Euclidean", false), ("By hand", true)] {
+                    let on = clip.by_hand == by_hand;
+                    let button = egui::Button::new(RichText::new(label).size(12.0).color(if on {
+                        BG
+                    } else {
+                        TEXT
+                    }))
+                    .fill(if on { TEXT } else { INPUT })
+                    .min_size(egui::vec2(78.0, 22.0));
+                    if ui.add(button).clicked() && !on {
+                        switch = Some(by_hand);
+                    }
+                }
+            });
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(if clip.by_hand {
+                    "Click a step to add or remove a hit"
+                } else {
+                    "Switch to By hand to move these hits"
+                })
+                .size(12.0)
+                .color(HINT),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    RichText::new(bar_fit(clip.steps, bar))
+                        .size(12.0)
+                        .color(SECONDARY),
+                );
+            });
+        });
+        ui.add_space(4.0);
+
+        let by_hand = clip.is_some_and(|clip| clip.by_hand);
+        let (rect, response) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), STEP_HEIGHT),
+            if by_hand {
+                egui::Sense::click_and_drag()
+            } else {
+                egui::Sense::hover()
+            },
+        );
+        if let Some(clip) = clip {
+            let cells = step_cells(clip.steps, ticks_per_step, rect.width());
+            let end = cells.last().map_or(0.0, |(_, right)| *right);
+            let hovered = response
+                .hover_pos()
+                .map(|pos| pos.x - rect.left())
+                .filter(|x| by_hand && *x <= end)
+                .and_then(|x| nearest_step(&cells, x));
+            if hovered.is_some() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            let painter = ui.painter();
+            for ((step, hit), (left, right)) in
+                (0u32..).zip(clip.pattern()).zip(cells.iter().copied())
+            {
+                let cell = egui::Rect::from_min_max(
+                    egui::pos2(rect.left() + left, rect.top()),
+                    egui::pos2(rect.left() + right, rect.bottom()),
+                );
+                let fill = match (by_hand, hit) {
+                    (true, true) => color,
+                    (true, false) if hovered == Some(step) => BORDER.gamma_multiply(1.4),
+                    (true, false) => INPUT,
+                    (false, true) => color.gamma_multiply(0.75),
+                    (false, false) => INPUT.gamma_multiply(0.6),
+                };
+                if by_hand {
+                    painter.rect_filled(cell, 4.0, fill);
+                } else {
+                    painter.rect_filled(cell.shrink2(egui::vec2(0.0, 9.0)), 3.0, fill);
+                }
+                if playhead == Some(step) {
+                    painter.rect_stroke(
+                        cell,
+                        4.0,
+                        Stroke::new(2.0_f32, Color32::WHITE),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+            }
+            self.paint_steps(index, &response, rect.left(), &cells);
+        }
+
+        if let Some(by_hand) = switch {
+            self.step_paint = None;
+            if let Some(clip) = self.rhythm[index].clip_mut() {
+                clip.set_by_hand(by_hand);
+            }
+            self.rhythm[index].normalize();
+            self.push_rhythm();
+        }
+        if let Some(slot) = create {
+            self.selected_track = Some(index);
+            self.clip_input(index, ClipInput::Create(slot));
+        }
+        if blank {
+            self.rhythm[index].clips[slot] = Some(Cycle {
+                steps: bar.min(32),
+                by_hand: true,
+                placed: Some(0),
+                ..DEFAULT_CYCLE
+            });
+            self.push_rhythm();
+        }
+    }
+
+    /// Clicking a step in the strip turns its hit on or off; dragging on
+    /// does the same to every step crossed.
+    fn paint_steps(
+        &mut self,
+        index: usize,
+        response: &egui::Response,
+        left: f32,
+        cells: &[(f32, f32)],
+    ) {
+        let held = response.is_pointer_button_down_on()
+            && response
+                .ctx
+                .input(|input| input.pointer.button_down(egui::PointerButton::Primary));
+        // A quick tap can press and release within one frame, so it's never
+        // seen held.
+        let tapped = response.clicked() && self.step_paint.is_none();
+        let running = self.step_paint.take();
+        if !held && !tapped {
+            return;
+        }
+        let Some(x) = response.interact_pointer_pos().map(|pos| pos.x - left) else {
+            return;
+        };
+        // The empty space after a short clip isn't a step.
+        if running.is_none() && cells.last().is_none_or(|(_, right)| x > *right) {
+            return;
+        }
+        let Some(step) = nearest_step(cells, x) else {
+            return;
+        };
+        let Some(clip) = self.rhythm[index].clip_mut() else {
+            return;
+        };
+        let paint = running.unwrap_or(StepPaint {
+            hit: !clip.pattern()[step as usize],
+            last: step,
+        });
+        let before = clip.placed;
+        // A fast drag skips steps between frames, so fill in the gap.
+        for crossed in paint.last.min(step)..=paint.last.max(step) {
+            clip.place(crossed, paint.hit);
+        }
+        let changed = clip.placed != before;
+        self.step_paint = held.then_some(StepPaint {
+            last: step,
+            ..paint
+        });
+        if changed {
+            self.push_rhythm();
         }
     }
 
@@ -5579,6 +5894,7 @@ impl MononymApp {
                         .corner_radius(8.0)
                         .show(ui, |ui| {
                             self.track_rows(ui);
+                            self.step_strip(ui);
                         });
                 });
             });
@@ -5626,6 +5942,10 @@ impl MononymApp {
                                 hits: clip.pulses,
                                 rotation: clip.rotation,
                                 offset: clip.offset,
+                                by_hand: clip.by_hand,
+                                placed: clip
+                                    .placed
+                                    .map(|bits| project::placed_text(bits, clip.steps)),
                             })
                         })
                         .collect(),
@@ -5737,6 +6057,8 @@ impl MononymApp {
                         pulses: clip.hits,
                         rotation: clip.rotation,
                         offset: clip.offset,
+                        by_hand: clip.by_hand,
+                        placed: clip.placed.as_deref().map(project::placed_bits),
                     })
                 }),
                 clip_names: std::array::from_fn(|slot| {
@@ -6393,7 +6715,7 @@ fn default_project() -> Project {
     let mut project = Project::default();
     project.rhythm_tracks = (0..3)
         .map(|index| project::RhythmTrack {
-            name: format!("Euclid {}", index + 1),
+            name: format!("Track {}", index + 1),
             colour: index,
             ..project::RhythmTrack::default()
         })
@@ -7534,7 +7856,9 @@ impl eframe::App for MononymApp {
         }
 
         if self.view == View::Rhythm {
-            let default_height = 24.0 + 32.0 * self.rhythm.len().max(1) as f32 + 16.0;
+            // Four lanes at full height; more share it, to leave room for the
+            // track table.
+            let default_height = 24.0 + 32.0 * self.rhythm.len().clamp(1, 4) as f32 + 16.0;
             let mut panel = egui::TopBottomPanel::bottom("lanes").frame(
                 egui::Frame::new()
                     .fill(PANEL)
@@ -7742,15 +8066,75 @@ mod perform_tests {
 
     #[test]
     fn a_clip_without_a_name_shows_its_pattern() {
+        let hand = Cycle {
+            steps: 16,
+            pulses: 5,
+            rotation: 3,
+            by_hand: true,
+            placed: Some(0b101_0000_1001_0000),
+            ..DEFAULT_CYCLE
+        };
+        assert_eq!(clip_label(None, hand), "Hand 4/16");
         let cycle = Cycle {
             steps: 7,
             pulses: 5,
             rotation: 2,
             offset: 1,
+            ..DEFAULT_CYCLE
         };
         assert_eq!(clip_label(None, cycle), "5/7 r2 +1");
         assert_eq!(clip_label(None, DEFAULT_CYCLE), "3/8");
         assert_eq!(clip_label(Some("Rim"), cycle), "Rim");
+    }
+
+    #[test]
+    fn a_by_hand_clip_keeps_its_euclidean_numbers() {
+        let mut clip = Cycle {
+            steps: 16,
+            pulses: 9,
+            rotation: 12,
+            ..DEFAULT_CYCLE
+        };
+        clip.set_by_hand(true);
+        clip.steps = 4;
+        clip = normalized(clip);
+        assert_eq!((clip.pulses, clip.rotation), (9, 12));
+        assert_eq!(engine_clip(clip).hand, clip.placed);
+        clip.set_by_hand(false);
+        clip = normalized(clip);
+        assert_eq!((clip.pulses, clip.rotation), (4, 3));
+        assert_eq!(engine_clip(clip).hand, None);
+    }
+
+    #[test]
+    fn the_strip_says_how_a_clip_fits_the_bar() {
+        assert_eq!(
+            [48, 24, 12, 16].map(steps_per_bar),
+            [8, 16, 32, 24],
+            "8ths, 16ths, 32nds and 16th triplets"
+        );
+        assert_eq!(bar_fit(16, 16), "16 steps, 1 bar");
+        assert_eq!(bar_fit(32, 16), "32 steps, 2 bars");
+        assert_eq!(bar_fit(8, 16), "8 steps, twice a bar");
+        assert_eq!(bar_fit(1, 16), "1 step, 16 times a bar");
+        assert_eq!(bar_fit(7, 16), "7 steps, drifts against the bar");
+    }
+
+    #[test]
+    fn every_step_in_the_strip_can_be_clicked() {
+        for ticks in [48, 24, 12, 16] {
+            for steps in 1..=32 {
+                let cells = step_cells(steps, ticks, 735.0);
+                assert_eq!(cells.len(), steps as usize);
+                assert!(cells.last().unwrap().1 <= 735.0);
+                for (step, (left, right)) in cells.iter().enumerate() {
+                    assert!(right - left > 14.0, "{steps} steps of {ticks}");
+                    for x in [*left, (left + right) / 2.0, *right] {
+                        assert_eq!(nearest_step(&cells, x), Some(step as u32));
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -14,7 +14,7 @@ So this step goes straight to Rhythm clips.
 ## Model
 
 - A **Rhythm lane** is today's Rhythm track minus its pattern. It owns name, colour, sample, level, pitch, mute and solo.
-- A **clip** is a pattern: steps, hits, rotate and offset. Each lane has **8 clip slots**, numbered 1 to 8. In the Perform grid they are the cells down the lane's column (scenes pick from them; see the scenes pick any clip spec). That's 8 because a Launchpad Mini is 8 × 8, and 8 rows fit at 1280 × 760.
+- A **clip** is a pattern: steps, hits, rotate and offset, or hits placed by hand (see the by-hand clips spec). Each lane has **8 clip slots**, numbered 1 to 8. In the Perform grid they are the cells down the lane's column (scenes pick from them; see the scenes pick any clip spec). That's 8 because a Launchpad Mini is 8 × 8, and 8 rows fit at 1280 × 760.
 - Each lane plays at most one clip. A lane with no clip playing is silent but keeps its place in the mix (mute, solo and level still work).
 
 ## Launching
@@ -38,9 +38,9 @@ Every step length divides 384, so a bar is always a Rhythm step, as long as the 
 ## Editing clips
 
 - Selecting a slot shows that clip in the existing ring and track table controls.
-- **Editing the playing clip** follows today's live-edit rules: Steps on the next step, Hits, Rotate and Offset at the lane's next step 0.
+- **Editing the playing clip** follows today's live-edit rules: Steps on the next step, Hits, Rotate and Offset at the lane's next step 0. A step clicked in a by-hand clip is heard the next time it comes round.
 - **Editing any other clip** makes no sound until it's launched.
-- **Empty slot:** clicking + makes a copy of the lane's playing clip (or 3 of 8 if none is playing) and selects it. It's not launched.
+- **Empty slot:** clicking it selects it, and the step strip offers a copy of the lane's playing clip (a new 3 of 8 if none is playing) or a blank by-hand clip. Neither is launched.
 - **Rename** (right-click a clip): gives it a name for the Perform grid (see the scenes and Perform view spec). A copied clip takes the name it copies with " 2" added.
 - **Delete clip** (right-click a clip): if it's playing, the lane stops on the next bar. The editor shows the empty slot, with dashes in place of the numbers, until another clip is picked.
 - **Rings:** each ring draws what its lane is playing. The selected clip, when it differs from that (an edit still to land, or another clip), shows as faint dots just outside the ring. A silent lane draws its selected clip dimmed. Scrolling a ring rotates the selected clip.

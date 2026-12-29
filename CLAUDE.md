@@ -2,7 +2,7 @@
  
 Mononym is a desktop sequencer written in Rust with egui, for exploring two things:
  
-- **Euclidean rhythms:** up to 8 tracks, each a k-of-n pattern that triggers a sample, running together in polymeter so you can hear how the patterns interact.
+- **Euclidean rhythms:** up to 8 tracks, each a k-of-n pattern that triggers a sample, running together in polymeter so you can hear how the patterns interact. A clip can also have its hits placed by hand.
 - **Microtonality:** piano rolls in tunings such as 19-EDO.
 
 It also has **chord tracks**: ready-made chord sequences, or your own, on a soft pad sound or a sample, so the kids have something to play along with.
@@ -33,6 +33,7 @@ The users are Peet and his son (8). It's an instrument for playing around, not a
 - Each track keeps its own position, so a live edit doesn't snap it back to that formula:
   - **Steps** lands on the track's next step and carries on from the same place: on step 4 of 8, changing to 12 plays step 5 of 12 next. If the next step doesn't exist in the new length (step 6 of 8 changed to 4), the track starts a new cycle at step 0.
   - **Hits, rotation and offset** take effect at **that track's next step 0**. An offset change then delays that step 0 by (new − old) mod n steps.
+  - **A step clicked in a by-hand clip** is heard the next time that step comes round. It doesn't wait for step 0. Switching a clip between Euclidean and By hand does.
   - Sample, level, pitch, mute and solo take effect immediately, even while another edit is waiting.
   - **Launching a clip** or **stopping a track** lands on the next bar, while playing. Editing a clip that isn't playing changes nothing that's heard. A track added while playing starts its first clip on the next bar.
 - **Step length** changes on the next bar, and every track keeps its place, so bars always fall on Rhythm steps.
@@ -66,6 +67,7 @@ The users are Peet and his son (8). It's an instrument for playing around, not a
 
 ### Euclidean patterns
 - `euclid(k, n, r) -> Vec<bool>` is a pure function: canonical Bjorklund, matching Toussaint (2005). Its tests are the contract and must keep passing. For example, E(5,7) = `x.xx.xx`, E(7,12) = `x.xx.x.xx.x.`, E(3,8) = `x..x..x.`, and E(3,8) with r=1 = `..x..x.x`.
+- A Rhythm clip is Euclidean or by hand, and remembers both patterns, so switching never loses either. Changing Steps never moves or deletes a hit placed by hand: hits past the end come back if the clip is lengthened.
 - The piano rolls have no Euclidean controls. Don't add any back without asking.
  
 ### Chords
