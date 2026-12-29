@@ -499,9 +499,12 @@ pub enum Command {
         level: f32,
     },
     /// Clicks for a bar, or to a bar line while playing, before a recording
-    /// from the microphone. See `count_in`.
+    /// from the microphone. A recording in time lasts `bars`; otherwise
+    /// that's zero. See `count_in`.
     CountIn {
         id: u32,
+        bars: u8,
+        keep_clicking: bool,
     },
     CancelCountIn,
     PlayTake(Arc<SampleData>),

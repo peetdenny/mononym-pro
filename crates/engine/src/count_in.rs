@@ -3,6 +3,9 @@
 //!
 //! While the music plays, it counts to a bar line. While it's stopped, it
 //! counts one bar on a clock of its own, and the music stays stopped.
+//!
+//! For a recording in time it carries on counting for as many bars as the
+//! recording lasts, so the beat can be seen, and heard if it's wanted.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -21,9 +24,11 @@ pub enum CountInState {
     /// This many beats to go, counting the one sounding now.
     Counting { beats_left: u32 },
     /// Finished. The recording starts at this moment, in nanoseconds on the
-    /// audio system's clock, as heard.
-    Done { heard_at: u64 },
-    /// The music was started, stopped or reset part-way.
+    /// audio system's clock, as heard. In time, this many beats of it are
+    /// left, counting the one sounding now.
+    Done { heard_at: u64, beats_left: u32 },
+    /// The music was started, stopped or reset part-way, or its tempo
+    /// changed during a recording in time.
     Cancelled,
 }
 
@@ -59,6 +64,7 @@ impl CountInShared {
             },
             DONE => CountInState::Done {
                 heard_at: self.heard_at.load(Ordering::Relaxed),
+                beats_left: (packed >> 8 & 0xff_ffff) as u32,
             },
             CANCELLED => CountInState::Cancelled,
             _ => CountInState::Waiting,
@@ -72,6 +78,12 @@ pub(crate) struct CountIn {
     id: u32,
     /// Ticks until the recording starts, while counting.
     left: Option<u64>,
+    /// How long a recording in time lasts, in ticks, or zero.
+    length: u64,
+    /// Ticks of it left, once it has started.
+    recording: Option<u64>,
+    /// Click all through a recording in time.
+    keep_clicking: bool,
     shared: std::sync::Arc<CountInShared>,
 }
 
@@ -81,18 +93,28 @@ impl CountIn {
             clock: Clock::new(sample_rate),
             id: 0,
             left: None,
+            length: 0,
+            recording: None,
+            keep_clicking: false,
             shared,
         }
     }
 
     pub fn set_tempo(&mut self, bpm: f64) {
+        // The length in bars would no longer be what was asked for.
+        if self.length > 0 {
+            self.cancel();
+        }
         self.clock.set_tempo(bpm);
     }
 
     /// Starts counting. `playing` is the master clock's next tick, if it's
-    /// running.
-    pub fn start(&mut self, id: u32, playing: Option<u64>) {
+    /// running. A recording in time lasts `bars`; otherwise that's zero.
+    pub fn start(&mut self, id: u32, playing: Option<u64>, bars: u8, keep_clicking: bool) {
         self.id = id;
+        self.length = u64::from(bars) * BAR;
+        self.recording = None;
+        self.keep_clicking = keep_clicking;
         self.clock.set_playing(playing.is_none());
         let left = match playing {
             None => BAR,
@@ -110,23 +132,41 @@ impl CountIn {
     }
 
     pub fn cancel(&mut self) {
-        if self.left.take().is_some() {
+        let counting = self.left.take().is_some();
+        if self.recording.take().is_some() || counting {
             self.shared.publish(self.id, 0, CANCELLED);
         }
+    }
+
+    /// Whether the metronome should keep quiet, so the microphone doesn't
+    /// record it.
+    pub fn hushes_the_metronome(&self) -> bool {
+        self.recording.is_some() && !self.keep_clicking
     }
 
     /// Advances one frame, which is heard at `heard_at`. `master` is the
     /// master clock's tick, if one fell here. Returns whether to click, and
     /// whether that click is the first beat of a bar.
     pub fn frame(&mut self, master: Option<u64>, heard_at: impl Fn() -> u64) -> Option<bool> {
-        let left = self.left?;
-        self.clock.next_tick().or(master)?;
-        if left == 0 {
-            self.left = None;
-            self.shared.heard_at.store(heard_at(), Ordering::Relaxed);
-            self.shared.publish(self.id, 0, DONE);
+        if self.left.is_none() && self.recording.is_none() {
             return None;
         }
+        self.clock.next_tick().or(master)?;
+        if self.left == Some(0) {
+            self.left = None;
+            self.shared.heard_at.store(heard_at(), Ordering::Relaxed);
+            self.shared.publish(self.id, self.length / BEAT, DONE);
+            self.recording = (self.length > 0).then_some(self.length);
+        }
+        if let Some(left) = self.recording {
+            self.recording = (left > 0).then(|| left - 1);
+            if left % BEAT != 0 {
+                return None;
+            }
+            self.shared.publish(self.id, left / BEAT, DONE);
+            return (left > 0 && self.keep_clicking).then_some(left % BAR == 0);
+        }
+        let left = self.left?;
         self.left = Some(left - 1);
         if left % BEAT != 0 {
             return None;
@@ -155,7 +195,7 @@ mod tests {
             if let Some(bar) = count.frame(master, || frame) {
                 clicks.push((frame, bar));
             }
-            if let CountInState::Done { heard_at } = count.shared.get(id) {
+            if let CountInState::Done { heard_at, .. } = count.shared.get(id) {
                 assert_eq!(heard_at, frame);
                 return (clicks, frame);
             }
@@ -169,7 +209,7 @@ mod tests {
             let (mut count, shared) = count_in();
             count.set_tempo(bpm);
             assert_eq!(shared.get(7), CountInState::Waiting);
-            count.start(7, None);
+            count.start(7, None, 0, false);
             assert_eq!(shared.get(7), CountInState::Counting { beats_left: 4 });
             let (clicks, end) = run(&mut count, 7, None);
             let bars: Vec<bool> = clicks.iter().map(|click| click.1).collect();
@@ -197,7 +237,7 @@ mod tests {
                 }
             }
             let (mut count, _) = count_in();
-            count.start(1, Some(clock.tick_count()));
+            count.start(1, Some(clock.tick_count()), 0, false);
             let start = clock.tick_count();
             let mut done_at = None;
             let mut heard = 0;
@@ -221,7 +261,7 @@ mod tests {
     #[test]
     fn a_cancelled_count_never_finishes() {
         let (mut count, shared) = count_in();
-        count.start(1, None);
+        count.start(1, None, 0, false);
         count.frame(None, || 0);
         count.cancel();
         assert_eq!(shared.get(1), CountInState::Cancelled);
@@ -231,7 +271,54 @@ mod tests {
         assert_eq!(shared.get(1), CountInState::Cancelled);
         // The next one isn't confused by it.
         assert_eq!(shared.get(2), CountInState::Waiting);
-        count.start(2, None);
+        count.start(2, None, 0, false);
         run(&mut count, 2, None);
+    }
+
+    #[test]
+    fn a_recording_in_time_counts_every_beat_of_it() {
+        for keep in [false, true] {
+            let (mut count, shared) = count_in();
+            count.start(1, None, 2, keep);
+            let (clicks, start) = run(&mut count, 1, None);
+            // The first beat of the recording clicks only if it should.
+            assert_eq!(clicks.len(), 4 + usize::from(keep));
+            assert_eq!(count.hushes_the_metronome(), !keep);
+            let mut seen = Vec::new();
+            let mut heard = usize::from(keep);
+            for frame in start + 1..start + 250_000 {
+                heard += usize::from(count.frame(None, || frame).is_some());
+                let CountInState::Done {
+                    heard_at,
+                    beats_left,
+                } = shared.get(1)
+                else {
+                    panic!("{:?}", shared.get(1));
+                };
+                assert_eq!(heard_at, start, "the start stays put");
+                if seen.last() != Some(&beats_left) {
+                    seen.push(beats_left);
+                }
+            }
+            assert_eq!(seen, [8, 7, 6, 5, 4, 3, 2, 1, 0]);
+            assert_eq!(heard, if keep { 8 } else { 0 });
+            assert!(!count.hushes_the_metronome(), "it's over");
+        }
+    }
+
+    #[test]
+    fn a_tempo_change_cancels_only_a_recording_in_time() {
+        for bars in [0, 1] {
+            let (mut count, shared) = count_in();
+            count.start(1, None, bars, false);
+            count.set_tempo(90.0);
+            assert_eq!(shared.get(1) == CountInState::Cancelled, bars > 0);
+        }
+        // Part-way through the recording as well.
+        let (mut count, shared) = count_in();
+        count.start(1, None, 1, false);
+        run(&mut count, 1, None);
+        count.cancel();
+        assert_eq!(shared.get(1), CountInState::Cancelled);
     }
 }

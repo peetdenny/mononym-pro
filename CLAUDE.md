@@ -48,6 +48,9 @@ The users are Peet and his son (8). It's an instrument for playing around, not a
 ### Recording a sound
 - The microphone's stream is open only while the Record a sound window is. Its callback follows the audio thread rules.
 - The count-in is timed on the audio thread, and where a recording starts comes from the audio system's timestamps, never from when the UI noticed.
+- A recording in time is exactly its bars long, to the sample, and is never trimmed. Changing the tempo or starting, stopping or resetting the music cancels it.
+- **Check timing** measures the delay the audio system doesn't report, from the app's own clicks. It's kept for each microphone and sound output, belongs to the app, and moves only recordings in time.
+- Loops go on rolls, not Rhythm tracks: a roll ends its note on Stop, and a Rhythm track lets a sample ring to its end.
 - Sounds are saved in `Mononym samples` in the person's Music folder, never overwriting one.
 
 ### Launchpad

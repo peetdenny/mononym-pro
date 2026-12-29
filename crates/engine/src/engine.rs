@@ -440,10 +440,16 @@ impl Engine {
     }
 
     /// Counts in for a recording from the microphone. Returns the id to look
-    /// up in [`Self::count_in_state`].
-    pub fn count_in(&mut self) -> Result<u32, EngineError> {
+    /// up in [`Self::count_in_state`]. For a recording in time, `bars` is how
+    /// long it lasts and `keep_clicking` clicks all through it; otherwise
+    /// `bars` is zero.
+    pub fn count_in(&mut self, bars: u8, keep_clicking: bool) -> Result<u32, EngineError> {
         let id = self.count_in_id.wrapping_add(1).max(1);
-        self.send(Command::CountIn { id })?;
+        self.send(Command::CountIn {
+            id,
+            bars,
+            keep_clicking,
+        })?;
         self.count_in_id = id;
         Ok(id)
     }
@@ -732,9 +738,13 @@ impl AudioProcessor {
                     .set_target(target, MASTER_RAMP_SECS * self.sample_rate as f32);
             }
             Command::SetMetronome { on, level } => self.metronome.set(on, level),
-            Command::CountIn { id } => {
+            Command::CountIn {
+                id,
+                bars,
+                keep_clicking,
+            } => {
                 let playing = self.clock.is_playing().then(|| self.clock.tick_count());
-                self.count_in.start(id, playing);
+                self.count_in.start(id, playing, bars, keep_clicking);
             }
             Command::CancelCountIn => self.count_in.cancel(),
             Command::PlayTake(sample) => {
@@ -1013,11 +1023,15 @@ impl AudioProcessor {
             }
             if let Some(tick) = tick {
                 self.tick.store(tick, Ordering::Relaxed);
-                self.metronome.on_tick(tick);
             }
             let heard_at = || heard_at + (index as f64 * 1e9 / sample_rate) as u64;
             if let Some(bar) = self.count_in.frame(tick, heard_at) {
                 self.metronome.click(bar);
+            }
+            if let Some(tick) = tick
+                && !self.count_in.hushes_the_metronome()
+            {
+                self.metronome.on_tick(tick);
             }
             self.advance_sequencer(tick);
             if tick.is_some() {
@@ -1382,13 +1396,17 @@ mod tests {
             level: 0.5,
         });
         let state = harness.processor.count_in_state();
-        harness.send(Command::CountIn { id: 1 });
+        harness.send(Command::CountIn {
+            id: 1,
+            bars: 1,
+            keep_clicking: false,
+        });
         assert!(harness.peak(24_000) > 0.1);
         // Four beats of 24 000 samples, then silence from where it says.
         harness.processor.heard_at = 1_000_000_000;
         let mut frame = vec![0.0f32; 96_000];
         harness.processor.process(&mut frame);
-        let CountInState::Done { heard_at } = state.get(1) else {
+        let CountInState::Done { heard_at, .. } = state.get(1) else {
             panic!("{:?}", state.get(1));
         };
         // 47 blocks of 512 had gone by.
@@ -1400,6 +1418,31 @@ mod tests {
     }
 
     #[test]
+    fn a_recording_in_time_hushes_the_metronome_until_it_ends() {
+        let mut harness = Harness::new();
+        harness.send(Command::SetMetronome {
+            on: true,
+            level: 0.5,
+        });
+        harness.send(Command::SetPlaying(true));
+        harness.peak(512);
+        harness.send(Command::CountIn {
+            id: 1,
+            bars: 1,
+            keep_clicking: false,
+        });
+        // Clicks through the rest of the first bar...
+        for _ in 0..3 {
+            assert!(harness.peak(24_000) > 0.1);
+        }
+        harness.peak(20_000);
+        // ...then nothing for the bar being recorded...
+        assert_eq!(harness.peak(94_000), 0.0);
+        // ...and carries on after it.
+        assert!(harness.peak(24_000) > 0.1);
+    }
+
+    #[test]
     fn starting_or_stopping_the_music_cancels_a_count_in() {
         for command in [
             Command::SetPlaying(true),
@@ -1408,7 +1451,11 @@ mod tests {
         ] {
             let mut harness = Harness::new();
             let state = harness.processor.count_in_state();
-            harness.send(Command::CountIn { id: 1 });
+            harness.send(Command::CountIn {
+                id: 1,
+                bars: 1,
+                keep_clicking: false,
+            });
             harness.peak(1024);
             harness.send(command);
             harness.peak(200_000);
@@ -1491,7 +1538,11 @@ mod tests {
             on: true,
             level: 0.5,
         });
-        harness.send(Command::CountIn { id: 1 });
+        harness.send(Command::CountIn {
+            id: 1,
+            bars: 1,
+            keep_clicking: false,
+        });
         harness.send(Command::SetTrackVoice {
             track: 0,
             voice: TrackVoice::Sample {

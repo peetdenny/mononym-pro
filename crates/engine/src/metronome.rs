@@ -4,9 +4,9 @@
 
 use crate::clock::{BAR_TICKS, PPQ};
 
-const CLICK_SECS: f32 = 0.040;
-const BEAT_HZ: f32 = 1000.0;
-const BAR_HZ: f32 = 1600.0;
+pub(crate) const CLICK_SECS: f32 = 0.040;
+pub(crate) const BEAT_HZ: f32 = 1000.0;
+pub(crate) const BAR_HZ: f32 = 1600.0;
 
 pub struct Metronome {
     sample_rate: f32,
